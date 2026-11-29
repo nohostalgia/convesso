@@ -35,6 +35,10 @@ use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
 use crate::transport::{self, ReplayWindow, inner};
 
+/// How long an address one peer saw this endpoint at waits for a second
+/// peer to see it at the same IP address before it is forgotten.
+pub(crate) const SEEN_CONFIRMED_WITHIN: Duration = Duration::from_secs(120);
+
 /// Why a prefix could not be excluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludeError {
@@ -67,9 +71,13 @@ pub(crate) struct Own {
     local_len: u8,
     public_v4: Maybe<SocketAddr>,
     public_v6: Maybe<SocketAddr>,
-    /// Addresses a peer saw this endpoint at that nothing else names.
+    /// Addresses peers saw this endpoint at that nothing else names.
     seen_v4: Maybe<SocketAddr>,
     seen_v6: Maybe<SocketAddr>,
+    /// In each family, the last address one peer saw this endpoint at, which
+    /// a second peer has not confirmed yet: who saw it, and when.
+    unconfirmed_v4: Maybe<(SocketAddr, PeerId, Instant)>,
+    unconfirmed_v6: Maybe<(SocketAddr, PeerId, Instant)>,
     /// The list peers are sent, with its generation.
     pub(crate) list: CandidateList,
 }
@@ -85,6 +93,8 @@ impl Own {
             public_v6: Maybe::None,
             seen_v4: Maybe::None,
             seen_v6: Maybe::None,
+            unconfirmed_v4: Maybe::None,
+            unconfirmed_v6: Maybe::None,
             list: CandidateList::new(0),
         }
     }
@@ -481,10 +491,13 @@ impl<C: Config> Endpoint<C> {
         self.refresh_candidates();
     }
 
-    /// A peer saw this endpoint at `seen`: a candidate when its IP address is
-    /// one no other candidate has. Another port at the public address only
-    /// says the NAT is symmetric, and is no candidate for anyone else.
-    fn observed_by_peer(&mut self, seen: SocketAddr) {
+    /// `peer` saw this endpoint at `seen`: a candidate when its IP address is
+    /// one no other candidate has, and another peer saw it at the same IP
+    /// address within [`SEEN_CONFIRMED_WITHIN`], so that no peer alone places
+    /// an address of its choosing into this endpoint's other sessions. Another
+    /// port at the public address only says the NAT is symmetric, and is no
+    /// candidate for anyone else.
+    fn observed_by_peer(&mut self, seen: SocketAddr, peer: PeerId, now: Instant) {
         let seen = paths::canonical(seen);
         let known = self
             .own
@@ -495,11 +508,22 @@ impl<C: Config> Endpoint<C> {
         if known || !usable(seen) || self.is_excluded(seen.ip()) {
             return;
         }
-        if seen.is_ipv4() {
-            self.own.seen_v4 = Maybe::Some(seen);
+        let (unconfirmed, slot) = if seen.is_ipv4() {
+            (&mut self.own.unconfirmed_v4, &mut self.own.seen_v4)
         } else {
-            self.own.seen_v6 = Maybe::Some(seen);
+            (&mut self.own.unconfirmed_v6, &mut self.own.seen_v6)
+        };
+        let confirmed = unconfirmed.get().is_some_and(|(address, by, at)| {
+            address.ip() == seen.ip()
+                && by != peer
+                && now < at.saturating_add(SEEN_CONFIRMED_WITHIN)
+        });
+        if !confirmed {
+            *unconfirmed = Maybe::Some((seen, peer, now));
+            return;
         }
+        *unconfirmed = Maybe::None;
+        *slot = Maybe::Some(seen);
         self.refresh_candidates();
     }
 
@@ -709,7 +733,7 @@ impl<C: Config> Endpoint<C> {
         if public.is_some_and(|public| public.ip() == seen.ip() && public.port() != seen.port()) {
             paths.own_symmetric = true;
         } else {
-            self.observed_by_peer(seen);
+            self.observed_by_peer(seen, key.0, now);
         }
     }
 

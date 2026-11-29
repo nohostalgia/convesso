@@ -1914,6 +1914,7 @@ fn excluding_the_current_path_ends_it() {
 #[test]
 fn new_keys_send_the_list_again() {
     let mut net = Net::new();
+    net.a.endpoint.set_local_addresses(&[addr("10.0.0.1:1")]);
     net.b.endpoint.set_local_addresses(&[addr("10.0.0.2:2")]);
     net.a_sends(b"hello").unwrap();
     let packet = crafted(
@@ -1929,8 +1930,8 @@ fn new_keys_send_the_list_again() {
     net.at(130);
     net.a_sends(b"later").unwrap();
     assert!(net.b.sent.len() >= sent + 2, "a response, then B's list");
-    // A's own list (the address B's answer told it it is seen at), of a
-    // generation below the 5 accepted before, is taken under the new keys.
+    // A's own list, of a generation below the 5 accepted before, is taken
+    // under the new keys.
     let a = net.a.peer_id();
     let own = net.a.endpoint.candidates().to_vec();
     assert!(!own.is_empty());
