@@ -142,7 +142,9 @@ fn every_limit_is_configurable() {
          handshakes_per_ip = 7\nhandshakes_burst = 8\nlinks_per_ip = 9\n\
          new_links_per_second = 200\nnew_links_burst = 1000\nqueue_per_recipient = 4096\n\
          link_silence_seconds = 300\nnot_connected_every_ms = 250\nseekers_per_recipient = 7\n\
-         asked_per_sender = 8\nasked_total = 9000\n"
+         asked_per_sender = 8\nasked_total = 9000\nlinks_per_v6_prefix = 10\n\
+         unbound_per_prefix = 11\nmax_unbound_links = 12\nmax_links = 13\n\
+         bind_within_seconds = 30\nnew_links_per_prefix = 14\n"
     ))
     .unwrap()
     .relay_config()
@@ -159,6 +161,12 @@ fn every_limit_is_configurable() {
         handshakes_per_ip: 7,
         handshakes_burst: 8,
         links_per_ip: 9,
+        links_per_v6_prefix: 10,
+        unbound_per_prefix: 11,
+        max_unbound_links: 12,
+        max_links: 13,
+        bind_within: Duration::from_secs(30),
+        new_links_per_prefix: 14,
         new_links_per_second: 200,
         new_links_burst: 1000,
         queue_per_recipient: 4096,
@@ -198,6 +206,12 @@ fn a_limit_that_would_stop_the_relay_is_refused() {
         ("link_silence_seconds = 60", "link_silence_seconds"),
         ("asked_per_sender = 0", "asked_per_sender"),
         ("asked_total = 0", "asked_total"),
+        ("links_per_v6_prefix = 0", "links_per_v6_prefix"),
+        ("unbound_per_prefix = 0", "unbound_per_prefix"),
+        ("max_unbound_links = 0", "max_unbound_links"),
+        ("max_links = 0", "max_links"),
+        ("bind_within_seconds = 15", "bind_within_seconds"),
+        ("new_links_per_prefix = 0", "new_links_per_prefix"),
     ] {
         let error = parse(&format!("{HEAD}[limits]\n{line}\n"))
             .unwrap()

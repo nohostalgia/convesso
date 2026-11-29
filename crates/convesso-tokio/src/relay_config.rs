@@ -20,7 +20,8 @@
 //! max_unbound_links = 4096        # links not yet bound, over all prefixes
 //! max_links = 65536               # TCP links at once, under the limit of open files
 //! bind_within_seconds = 20        # a link not bound to a key by then is closed
-//! new_links_per_second = 5        # new TCP links, over all addresses
+//! new_links_per_prefix = 2        # new TCP links a second from one prefix, after a burst of links_per_ip
+//! new_links_per_second = 5        # new TCP links not yet bound, over all addresses
 //! new_links_burst = 50
 //! queue_per_recipient = 262144    # bytes waiting on one link
 //! link_silence_seconds = 180      # a silent link is closed
@@ -122,6 +123,8 @@ pub struct LimitsFile {
     /// New TCP links a second, over all addresses: what bounds how fast
     /// clients come back after a restart.
     pub new_links_per_second: Option<u64>,
+    /// `new_links_per_prefix`, at least 1.
+    pub new_links_per_prefix: Option<u64>,
     /// New TCP links at once, over all addresses.
     pub new_links_burst: Option<u64>,
     /// Bytes waiting on one recipient's link before packets for it drop.
@@ -302,6 +305,12 @@ impl FileConfig {
                 d.bind_within.as_secs(),
                 16,
             )?),
+            new_links_per_prefix: at_least(
+                "new_links_per_prefix",
+                l.new_links_per_prefix,
+                d.new_links_per_prefix,
+                1,
+            )?,
             new_links_per_second: at_least(
                 "new_links_per_second",
                 l.new_links_per_second,

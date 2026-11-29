@@ -106,7 +106,13 @@ pub struct Config {
     /// A TCP link that has not bound to a key this long after it was
     /// accepted is closed. Sends nothing.
     pub bind_within: Duration,
-    /// New TCP links a second, over all addresses.
+    /// New TCP links a second from one prefix, after a burst of as many as
+    /// it may hold (`links_per_ip`, or `links_per_v6_prefix` for a /64). A
+    /// link gives its token back when it binds.
+    pub new_links_per_prefix: u64,
+    /// New TCP links a second, over all addresses. It bounds links that
+    /// have not bound to a key: a link gives its token back when it binds,
+    /// and a prefix's first link waiting to bind is never refused for it.
     pub new_links_per_second: u64,
     /// New TCP links at once.
     pub new_links_burst: u64,
@@ -145,6 +151,7 @@ impl Default for Config {
             // Longer than a relay dial (15 s): a client whose relay session
             // goes unanswered gives up first, and waits its longer backoff.
             bind_within: Duration::from_secs(20),
+            new_links_per_prefix: 2,
             new_links_per_second: 5,
             new_links_burst: 50,
             queue_per_recipient: 256 * 1024,
@@ -261,6 +268,19 @@ impl Bucket {
         } else {
             false
         }
+    }
+
+    /// Whether a token is there at `now`, taking none.
+    fn ready(&mut self, rate: u64, burst: u64, now: Instant) -> bool {
+        self.take(0, rate, burst, now) && self.level >= 1000
+    }
+
+    /// Gives back one token taken, up to the burst.
+    fn give_back(&mut self, burst: u64) {
+        self.level = self
+            .level
+            .saturating_add(1000)
+            .min(burst.saturating_mul(1000));
     }
 }
 
@@ -425,9 +445,22 @@ struct IpState {
 struct PrefixState {
     /// Its links, bound or not.
     links: usize,
-    /// Its links waiting for their binding.
-    unbound: usize,
+    /// Its links waiting for their binding, oldest first.
+    unbound: VecDeque<LinkId>,
     handshakes: Bucket,
+    new_links: Bucket,
+}
+
+/// How many links a prefix may open at once before its rate holds it: as
+/// many as it may hold, `links_per_ip` for an IPv4 address and
+/// `links_per_v6_prefix` for an IPv6 /64.
+fn link_burst(config: &Config, prefix: IpAddr) -> u64 {
+    let links = if prefix.is_ipv4() {
+        config.links_per_ip
+    } else {
+        config.links_per_v6_prefix
+    };
+    u64::try_from(links).unwrap_or(u64::MAX)
 }
 
 /// The prefix the relay's limits count an address in: an IPv4 address
@@ -496,6 +529,10 @@ pub struct Relay<P, E> {
     prefixes: HashMap<IpAddr, PrefixState>,
     /// Links waiting for their binding, over all prefixes.
     unbound: usize,
+    /// The prefixes with links waiting for their binding, by how many: the
+    /// one with the most gives way first when the relay holds as many as it
+    /// may.
+    crowded: std::collections::BTreeSet<(usize, IpAddr)>,
     new_links: Bucket,
     /// The forwards it could not carry: for the notices it limits and the
     /// arrivals it tells (`PROTOCOL.md §6`), bounded.
@@ -554,6 +591,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             ips: HashMap::new(),
             prefixes: HashMap::new(),
             unbound: 0,
+            crowded: std::collections::BTreeSet::new(),
             new_links: Bucket::full(config.new_links_burst, now),
             asked: Asked::default(),
             actions: VecDeque::new(),
@@ -585,33 +623,74 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let config = self.config;
         let prefix = prefix_of(from.ip());
         let ip_links = self.ips.get(&from.ip()).map_or(0, |ip| ip.links);
-        let (prefix_links, prefix_unbound) = self
-            .prefixes
-            .get(&prefix)
-            .map_or((0, 0), |state| (state.links, state.unbound));
-        let refused = self.links.len() >= config.max_links
+        let state = self.prefixes.entry(prefix).or_insert_with(|| PrefixState {
+            links: 0,
+            unbound: VecDeque::new(),
+            handshakes: Bucket::full(config.handshakes_burst, now),
+            new_links: Bucket::full(link_burst(&config, prefix), now),
+        });
+        let waiting = state.unbound.len();
+        let link_burst = link_burst(&config, prefix);
+        // Tokens are looked at here and taken only once the link is kept: a
+        // refused link spends nothing, so that a device's retries after a
+        // refusal still find their prefix's budget.
+        let mut refused = self.links.len() >= config.max_links
             || ip_links >= config.links_per_ip
-            || (prefix.is_ipv6() && prefix_links >= config.links_per_v6_prefix)
-            || prefix_unbound >= config.unbound_per_prefix
-            || self.unbound >= config.max_unbound_links
-            || !self
+            || (prefix.is_ipv6() && state.links >= config.links_per_v6_prefix)
+            || waiting >= config.unbound_per_prefix
+            || !state
                 .new_links
-                .take(1, config.new_links_per_second, config.new_links_burst, now);
+                .ready(config.new_links_per_prefix, link_burst, now);
+        // The global budget bounds links that have not bound. A prefix's
+        // first link waiting to bind takes a token if there is one, and is
+        // not refused for its lack: a device opens one link at a time, and
+        // no flood of anonymous links from elsewhere can keep it out.
+        let global = !refused
+            && self
+                .new_links
+                .ready(config.new_links_per_second, config.new_links_burst, now);
+        if !refused && !global && waiting > 0 {
+            refused = true;
+        }
+        // When the relay holds as many waiting links as it may, the prefix
+        // with the most gives its oldest up, if it has more than this one
+        // would.
+        if !refused && self.unbound >= config.max_unbound_links {
+            match self.crowded.last().copied() {
+                Some((count, crowded)) if count > waiting + 1 => {
+                    let oldest = self
+                        .prefixes
+                        .get(&crowded)
+                        .and_then(|state| state.unbound.front().copied());
+                    if let Some(oldest) = oldest {
+                        self.actions.push_back(Action::Close { id: oldest });
+                        self.forget_link(oldest);
+                    }
+                }
+                _ => refused = true,
+            }
+        }
         if refused {
             self.actions.push_back(Action::Close { id });
             return false;
+        }
+        if global {
+            self.new_links
+                .take(1, config.new_links_per_second, config.new_links_burst, now);
         }
         self.ips
             .entry(from.ip())
             .or_insert(IpState { links: 0 })
             .links += 1;
-        let state = self.prefixes.entry(prefix).or_insert_with(|| PrefixState {
-            links: 0,
-            unbound: 0,
-            handshakes: Bucket::full(config.handshakes_burst, now),
-        });
-        state.links += 1;
-        state.unbound += 1;
+        if let Some(state) = self.prefixes.get_mut(&prefix) {
+            state
+                .new_links
+                .take(1, config.new_links_per_prefix, link_burst, now);
+            state.links += 1;
+            self.crowded.remove(&(state.unbound.len(), prefix));
+            state.unbound.push_back(id);
+            self.crowded.insert((state.unbound.len(), prefix));
+        }
         self.unbound += 1;
         self.links.insert(
             id,
@@ -796,15 +875,18 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let config = self.config;
         self.ips.retain(|_, ip| ip.links > 0);
         // A prefix with no link and a full bucket holds nothing worth keeping.
-        self.prefixes.retain(|_, state| {
-            let mut bucket = state.handshakes;
+        self.prefixes.retain(|prefix, state| {
+            let link_burst = link_burst(&config, *prefix);
+            let mut handshakes = state.handshakes;
+            let mut new_links = state.new_links;
             state.links > 0
-                || !bucket.take(
+                || !handshakes.take(
                     config.handshakes_burst,
                     config.handshakes_per_ip,
                     config.handshakes_burst,
                     now,
                 )
+                || !new_links.take(link_burst, config.new_links_per_prefix, link_burst, now)
         });
     }
 
@@ -826,10 +908,15 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             if let Some(ip) = self.ips.get_mut(&link.from.ip()) {
                 ip.links = ip.links.saturating_sub(1);
             }
-            if let Some(state) = self.prefixes.get_mut(&prefix_of(link.from.ip())) {
+            let prefix = prefix_of(link.from.ip());
+            if let Some(state) = self.prefixes.get_mut(&prefix) {
                 state.links = state.links.saturating_sub(1);
                 if link.waiting {
-                    state.unbound = state.unbound.saturating_sub(1);
+                    self.crowded.remove(&(state.unbound.len(), prefix));
+                    state.unbound.retain(|waiting| *waiting != id);
+                    if !state.unbound.is_empty() {
+                        self.crowded.insert((state.unbound.len(), prefix));
+                    }
                 }
             }
             if link.waiting {
@@ -853,8 +940,9 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 .entry(prefix_of(ip))
                 .or_insert_with(|| PrefixState {
                     links: 0,
-                    unbound: 0,
+                    unbound: VecDeque::new(),
                     handshakes: Bucket::full(config.handshakes_burst, now),
+                    new_links: Bucket::full(link_burst(&config, prefix_of(ip)), now),
                 });
             if !state
                 .handshakes
@@ -979,8 +1067,19 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                     if core::mem::take(&mut link.waiting) {
                         link.last_received = now;
                         self.unbound = self.unbound.saturating_sub(1);
-                        if let Some(state) = self.prefixes.get_mut(&prefix_of(addr.ip())) {
-                            state.unbound = state.unbound.saturating_sub(1);
+                        // A link that binds gives its global token back.
+                        self.new_links.give_back(self.config.new_links_burst);
+                        let prefix = prefix_of(addr.ip());
+                        let burst = link_burst(&self.config, prefix);
+                        if let Some(state) = self.prefixes.get_mut(&prefix) {
+                            // And its prefix's: the bucket bounds the churn
+                            // of anonymous links, not a LAN's devices.
+                            state.new_links.give_back(burst);
+                            self.crowded.remove(&(state.unbound.len(), prefix));
+                            state.unbound.retain(|waiting| *waiting != id);
+                            if !state.unbound.is_empty() {
+                                self.crowded.insert((state.unbound.len(), prefix));
+                            }
                         }
                     }
                     if let Some(old) = old {
