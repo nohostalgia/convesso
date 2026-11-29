@@ -48,8 +48,11 @@ speak, with a valid `mac1`, is answered with:
 | `2 + k` | 16 | the `mac1` of the packet being answered |
 
 The answer is never longer than the packet it answers. An initiator acts on it only when the
-echoed `mac1` is one it sent and is waiting on; it then reports the peer's versions, and never
-retries with another version by itself.
+echoed `mac1` is one it sent and is waiting on. Anyone who saw that packet can send such an answer,
+so it ends nothing: the initiator records the peer's versions and goes on with its dial. An
+authenticated response that comes completes the dial as usual; a dial that gives up without one
+reports the peer's versions, instead of no response. It never retries with another version by
+itself.
 
 Vectors: `wire-format.json`.
 
@@ -74,15 +77,19 @@ Version 1 runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` (Noise, revision 34), wit
 peer id as the pre-message.
 
 **The prologue** binds the handshake to an application's *context*, a name of 0 to 32 bytes that
-both sides must use:
+both sides must use, and to the first contact's type:
 
 ```text
-"convesso" (8 bytes: 63 6f 6e 76 65 73 73 6f) || 0x01 || L (1 byte) || context (L bytes)
+"convesso" (8 bytes: 63 6f 6e 76 65 73 73 6f) || 0x01 || type (1 byte) || L (1 byte) || context (L bytes)
 ```
+
+`type` is byte 1 of the first contact (`0x01`, `0x05` or `0x06`). A first contact whose type was
+changed on the way does not decrypt: `mac1`, which anyone who knows the responder's address can
+compute, does not protect it.
 
 The pre-shared key is the one the application holds for the peer, or 32 zero bytes.
 
-**The first contact** is exactly 138 bytes:
+**The first contact** is exactly 154 bytes:
 
 | Offset | Length | Content |
 |---|---|---|
@@ -91,9 +98,28 @@ The pre-shared key is the one the application holds for the peer, or 32 zero byt
 | 2 | 8 | the initiator's index |
 | 10 | 32 | the initiator's ephemeral public key |
 | 42 | 48 | the initiator's static public key, encrypted |
-| 90 | 16 | the tag of the empty payload |
-| 106 | 16 | `mac1` (§1) |
-| 122 | 16 | `mac2` (§4), or zeros |
+| 90 | 32 | the freshness, encrypted, and its tag |
+| 122 | 16 | `mac1` (§1) |
+| 138 | 16 | `mac2` (§4), or zeros |
+
+**Freshness.** The Noise payload of every first contact starts with 16 bytes:
+
+| Offset | Length | Content |
+|---|---|---|
+| 0 | 8 | the *boot*, little-endian: with its top bit set, an ordered epoch in its low 63 bits; with it clear, a random boot id |
+| 8 | 8 | the *stamp*, little-endian: `max(now_ms × 1024, previous stamp + 1)`, rising at every first contact |
+
+An endpoint takes its boot when it starts: an epoch greater at each start of the same identity,
+such as the Unix time in milliseconds, or, when it has none to give, a random boot id. A responder
+remembers, for each peer it admitted, the newest ordered `(epoch, stamp)` and the newest stamp of
+the two random boots seen last, in a table bounded by its configuration. A first contact is
+*fresh* when its boot and stamp are above what is remembered, when its random boot is not
+remembered, or when nothing is remembered of the peer; it then updates the record. Freshness is
+judged after admission, and a stale first contact is answered as a fresh one would be, so that no
+clock or epoch ever refuses a connection. A stale first contact has no effect before its
+handshake is confirmed: its payload is not handed over, its pending result never displaces a
+fresh one, and through the relay it wakes nobody (§6). A responder that restarted, or that forgot
+the peer, takes its next first contact as fresh.
 
 **Indices.** An index is 8 bytes, little-endian, chosen by the side that receives under it; its
 peer only echoes it. Each side makes its indices so that it recognises them later, after a restart
@@ -107,17 +133,21 @@ for the peer in the context, and every other first contact opens a session. A re
 carries a payload. The type byte is outside the Noise message, and `mac1` covers it.
 
 **A first contact may carry a payload** of 1 to 1,200 bytes, where the context allows it. Its type
-byte is `0x05`, and the payload with its tag takes the place of the empty payload's tag, so the
-packet is `138 + n` bytes. Such a payload is authenticated, but it can be replayed, and it loses
-its secrecy if the responder's key is ever stolen; the application is told it is *unconfirmed*. The
-relay uses it to deliver a first packet in one datagram (§6).
+byte is `0x05`, and the payload follows the freshness, encrypted with it under one tag, so the
+packet is `154 + n` bytes. Such a payload is authenticated, and handed over only from a fresh first
+contact. It can still be replayed to a responder that no longer remembers the initiator (after a
+restart, or once its table has forgotten that peer), and it loses its secrecy if the responder's
+key is ever stolen; the application is told it is *unconfirmed*. The relay uses it to deliver a
+first packet in one datagram (§6).
 
 **Early data.** An application may declare a context to carry it, on both sides. A dial in such a
 context, started by a datagram, carries the oldest queued datagram as the payload of its first
 contacts when the first contact fits the path, and every retry carries it again under a fresh
-ephemeral key. Once the dial completes, that datagram counts as sent. The responder hands it over
-as an early datagram, before the connection: it can arrive once for each attempt admitted, and
-again on a replay. A context not declared drops a first contact with a payload in silence.
+ephemeral key. Once the dial completes with the payload taken (`00 00 00`), that datagram counts
+as sent; answered `00 01 00`, it stays at the head of the queue and leaves under the session's
+keys. The responder hands it over as an early datagram, before the connection: it can arrive once
+for each fresh attempt admitted, and never from a stale one. A context not declared drops a first
+contact with a payload in silence.
 
 **The response** is exactly 69 bytes:
 
@@ -130,10 +160,12 @@ again on a replay. A context not declared drops a first contact with a payload i
 | 18 | 32 | the responder's ephemeral public key |
 | 50 | 19 | the decision, encrypted: 3 bytes and a tag |
 
-The decision is `00 00 00` to accept, or `01` and a 2-byte refusal code. To a renewal, a responder
-that holds no live keys for that peer in that context answers `02 00 00`: accepted, as opening a
-session. An initiator that did not ask for a renewal takes `02 00 00` as malformed. Accepting and
-refusing are the same length. Codes `0x0001` (capacity exhausted) and `0x0002` (busy) are the library's,
+The decision is `00 00 00` to accept, or `01` and a 2-byte refusal code. A first contact with a
+payload that was stale is answered `00 01 00`: accepted, the payload not taken (byte 1 of an
+acceptance is a set of flags, bit 0 for that). To a renewal, a responder that holds no live keys
+for that peer in that context answers `02 00 00`: accepted, as opening a session. An initiator
+takes `02 00 00` in answer to anything but a renewal, and `00 01 00` to anything but a first
+contact with a payload, as malformed. Accepting and refusing are the same length. Codes `0x0001` (capacity exhausted) and `0x0002` (busy) are the library's,
 `0x0100` to `0xFFFF` the application's.
 
 **Rules:**
@@ -143,22 +175,29 @@ refusing are the same length. Codes `0x0001` (capacity exhausted) and `0x0002` (
   whether to admit that peer id in that context. A refusal travels encrypted and authenticated.
 - **A context can be bound to one peer.** Everyone else is then treated as a stranger.
 - **The responder's result is pending** for 5 seconds. It becomes a session when the initiator's
-  first transport packet arrives (§5), so a replayed first contact never displaces a session.
+  first transport packet arrives (§5), so a replayed first contact never displaces a session. A
+  stale first contact takes the place of no fresh pending result; where it would have to, it is
+  dropped in silence, never refused, so that it cannot end a dial whose newer attempts wait.
 - **Retries.** An initiator sends a new first contact, with a fresh ephemeral key, 1, 3, 5, 7, 9,
   11 and 13 seconds after the first, and gives up at 15 seconds: a peer that becomes reachable
   during a dial is tried within 2 seconds. It answers to its four newest attempts only; the
   responder keeps two per peer, so no answer to an older one comes. When the application gives
   the peer new address hints during a dial, or the relay says the peer arrived (§6), the next of
-  these is sent at once; never more than eight, nor any after 15 seconds.
+  these is sent at once; never more than eight, nor any after 15 seconds. Each attempt's index is
+  drawn at most 8 times to differ from the attempts kept; when all 8 collide, as with a generator
+  that repeats, that attempt is not sent.
 - **Channel binding.** Both sides expose the Noise handshake hash, 32 bytes, equal at both ends
   and different for every handshake.
 - **Both ends agree on what a handshake does.** It opens a session when the first contact was an
   opening, or a renewal answered `02 00 00`; otherwise it renews one. The initiator learns it from
   the decision, so both ends always agree, whatever the delays.
 - **Openings that cross.** When both sides open a session with each other in the same context at
-  once, the opening started by the greater peer id wins: the other side abandons its own dial and
-  completes the winner's handshake, and the winning side meets the losing first contact with
-  silence. One handshake completes, and both ends hold its binding.
+  once, the opening started by the greater peer id wins: the winning side meets the losing first
+  contact with silence, and the other side answers the winner's. It keeps its own dial in flight
+  until the winner's handshake is confirmed, then ends it without an event, what it carried
+  leaving under the session's keys. When the winner's pending result expires unconfirmed, as a
+  replayed opening's does, the dial goes on as if the opening had never come. One handshake
+  completes, and both ends hold its binding.
 
 Vectors: `cacophony-ikpsk2.json` (the official Noise vectors) and `handshake-v1.json` (whole
 transcripts, each checked against `snow`).
@@ -180,8 +219,19 @@ senders prove they can receive at the address they claim.
   is 32 random bytes, replaced every 120 seconds.
 - **`mac2`** proves the sender received that cookie:
   `mac2 = BLAKE2s(cookie, 16 bytes)(P[0 .. n-16])`.
-- Under load, a first contact with a valid `mac2` proceeds, at no more than 20 a second per
-  source. One without it is answered with a cookie reply, and costs no Diffie-Hellman.
+- Under load, a first contact with a valid `mac2` proceeds within its source's rate, and within a
+  cap over all sources together. One without it is answered with a cookie reply, and costs no
+  Diffie-Hellman.
+
+  | Profile | Rate per source | Cap under load, over all sources |
+  |---|---|---|
+  | `Mcu` | 2 a second, burst 2 | 5 a second, burst 5 |
+  | `Server` | 50 a second, burst 20 | 4,000 a second, burst 4,000 |
+
+  For these rates a source is its IP prefix, the IPv4 address or the IPv6 /64, whatever its port;
+  a sender named by the relay is its peer id. The cookie stays bound to the exact source, port
+  included. A source first seen while the table of sources is full starts with one token, not its
+  burst, so that sources rotating through it gain nothing.
 
 **The cookie reply** is exactly 66 bytes, never more than the packet it answers:
 
@@ -377,7 +427,10 @@ Each keep-alive and its answer cost one TLS record: 22 bytes more each way.
   for the relay after the change goes over UDP as well as over the link.
 - **A wake in one datagram.** With no keys for the relay, a client sends a first contact whose
   payload is the forward. The relay does the same towards a resting client with a TCP link, whose
-  address the client registered.
+  address the client registered. Either side acts on a wake only when its first contact is fresh
+  (§3); until the session is confirmed, the relay charges a wake's forward to its source prefix,
+  not to the client's key. A stale wake is answered `00 01 00` and carries nothing: its forward,
+  or deliver, follows under the session's keys, a round trip later.
 - **One attempt of a dial waits for the relay.** While the relay session opens, what follows the
   wake waits in its queue, and a dial's newer attempt takes the place of its earlier ones there.
   The attempt the wake carries stays, so every first contact of the relay session carries the same
@@ -387,7 +440,14 @@ Each keep-alive and its answer cost one TLS record: 22 bytes more each way.
 - **Observed address.** The relay tells a client the address it sees it at, when that changes, and
   tells nobody else.
 - **Keep-alive.** A client keeping a TCP link sends one keep-alive when the link has been silent
-  for a minute; the relay answers each. An answer missing for 20 seconds means the link is dead.
+  for a minute. The relay answers with one keep-alive for all those it reads at once, at most one a
+  second per link, and starts none. An answer missing for 20 seconds means the link is dead.
+- **A link binds or closes.** A TCP link that has not bound to a client's key within 20 seconds of
+  being accepted is closed, and until it binds what arrives on it keeps nothing open. At most 64
+  links of one prefix, and 4,096 in all, wait to bind at once; at that bound, a new link takes the
+  place of the oldest waiting link of the prefix with the most. Every write the relay makes on a
+  link counts against its backlog: a frame beyond it is dropped, and a keep-alive answer or
+  preamble beyond it closes the link.
   A failed link is retried after 1 second, doubling up to 15 when the link did not open, hung or
   died, and up to 60 when the relay refused or did not answer the relay session; each wait is
   lengthened at random by up to half. While a reachable client waits, a packet it has for the relay
@@ -420,8 +480,10 @@ Vectors: `relay-v1.json`.
 ## 7. Direct paths
 
 **Candidates** are the addresses a peer might reach an endpoint at: its interfaces' addresses
-(*local*), its public address as the relay sees it (*public*), and an address a peer saw it at
-(*seen by peer*). At most 8, local first, then public IPv6, then public IPv4.
+(*local*), its public address as the relay sees it (*public*), and an address peers saw it at
+(*seen by peer*), once two different peers have reported the same IP address within 120 seconds:
+one peer alone never places an address into this endpoint's other sessions. At most 8, local
+first, then public IPv6, then public IPv4.
 
 When a session runs through the relay, each side sends its candidates as inner type `0x03`, and
 again when they change:
@@ -456,6 +518,9 @@ start together, so their probes cross and open both NATs. A probe is answered wi
   keeps a link sends it once the relay has registered it again, on the new link; one without a
   link, at once. A dormant session sends nothing.
 - **A silent path is retried on use,** at most once every 30 seconds.
+- **Attempts come from a budget.** A session starts at most 3 attempts at once, then one every 10
+  seconds, whatever starts them: a new list from the peer, a lost check or use. An attempt owed
+  while the budget is spent starts when it has one again.
 - **A symmetric NAT is recognised** when a peer is seen at another port than the relay sees it
   at. No ports are guessed: that session stays on the relay.
 - **Excluded prefixes** are never offered, probed or used, whichever side names them.

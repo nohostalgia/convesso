@@ -772,7 +772,7 @@ impl<C: Config> Responder<C> {
 
     /// Answers a first contact without a valid `mac2` under load: its cookie,
     /// encrypted to whoever knows this address and bound to that first
-    /// contact's `mac1`. 66 bytes, against the first contact's 138.
+    /// contact's `mac1`. 66 bytes, against the first contact's 154.
     fn cookie_reply(
         &self,
         packet: &[u8],

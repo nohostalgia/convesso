@@ -78,7 +78,7 @@ pub const PENDING_LIFETIME: Duration = Duration::from_secs(5);
 /// Every 2 seconds after the first: a peer that becomes reachable at any time
 /// during the dial is tried within 2 seconds. Not every second: the responder
 /// keeps [`PENDING_PER_PEER`] attempts of a peer, so attempts `t` apart lose a
-/// response to a round trip longer than `2t`. Sends at most 8 × 138 bytes per
+/// response to a round trip longer than `2t`. Sends at most 8 × 154 bytes per
 /// dial, and nothing on an idle device. Without retries, one lost packet would
 /// fail the dial.
 pub const ATTEMPT_OFFSETS: [Duration; 8] = [
