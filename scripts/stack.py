@@ -166,6 +166,12 @@ class Graph:
             if not BRANCH.match(mnemonic):
                 continue
             target = TARGET.search(operands)
+            # A branch into the middle of another function is no call: it is
+            # the padding after a function's end, decoded as an instruction.
+            # A call lands at a function's start; a branch within a function,
+            # at its own name plus an offset, is no call either.
+            if target and target.group(2):
+                continue
             if target:
                 address = elf.address.get(target.group(1))
                 if address is not None and address != current:

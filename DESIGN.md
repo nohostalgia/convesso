@@ -177,6 +177,25 @@ An embedded device is given its identity when it is made, as a 64-byte record, a
 randomness from the chip's hardware generator. If the generator does not work, the driver does not
 start.
 
+The core does not draw from the hardware directly, but from a generator over ChaCha20 that the
+hardware seeds. Its key is the XOR of two 32-byte hardware blocks read at start. Each draw takes
+the keystream of the key, whose first 32 bytes become the next key, written over the old one: a
+state read later reveals nothing drawn before it. Every 1 KiB drawn, or every 256 draws, a fresh
+hardware block is mixed into the key. Every hardware block is health-tested: one equal to the
+block before, all zeros or all ones, or holding a run of 8 equal bytes (SP 800-90B's repetition
+count) fails. A failure at start refuses the start. After it, a failure stops the device, as a
+read error does: the core is never handed bytes from a generator that stuck.
+
+The health test catches a generator that stopped, not one that is merely weak. What makes the
+hardware's output fit for keys is the integrator's part, per chip:
+
+- **ESP32:** the generator draws its entropy from the radio's noise. With Wi-Fi and Bluetooth off,
+  its output is fit for keys only after the bootloader's entropy source has been enabled
+  (`bootloader_random_enable`), and until it is disabled.
+- **STM32 with a TRNG:** its clock must be enabled and within the range the reference manual
+  gives. A read must check the seed and clock error flags (`SECS`, `CECS`) and fail when either is
+  set, so that the driver stops rather than draws from a stalled generator.
+
 The tokio driver takes the relay's host by name, and resolves it when the relay is needed: at each
 opening of the link, or for a packet to the relay with no address yet. A name that does not resolve
 never stops the node from starting or changing relay, so the LAN keeps working without DNS. The

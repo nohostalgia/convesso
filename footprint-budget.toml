@@ -14,17 +14,17 @@ flash = 133828
 ram = 96600
 
 ["reference-embassy/thumbv7em-none-eabihf"]
-flash = 134372
-ram = 51012
+flash = 135064
+ram = 51084
 
 ["reference-embassy/riscv32imc-unknown-none-elf"]
-flash = 174080
-ram = 51004
+flash = 174864
+ram = 51076
 
 ["reference-stream/thumbv7em-none-eabihf"]
-flash = 154252
-ram = 76804
+flash = 154476
+ram = 76876
 
 ["reference-stream/riscv32imc-unknown-none-elf"]
-flash = 199228
-ram = 76804
+flash = 199736
+ram = 76876

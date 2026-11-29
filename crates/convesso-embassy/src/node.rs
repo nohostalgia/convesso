@@ -551,7 +551,7 @@ impl<'d, M: RawMutex, T: Tables> Slot<'d, M, T> {
         inner: Mutex::new(Inner {
             endpoint: Endpoint::EMPTY,
             contexts: <Contexts<'d, M, T> as Table<Name, Open<'d, M>>>::EMPTY,
-            entropy: Checked(None),
+            entropy: Checked::unstarted(None),
             out: [0; OUT_LEN],
             events: EventQueue::new(None),
             relay: Maybe::None,
