@@ -75,7 +75,9 @@ docker logs convesso-relay      # prints the relay's address, which clients are 
 ```
 
 A relay forwards sealed packets between keys: it cannot read them. Clients are given its public
-key, and accept no other relay in its place. Its limits are set in `docker/relay/relay.toml`.
+key, and accept no other relay in its place. Who may use it, every key (`open = true`) or the
+keys of an `[allowlist]`, and its limits are set in `docker/relay/relay.toml`; a relay that says
+neither does not start.
 
 ## How it works
 

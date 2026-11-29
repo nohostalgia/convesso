@@ -503,7 +503,7 @@ mod binary {
         let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let identity = scratch(&format!("{name}.key"));
         let text = format!(
-            "udp = \"127.0.0.1:0\"\ntcp = \"{}\"\nidentity = \"{}\"\n\n[tls]\ncertificate = \"{}\"\nkey = \"{}\"\n",
+            "udp = \"127.0.0.1:0\"\ntcp = \"{}\"\nidentity = \"{}\"\nopen = true\n\n[tls]\ncertificate = \"{}\"\nkey = \"{}\"\n",
             held.local_addr().unwrap(),
             toml_path(&identity),
             toml_path(cert),

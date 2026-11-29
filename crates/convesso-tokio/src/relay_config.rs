@@ -4,6 +4,7 @@
 //! udp = "0.0.0.0:7400"
 //! tcp = "0.0.0.0:7400"
 //! identity = "relay.key"          # a 32-byte seed, created on first start
+//! open = true                     # admit every key; or give an [allowlist], never both
 //!
 //! [limits]                        # optional, each field: the defaults of convesso-relay
 //! bytes_per_second = 2500000      # forwards per client
@@ -71,6 +72,10 @@ pub struct FileConfig {
     /// Limits, over the defaults.
     #[serde(default)]
     pub limits: LimitsFile,
+    /// Every client key admitted: what a relay serving anyone declares,
+    /// rather than becomes by leaving the allowlist out.
+    #[serde(default)]
+    pub open: bool,
     /// Only these clients, if set.
     pub allowlist: Option<AllowlistFile>,
     /// TLS on the TCP port, beside plain links, if set.
@@ -339,10 +344,26 @@ impl FileConfig {
     /// # Errors
     ///
     /// A message naming `allowlist.keys` or `allowlist.refusal_code` when one
-    /// is not usable.
+    /// is not usable; naming both options when the configuration gives
+    /// neither an allowlist nor `open = true`, or gives both.
     pub fn policy(&self) -> Result<FilePolicy, String> {
-        let Some(list) = &self.allowlist else {
-            return Ok(FilePolicy::Open);
+        let list = match (&self.allowlist, self.open) {
+            (None, true) => return Ok(FilePolicy::Open),
+            (None, false) => {
+                return Err(
+                    "who may use the relay is not said: give an [allowlist] of client keys, \
+                     or `open = true` to admit every key"
+                        .into(),
+                );
+            }
+            (Some(_), true) => {
+                return Err(
+                    "open = true and [allowlist] exclude each other: an allowlist admits only \
+                     its keys"
+                        .into(),
+                );
+            }
+            (Some(list), false) => list,
         };
         let code = RefusalCode::application(list.refusal_code).ok_or_else(|| {
             format!(
