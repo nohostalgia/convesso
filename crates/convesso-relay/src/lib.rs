@@ -612,6 +612,21 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         self.address
     }
 
+    /// Gives the relay's boot an ordered epoch, greater at each start, such
+    /// as the Unix time in milliseconds: the freshness of the first contacts
+    /// it sends to wake its clients is judged by it (`PROTOCOL.md §3`).
+    ///
+    /// # Errors
+    ///
+    /// [`EpochTooLarge`](convesso_core::identity::EpochTooLarge) for an epoch
+    /// of 2^63 or more.
+    pub fn set_boot_epoch(&self, epoch: u64) -> Result<(), convesso_core::identity::EpochTooLarge> {
+        match self.endpoint.identity() {
+            Some(identity) => identity.set_boot_epoch(epoch),
+            None => Ok(()),
+        }
+    }
+
     /// The next thing to do, if any.
     pub fn next_action(&mut self) -> Option<Action> {
         self.actions.pop_front()

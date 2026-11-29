@@ -480,10 +480,10 @@ fn a_receive_only_initiator_connects_with_a_keepalive() {
     net.connected();
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(net.b.events, vec![Ev::Connected(b"session".to_vec())]);
-    // A sent its first contact and its address, which confirms: 138 + 67
+    // A sent its first contact and its address, which confirms: 154 + 67
     // bytes.
     let lens: Vec<usize> = net.a.sent.iter().map(Vec::len).collect();
-    assert_eq!(lens, vec![138, 67]);
+    assert_eq!(lens, vec![crate::handshake::FIRST_CONTACT_LEN, 67]);
     assert!(
         net.b
             .endpoint
@@ -4872,4 +4872,60 @@ fn an_opening_turned_into_a_renewal_in_transit_is_silent() {
     assert!(net.b_datagrams().contains(&b"hello".to_vec()));
     let (a, b) = bindings(&net);
     assert!(a.is_some() && a == b, "one handshake, one binding");
+}
+
+// --- freshness, end to end --------------------------------------------------------------
+
+/// Scenario: a stale initiator's datagram is not lost. A sends early data
+/// under an ordered epoch; A restarts with a lower epoch and sends again
+/// while B remembers the newer one. B answers `00 01 00` and hands nothing
+/// over unconfirmed; the datagram arrives once, under the session's keys.
+#[test]
+fn a_stale_initiators_datagram_is_not_lost() {
+    let mut net = Net::new();
+    early_data(&mut net);
+    net.a
+        .endpoint
+        .identity()
+        .unwrap()
+        .set_boot_epoch(2_000)
+        .unwrap();
+    net.a_sends(b"first").unwrap();
+    assert!(
+        net.b
+            .events
+            .contains(&Ev::Payload(b"session".to_vec(), b"first".to_vec()))
+    );
+    // A restarts, its epoch set back, while B's session is gone.
+    net.at(400);
+    let source = net.a.source;
+    net.a = Node::new(1, source, 900);
+    net.a
+        .endpoint
+        .set_hints(net.b.peer_id(), &[&net.b.source], net.t())
+        .unwrap();
+    net.a
+        .endpoint
+        .identity()
+        .unwrap()
+        .set_boot_epoch(1_000)
+        .unwrap();
+    early_data(&mut net);
+    let payloads = |net: &Net| {
+        net.b
+            .events
+            .iter()
+            .filter(|e| matches!(e, Ev::Payload(..)))
+            .count()
+    };
+    let before = payloads(&net);
+    net.a_sends(b"second").unwrap();
+    assert_eq!(payloads(&net), before, "no unconfirmed hand-over");
+    let delivered = net
+        .b
+        .events
+        .iter()
+        .filter(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"second"))
+        .count();
+    assert_eq!(delivered, 1, "delivered once, under the keys");
 }

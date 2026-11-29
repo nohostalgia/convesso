@@ -357,6 +357,8 @@ pub(crate) struct Client {
     pub(crate) udp_log: Vec<Vec<u8>>,
     /// Every packet this client sent on its TCP link.
     pub(crate) tcp_log: Vec<Vec<u8>>,
+    /// Every packet it received from the relay, UDP or link, in order.
+    pub(crate) from_relay: Vec<Vec<u8>>,
     pub(crate) deadline: Option<Instant>,
     /// Reliable messages, when the test turns them on.
     pub(crate) stream: Option<Box<Channels<StreamServer>>>,
@@ -566,6 +568,7 @@ impl<P: Policy> World<P> {
                 sent: Sent::default(),
                 udp_log: Vec::new(),
                 tcp_log: Vec::new(),
+                from_relay: Vec::new(),
                 deadline: None,
                 stream: None,
                 deliver: true,
@@ -1190,9 +1193,10 @@ impl<P: Policy> World<P> {
     }
 
     /// Hands a packet from the relay to client `i`.
-    fn client_receives(&mut self, i: usize, link: Link, packet: &[u8]) {
+    pub(crate) fn client_receives(&mut self, i: usize, link: Link, packet: &[u8]) {
         let now = self.instant();
         let client = &mut self.clients[i];
+        client.from_relay.push(packet.to_vec());
         let mut buffer = packet.to_vec();
         let mut out = [0u8; 2048];
         let output: Step = client

@@ -322,6 +322,7 @@ impl ResponderRead {
     }
 }
 
+#[cfg(test)]
 /// Initiator: `<- s` known, writes `-> e, es, s, ss` and the payload into `out`
 /// (`e || encrypted s || encrypted payload`), returning its length.
 pub(crate) fn write_initiation(
@@ -336,6 +337,7 @@ pub(crate) fn write_initiation(
     write_initiation_presenting(s, &presented, rs, e, prologue, payload, out)
 }
 
+#[cfg(test)]
 /// [`write_initiation`], sending `presented` as the static key while computing
 /// `ss` with `s`. Only tests use another key than `s`'s own: it is how a test
 /// presents an encoding X25519 treats as equal, which a responder must refuse.
@@ -345,6 +347,39 @@ pub(crate) fn write_initiation_presenting(
     rs: &[u8; DHLEN],
     e: StaticSecret,
     prologue: &[u8],
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<(InitiatorAwaiting, usize), NoiseError> {
+    initiation(s, presented, rs, e, prologue, &[], payload, out)
+}
+
+/// [`write_initiation`] with a payload of `head` then `payload`, written
+/// straight into `out`: the first contact's freshness and the application's
+/// payload need no buffer of their own.
+pub(crate) fn write_initiation_with_head(
+    s: &StaticSecret,
+    rs: &[u8; DHLEN],
+    e: StaticSecret,
+    prologue: &[u8],
+    head: &[u8],
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<(InitiatorAwaiting, usize), NoiseError> {
+    let presented = PublicKey::from(s).to_bytes();
+    initiation(s, &presented, rs, e, prologue, head, payload, out)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the inputs of the first Noise message, its payload in two parts"
+)]
+fn initiation(
+    s: &StaticSecret,
+    presented: &[u8; DHLEN],
+    rs: &[u8; DHLEN],
+    e: StaticSecret,
+    prologue: &[u8],
+    head: &[u8],
     payload: &[u8],
     out: &mut [u8],
 ) -> Result<(InitiatorAwaiting, usize), NoiseError> {
@@ -366,9 +401,14 @@ pub(crate) fn write_initiation_presenting(
     state.mix_key(&*dh(s, rs)?);
 
     let rest = rest.get_mut(s_len..).ok_or(NoiseError::Length)?;
-    let payload_field = rest.get_mut(..payload.len()).ok_or(NoiseError::Length)?;
+    let total = head.len() + payload.len();
+    let (head_field, payload_field) = rest
+        .get_mut(..total)
+        .ok_or(NoiseError::Length)?
+        .split_at_mut(head.len());
+    head_field.copy_from_slice(head);
     payload_field.copy_from_slice(payload);
-    let payload_len = state.encrypt_and_hash(rest, payload.len())?;
+    let payload_len = state.encrypt_and_hash(rest, total)?;
 
     Ok((InitiatorAwaiting { state, e }, DHLEN + s_len + payload_len))
 }

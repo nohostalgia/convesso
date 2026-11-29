@@ -1110,8 +1110,9 @@ impl<C: Config> Endpoint<C> {
         let remote_index = pair.remote_index;
         let freed = session.promote(pair, established.channel_binding(), first);
         session.connected |= first;
-        // The dial carried the head of the queue in its first contact.
-        let carried = core::mem::take(&mut session.carried);
+        // The dial carried the head of the queue in its first contact; a
+        // responder that did not take it (`00 01 00`) gets it under the keys.
+        let carried = core::mem::take(&mut session.carried) && established.payload_taken();
         if carried {
             self.queues.pop(&key);
         }

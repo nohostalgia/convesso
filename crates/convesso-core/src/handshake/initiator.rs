@@ -106,6 +106,7 @@ pub struct Established {
     context: Context,
     completed: Completed,
     opens: bool,
+    taken: bool,
 }
 
 impl Established {
@@ -147,6 +148,14 @@ impl Established {
         self.opens
     }
 
+    /// Whether the responder took the payload the attempt carried: not when
+    /// it answered `00 01 00`, its first contact being stale. A payload not
+    /// taken is still to send, under the session's keys.
+    #[must_use]
+    pub const fn payload_taken(&self) -> bool {
+        self.taken
+    }
+
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
@@ -166,6 +175,9 @@ struct Attempt {
     index: Index,
     mac1: Mac,
     awaiting: InitiatorAwaiting,
+    /// Whether this attempt carried a payload: only then may the answer
+    /// say it did not take it.
+    carried: bool,
 }
 
 /// A dial in progress towards one address.
@@ -431,14 +443,19 @@ impl Dial {
             return DialEvent::Ignored;
         };
         // `02 00 00` answers only a renewal; to an opening it is malformed.
-        let opens = match messages::decode_decision(plaintext) {
-            Ok(WireDecision::Accept) => !self.renewal,
-            Ok(WireDecision::AcceptAsNew) if self.renewal => true,
+        // `02 00 00` answers only a renewal, `00 01 00` only an attempt that
+        // carried a payload; to anything else either is malformed.
+        let (opens, taken) = match messages::decode_decision(plaintext) {
+            Ok(WireDecision::Accept) => (!self.renewal, true),
+            Ok(WireDecision::AcceptNotTaken) if attempt.carried => (!self.renewal, false),
+            Ok(WireDecision::AcceptAsNew) if self.renewal => (true, true),
             Ok(WireDecision::Refuse(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Ok(WireDecision::AcceptAsNew) | Err(_) => return DialEvent::Ignored,
+            Ok(WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken) | Err(_) => {
+                return DialEvent::Ignored;
+            }
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -447,6 +464,7 @@ impl Dial {
             context: self.context,
             completed,
             opens,
+            taken,
         };
         self.finish();
         DialEvent::Established(established)
@@ -551,12 +569,16 @@ impl Dial {
         };
         let mut prologue = [0u8; PROLOGUE_MAX];
         let prologue = self.context.prologue(kind, &mut prologue);
+        // The Noise payload: the freshness, then the application's payload,
+        // written straight into the message.
+        let fresh = identity.freshness(now, entropy);
         let mut noise_out = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
-        let Ok((awaiting, noise_len)) = noise::write_initiation(
+        let Ok((awaiting, noise_len)) = noise::write_initiation_with_head(
             identity.secret(),
             self.remote.peer_id().as_bytes(),
             e,
             prologue,
+            &fresh,
             payload,
             &mut noise_out,
         ) else {
@@ -585,6 +607,7 @@ impl Dial {
                 index,
                 mac1,
                 awaiting,
+                carried: !payload.is_empty(),
             });
         }
         len

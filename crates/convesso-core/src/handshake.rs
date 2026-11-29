@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! initiator                                             responder
-//!   Dial::start ---- first contact (138 B) ---------------->  mac1, decrypt, canonical s,
+//!   Dial::start ---- first contact (154 B) ---------------->  mac1, decrypt, canonical s,
 //!                                                              Admission::admit(PeerId)
 //!               <--- response (69 B): accept | refuse(code) -- Pending (5 s, no event)
 //!   Established                                            confirmed later, by the
@@ -38,7 +38,11 @@ pub type Index = u64;
 pub const INDEX_LEN: usize = 8;
 
 /// Length of version 1's first contact.
-pub const FIRST_CONTACT_LEN: usize = 138;
+pub const FIRST_CONTACT_LEN: usize = 154;
+
+/// Length of the freshness every first contact carries first in its Noise
+/// payload (`PROTOCOL.md §3`): the initiator's boot and its stamp.
+pub const FRESHNESS_LEN: usize = 16;
 
 /// The longest payload a first contact carries (type `0x05`).
 pub const MAX_PAYLOAD: usize = 1200;

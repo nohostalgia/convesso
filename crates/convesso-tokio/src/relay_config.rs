@@ -471,6 +471,9 @@ pub async fn start(config: &FileConfig) -> Result<Started, RelayStartError> {
         convesso_core::time::Instant::from_millis(0),
     )
     .map_err(|error| RelayStartError::Config(error.to_string()))?;
+    relay
+        .set_boot_epoch(crate::node::unix_millis())
+        .map_err(|error| RelayStartError::Config(error.to_string()))?;
     Ok(Started {
         address,
         created,

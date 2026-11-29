@@ -1,16 +1,17 @@
 //! Version 1's handshake messages, byte for byte (`PROTOCOL.md §3`).
 //!
 //! ```text
-//! first contact, 138 bytes:
+//! first contact, 154 bytes:
 //!   0x01 | 0x01 | initiator index (8, LE) | e (32) | s, encrypted (48)
-//!        | empty payload, encrypted (16) | mac1 (16) | mac2 (16)
+//!        | freshness, encrypted (16 + 16) | mac1 (16) | mac2 (16)
 //! response, 69 bytes:
 //!   0x01 | 0x02 | responder index (8, LE) | initiator index (8, LE) | e (32)
 //!        | decision, encrypted (3 + 16)
-//! decision: 00 00 00 accept | 02 00 00 accept as new | 01 code-lo code-hi refuse
-//! first contact with a payload, 138 + n bytes, 1 <= n <= 1200:
+//! decision: 00 00 00 accept | 00 01 00 accept, payload not taken
+//!         | 02 00 00 accept as new | 01 code-lo code-hi refuse
+//! first contact with a payload, 154 + n bytes, 1 <= n <= 1200:
 //!   0x01 | 0x05 | initiator index (8, LE) | e (32) | s, encrypted (48)
-//!        | payload, encrypted (n + 16) | mac1 (16) | mac2 (16)
+//!        | freshness and payload, encrypted (16 + n + 16) | mac1 (16) | mac2 (16)
 //! ```
 //!
 //! Decoders check lengths and header bytes only; authentication is the Noise
@@ -26,7 +27,7 @@ pub const TYPE_RESPONSE: u8 = 0x02;
 /// Byte 1 of a first contact with a payload.
 pub const TYPE_INITIATION_PAYLOAD: u8 = 0x05;
 /// Byte 1 of a first contact that renews keys the initiator still holds: the
-/// 138 bytes of [`TYPE_INITIATION`], with no payload.
+/// 154 bytes of [`TYPE_INITIATION`], with no payload.
 pub const TYPE_RENEWAL: u8 = 0x06;
 
 /// Whether byte 1 of a version 1 packet names a first contact: an opening,
@@ -39,8 +40,9 @@ pub const fn is_first_contact_type(kind: u8) -> bool {
     )
 }
 
-/// The Noise part of a first contact: `e`, `s` encrypted, empty payload encrypted.
-pub const INITIATION_NOISE_LEN: usize = 32 + 48 + 16;
+/// The Noise part of a first contact: `e`, `s` encrypted, and its freshness
+/// encrypted (`PROTOCOL.md §3`).
+pub const INITIATION_NOISE_LEN: usize = 32 + 48 + super::FRESHNESS_LEN + 16;
 /// The Noise part of a response: `e`, the decision encrypted.
 pub const RESPONSE_NOISE_LEN: usize = 32 + DECISION_LEN + 16;
 /// The plaintext decision.
@@ -84,6 +86,10 @@ pub enum DecisionError {
 pub enum WireDecision {
     /// `00 00 00`.
     Accept,
+    /// `00 01 00`: accepted, the first contact's payload not taken, since
+    /// the first contact was stale (`PROTOCOL.md §3`). Answers only a first
+    /// contact with a payload.
+    AcceptNotTaken,
     /// `02 00 00`: a renewal accepted as a new session, since the responder
     /// holds no live keys to renew.
     AcceptAsNew,
@@ -99,7 +105,7 @@ pub struct FirstContact<'a> {
     pub renewal: bool,
     /// The initiator's index.
     pub initiator_index: Index,
-    /// `e`, `s` encrypted and the empty payload encrypted.
+    /// `e`, `s` encrypted and the freshness encrypted.
     pub noise: &'a [u8; INITIATION_NOISE_LEN],
 }
 
@@ -188,7 +194,7 @@ pub fn parse_first_contact(packet: &[u8]) -> Result<FirstContact<'_>, MessageErr
 }
 
 /// Reads the header of a first contact with a payload, checking its length,
-/// `139 ..= 1338` bytes, before anything else.
+/// `155 ..= 1354` bytes, before anything else.
 ///
 /// # Errors
 ///
@@ -248,6 +254,7 @@ pub fn parse_response(packet: &[u8]) -> Result<Response<'_>, MessageError> {
 pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> {
     match plaintext {
         [0x00, 0x00, 0x00] => Ok(WireDecision::Accept),
+        [0x00, 0x01, 0x00] => Ok(WireDecision::AcceptNotTaken),
         [0x02, 0x00, 0x00] => Ok(WireDecision::AcceptAsNew),
         [0x00 | 0x02, _, _] => Err(DecisionError::AcceptWithCode),
         [0x01, lo, hi] => RefusalCode::from_wire(u16::from_le_bytes([*lo, *hi]))
@@ -263,6 +270,7 @@ pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> 
 pub fn encode_decision(decision: WireDecision) -> [u8; DECISION_LEN] {
     match decision {
         WireDecision::Accept => [0x00, 0x00, 0x00],
+        WireDecision::AcceptNotTaken => [0x00, 0x01, 0x00],
         WireDecision::AcceptAsNew => [0x02, 0x00, 0x00],
         WireDecision::Refuse(code) => {
             let [lo, hi] = code.get().to_le_bytes();

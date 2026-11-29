@@ -34,8 +34,9 @@ use super::messages::{
     WireDecision,
 };
 use super::{
-    Admission, ChannelBinding, Context, ContextTooLong, Decision, Entropy, Index, MAX_PAYLOAD,
-    NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN, RefusalCode,
+    Admission, ChannelBinding, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index,
+    MAX_PAYLOAD, NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN,
+    RefusalCode,
 };
 use crate::dos::{self, Bucket, CookieSecret, Source, SourceKey};
 use crate::identity::{Identity, PeerId};
@@ -160,6 +161,9 @@ pub struct Pending {
     accepted: u64,
     completed: Completed,
     opens: bool,
+    /// Whether its first contact was fresh: a stale one never displaces a
+    /// fresh one, and is the first to give way (`PROTOCOL.md §3`).
+    fresh: bool,
 }
 
 impl crate::storage::Empty for Pending {
@@ -173,7 +177,62 @@ impl crate::storage::Empty for Pending {
         accepted: 0,
         completed: Completed::EMPTY,
         opens: false,
+        fresh: false,
     };
+}
+
+/// What a responder remembers of a peer's freshness: the newest ordered
+/// `(epoch, stamp)`, and the newest stamp of each of the two random boot ids
+/// seen last (`PROTOCOL.md §3`). All zeros when empty (`DESIGN.md §2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Freshness {
+    /// The newest ordered `(boot, stamp)`; a boot of 0, which no ordered boot
+    /// is (its top bit is set), for none.
+    ordered: (u64, u64),
+    /// The newest stamp of each of the two random boot ids seen last; an id
+    /// of 0, which no endpoint draws, for none.
+    random: [(u64, u64); 2],
+    /// When it was last fresh, in the order the responder keeps.
+    seen: u64,
+}
+
+impl crate::storage::Empty for Freshness {
+    const EMPTY: Self = Self {
+        ordered: (0, 0),
+        random: [(0, 0); 2],
+        seen: 0,
+    };
+}
+
+impl Freshness {
+    /// Whether a first contact of `boot` and `stamp` is fresh, and if so
+    /// remembers it.
+    fn judge(&mut self, boot: u64, stamp: u64) -> bool {
+        if boot & crate::identity::ORDERED != 0 {
+            // An empty record's (0, 0) is below every ordered boot.
+            let fresh = (boot, stamp) > self.ordered;
+            if fresh {
+                self.ordered = (boot, stamp);
+            }
+            return fresh;
+        }
+        match self
+            .random
+            .iter_mut()
+            .find(|(id, _)| *id == boot && boot != 0)
+        {
+            Some((_, last)) if stamp > *last => {
+                *last = stamp;
+                true
+            }
+            Some(_) => false,
+            None => {
+                // A boot not remembered: fresh, in place of the older one.
+                self.random = [(boot, stamp), self.random[0]];
+                true
+            }
+        }
+    }
 }
 
 impl Pending {
@@ -226,6 +285,12 @@ impl Pending {
         &mut self.completed
     }
 
+    /// Whether its first contact was fresh.
+    #[cfg(test)]
+    pub(crate) const fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
     /// When the handshake completed: its keys expire 180 s after this.
     pub(crate) fn completed_at(&self) -> Instant {
         Instant::from_millis(
@@ -257,6 +322,13 @@ pub struct Responder<C: Config> {
     cookie_secret: CookieSecret,
     recent: C::RecentEphemerals<[u8; 32], Instant>,
     rates: C::SourceRates<SourceKey, Bucket>,
+    /// Each admitted peer's freshness; and, on a profile that keeps an
+    /// index, the same peers by when they were last fresh, so that a full
+    /// table forgets the oldest first. A bounded profile finds the oldest
+    /// by a walk of its few entries, and keeps no such table.
+    fresh: C::Peers<PeerId, Freshness>,
+    fresh_order: C::Indices<u64, PeerId>,
+    fresh_seq: u64,
     #[cfg(test)]
     pub(crate) diffie_hellmans: usize,
 }
@@ -289,6 +361,9 @@ impl<C: Config> Responder<C> {
         cookie_secret: CookieSecret::EMPTY,
         recent: <C::RecentEphemerals<[u8; 32], Instant> as Table<[u8; 32], Instant>>::EMPTY,
         rates: <C::SourceRates<SourceKey, Bucket> as Table<SourceKey, Bucket>>::EMPTY,
+        fresh: <C::Peers<PeerId, Freshness> as Table<PeerId, Freshness>>::EMPTY,
+        fresh_order: <C::Indices<u64, PeerId> as Table<u64, PeerId>>::EMPTY,
+        fresh_seq: 0,
         #[cfg(test)]
         diffie_hellmans: 0,
     };
@@ -307,6 +382,7 @@ impl<C: Config> Responder<C> {
         self.pending.reserve(sizes.pending);
         self.recent.reserve(sizes.recent_ephemerals);
         self.rates.reserve(sizes.source_rates);
+        self.fresh.reserve(sizes.peers);
     }
 
     /// Serves `context`, reached under `access`. A first contact in a context
@@ -574,20 +650,40 @@ impl<C: Config> Responder<C> {
         };
         let psk = psk.unwrap_or(NO_PSK);
 
+        // Freshness is judged once the peer is admitted (`PROTOCOL.md §3`):
+        // a stale first contact is answered, so that no clock refuses
+        // anyone, and has no effect before its confirmation.
+        let fresh = decision != WireDecision::Accept || {
+            let mut boot = [0u8; 8];
+            let mut stamp = [0u8; 8];
+            boot.copy_from_slice(initiation.get(80..88).unwrap_or(&[0; 8]));
+            stamp.copy_from_slice(initiation.get(88..96).unwrap_or(&[0; 8]));
+            self.judge(&peer, u64::from_le_bytes(boot), u64::from_le_bytes(stamp))
+        };
         let mut responder_index = draw_index(self.identity.as_ref(), entropy);
         if decision == WireDecision::Accept {
             let bound = matches!(access, Access::Bound(_));
-            match self.make_room(&peer, &context, bound, entropy) {
-                Some(index) => responder_index = index,
-                None => decision = WireDecision::Refuse(RefusalCode::CAPACITY_EXHAUSTED),
+            match self.make_room(&peer, &context, bound, fresh, entropy) {
+                Room::Index(index) => responder_index = index,
+                Room::Refuse => decision = WireDecision::Refuse(RefusalCode::CAPACITY_EXHAUSTED),
+                // A stale first contact never takes a fresh one's place, nor
+                // is refused: a refusal would end a dial whose newer attempts
+                // are pending.
+                Room::Drop => return Silent,
             }
+        }
+        if decision == WireDecision::Accept && !fresh && payload_len > 0 {
+            decision = WireDecision::AcceptNotTaken;
         }
         // A renewal of keys this side does not hold opens a session, and the
         // initiator is told so (`PROTOCOL.md §3`).
         if decision == WireDecision::Accept && first.renewal && stands == Standing::NoKeys {
             decision = WireDecision::AcceptAsNew;
         }
-        let accepted = matches!(decision, WireDecision::Accept | WireDecision::AcceptAsNew);
+        let accepted = matches!(
+            decision,
+            WireDecision::Accept | WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken
+        );
 
         let mut ephemeral = [0u8; 32];
         entropy.fill(&mut ephemeral);
@@ -617,6 +713,7 @@ impl<C: Config> Responder<C> {
                 accepted: self.accepted,
                 completed,
                 opens: !first.renewal || decision == WireDecision::AcceptAsNew,
+                fresh,
             };
             // Room was made above; an acceptance is never sent without its state.
             if self.pending.insert(responder_index, pending).is_err() {
@@ -624,9 +721,9 @@ impl<C: Config> Responder<C> {
             }
         }
         out.copy_from_slice(&response);
-        if accepted && payload_len > 0 {
-            // The plaintext follows `e` and the encrypted `s`.
-            let at = 32 + 48;
+        if accepted && fresh && payload_len > 0 {
+            // The plaintext follows `e`, the encrypted `s` and the freshness.
+            let at = 32 + 48 + FRESHNESS_LEN;
             let (Some(field), Some(payload)) = (
                 out_payload.get_mut(..payload_len),
                 initiation.get(at..at + payload_len),
@@ -688,10 +785,11 @@ impl<C: Config> Responder<C> {
     }
 
     /// Tries each served context with the one `es` result; the first that
-    /// decrypts wins. A message without a payload must decrypt to an empty
-    /// one; a message with a payload is tried only under the contexts that
-    /// accept one. Returns the context, its access and the payload's length,
-    /// the plaintext left in `buffer`.
+    /// decrypts wins. A message without a payload must decrypt to its
+    /// freshness alone; a message with a payload is tried only under the
+    /// contexts that accept one. Returns the context, its access and the
+    /// application payload's length, the plaintext (freshness, then payload)
+    /// left in `buffer`.
     ///
     /// A wrong context fails at the initiator's static key, before `ss`: each
     /// costs a hash and an AEAD, never a Diffie-Hellman.
@@ -716,8 +814,8 @@ impl<C: Config> Responder<C> {
             let prologue = context.prologue(kind, &mut prologue);
             buffer.copy_from_slice(message);
             match noise::read_initiation(identity.secret(), prologue, re, es, buffer) {
-                Ok((read, len)) if len == expected => {
-                    found = Some((read, *context, served.access, len));
+                Ok((read, len)) if len == FRESHNESS_LEN + expected => {
+                    found = Some((read, *context, served.access, expected));
                     done = true;
                 }
                 // A payload where there must be none: no context will do better.
@@ -738,49 +836,123 @@ impl<C: Config> Responder<C> {
         peer: &PeerId,
         context: &Context,
         bound: bool,
+        fresh: bool,
         entropy: &mut impl Entropy,
-    ) -> Option<Index> {
+    ) -> Room {
         let full = self
             .pending
             .capacity()
             .is_some_and(|capacity| self.pending.len() >= capacity);
-        if bound && full {
-            let mut oldest: Option<(u64, Index)> = None;
-            self.pending.for_each(|index, pending| {
-                if pending.context != *context
-                    && oldest.is_none_or(|(accepted, _)| pending.accepted < accepted)
+        // The oldest pending handshake that `take` allows, a stale one first.
+        let oldest = |pending_table: &C::Pending<Index, Pending>,
+                      take: &dyn Fn(&Pending) -> bool| {
+            let mut oldest: Option<(bool, u64, Index)> = None;
+            pending_table.for_each(|index, pending| {
+                if take(pending)
+                    && oldest.is_none_or(|(was_fresh, accepted, _)| {
+                        (pending.fresh, pending.accepted) < (was_fresh, accepted)
+                    })
                 {
-                    oldest = Some((pending.accepted, *index));
+                    oldest = Some((pending.fresh, pending.accepted, *index));
                 }
             });
-            if let Some((_, index)) = oldest {
+            oldest
+        };
+        if bound && full {
+            let other =
+                |pending: &Pending| pending.context != *context && (fresh || !pending.fresh);
+            if let Some((_, _, index)) = oldest(&self.pending, &other) {
                 self.pending.remove(&index);
             }
         }
         let mut from_peer = 0;
-        let mut oldest: Option<(u64, Index)> = None;
-        self.pending.for_each(|index, pending| {
+        self.pending.for_each(|_, pending| {
             if pending.peer == *peer {
                 from_peer += 1;
-                if oldest.is_none_or(|(accepted, _)| pending.accepted < accepted) {
-                    oldest = Some((pending.accepted, *index));
-                }
             }
         });
-        if from_peer >= PENDING_PER_PEER {
-            if let Some((_, index)) = oldest {
-                self.pending.remove(&index);
-            }
-        } else if self
+        let full = self
             .pending
             .capacity()
-            .is_some_and(|capacity| self.pending.len() >= capacity)
-        {
-            return None;
+            .is_some_and(|capacity| self.pending.len() >= capacity);
+        if from_peer >= PENDING_PER_PEER {
+            let same = |pending: &Pending| pending.peer == *peer && (fresh || !pending.fresh);
+            match oldest(&self.pending, &same) {
+                Some((_, _, index)) => {
+                    self.pending.remove(&index);
+                }
+                None => return Room::Drop,
+            }
+        } else if full {
+            // A fresh first contact takes the place of the oldest stale one;
+            // a stale one takes none.
+            let stale = |pending: &Pending| !pending.fresh;
+            match oldest(&self.pending, &stale) {
+                Some((_, _, index)) if fresh => {
+                    self.pending.remove(&index);
+                }
+                _ if fresh => return Room::Refuse,
+                _ => return Room::Drop,
+            }
         }
-        (0..INDEX_DRAWS)
+        match (0..INDEX_DRAWS)
             .map(|_| draw_index(self.identity.as_ref(), entropy))
             .find(|index| self.pending.get(index).is_none())
+        {
+            Some(index) => Room::Index(index),
+            None => Room::Refuse,
+        }
+    }
+
+    /// Whether a first contact of `peer` carrying `boot` and `stamp` is
+    /// fresh, remembering it when it is (`PROTOCOL.md §3`). A peer not
+    /// remembered is fresh, and takes the place of the peer least recently
+    /// fresh when the table is full.
+    fn judge(&mut self, peer: &PeerId, boot: u64, stamp: u64) -> bool {
+        self.fresh_seq += 1;
+        let seq = self.fresh_seq;
+        if let Some(record) = self.fresh.get_mut(peer) {
+            if !record.judge(boot, stamp) {
+                return false;
+            }
+            let previous = core::mem::replace(&mut record.seen, seq);
+            if C::INDEXED {
+                self.fresh_order.remove(&previous);
+                let _ = self.fresh_order.insert(seq, *peer);
+            }
+            return true;
+        }
+        let full = self
+            .fresh
+            .capacity()
+            .is_some_and(|capacity| self.fresh.len() >= capacity);
+        if full {
+            let forgotten = if C::INDEXED {
+                let oldest = self.fresh_order.first().map(|(&at, &peer)| (at, peer));
+                if let Some((at, _)) = oldest {
+                    self.fresh_order.remove(&at);
+                }
+                oldest.map(|(_, peer)| peer)
+            } else {
+                let mut oldest: Option<(u64, PeerId)> = None;
+                self.fresh.for_each(|peer, record| {
+                    if oldest.is_none_or(|(seen, _)| record.seen < seen) {
+                        oldest = Some((record.seen, *peer));
+                    }
+                });
+                oldest.map(|(_, peer)| peer)
+            };
+            if let Some(forgotten) = forgotten {
+                self.fresh.remove(&forgotten);
+            }
+        }
+        let mut record = <Freshness as crate::storage::Empty>::EMPTY;
+        record.judge(boot, stamp);
+        record.seen = seq;
+        if self.fresh.insert(*peer, record).is_ok() && C::INDEXED {
+            let _ = self.fresh_order.insert(seq, *peer);
+        }
+        true
     }
 
     /// Discards every pending handshake whose expiry has passed. Sends nothing.
@@ -870,6 +1042,18 @@ impl<C: Config> Responder<C> {
     pub(crate) const fn identity(&self) -> Option<&Identity> {
         self.identity.as_ref()
     }
+}
+
+/// Where a new pending handshake goes.
+enum Room {
+    /// Under this index.
+    Index(Index),
+    /// Nowhere: refused for capacity, as a fresh first contact is when every
+    /// pending handshake is fresh.
+    Refuse,
+    /// Nowhere, and silently: a stale first contact that would have to take
+    /// a fresh one's place.
+    Drop,
 }
 
 /// A first contact's fields the responder works on, of either type.

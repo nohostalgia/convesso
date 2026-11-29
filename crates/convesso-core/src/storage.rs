@@ -1034,7 +1034,9 @@ impl Server {
     pub const SIZES: Sizes = Sizes {
         contexts: usize::MAX,
         sessions: usize::MAX,
-        peers: usize::MAX,
+        // The peers whose freshness is remembered (`PROTOCOL.md §3`): about
+        // 25 MB at most, the least recently fresh forgotten first.
+        peers: 262_144,
         pending: 4096,
         recent_ephemerals: 4096,
         source_rates: 4096,
