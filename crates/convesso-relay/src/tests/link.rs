@@ -436,3 +436,91 @@ fn stopping_is_not_unavailability() {
         world.clients[0].events
     );
 }
+
+// --- links that do not authenticate --------------------------------------------------
+
+/// A relay with nothing else: links opened on it directly, as a driver does.
+fn bare_relay(config: Config) -> crate::Relay<Open, TestEntropy> {
+    crate::Relay::new(identity(0), Open, TestEntropy(9), config, t(0)).unwrap()
+}
+
+/// The bytes the relay wrote on link `id` since the last call, and whether it
+/// closed it.
+fn written(relay: &mut crate::Relay<Open, TestEntropy>, id: crate::LinkId) -> (usize, usize, bool) {
+    let (mut writes, mut bytes, mut closed) = (0, 0, false);
+    while let Some(action) = relay.next_action() {
+        match action {
+            crate::Action::Link { id: link, bytes: b } if link == id => {
+                writes += 1;
+                bytes += b.len();
+            }
+            crate::Action::Close { id: link } if link == id => closed = true,
+            _ => {}
+        }
+    }
+    (writes, bytes, closed)
+}
+
+/// Scenario: a flood of keep-alives gets one answer. 100,000 keep-alives in
+/// one read, on a link that never authenticated, are answered with one.
+#[test]
+fn a_flood_of_keepalives_gets_one_answer() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    let _ = written(&mut relay, 1);
+    let mut bytes = PREAMBLE.to_vec();
+    bytes.extend(std::iter::repeat_n(0u8, 2 * 100_000));
+    relay.link_bytes(1, &bytes, t(1));
+    assert_eq!(written(&mut relay, 1), (1, 2, false));
+}
+
+/// A keep-alive that comes less than a second after the last answer is
+/// answered once, a second after it: none goes unanswered, and none is
+/// answered twice.
+#[test]
+fn a_keepalive_too_soon_is_answered_a_second_after_the_last() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    relay.link_bytes(1, &PREAMBLE, t(1));
+    let _ = written(&mut relay, 1);
+    relay.link_bytes(1, &[0, 0], t(10));
+    assert_eq!(written(&mut relay, 1), (1, 2, false), "answered at once");
+    relay.link_bytes(1, &[0, 0, 0, 0], t(500));
+    assert_eq!(written(&mut relay, 1), (0, 0, false), "owed");
+    let next = relay.poll(t(600));
+    assert_eq!(next, Some(t(1010)), "due a second after the last answer");
+    let _ = relay.poll(t(1010));
+    assert_eq!(written(&mut relay, 1), (1, 2, false), "answered once");
+    let _ = relay.poll(t(5000));
+    assert_eq!(written(&mut relay, 1), (0, 0, false), "and not again");
+}
+
+/// Scenario: a link that stops reading is closed, not fed. Its keep-alive
+/// answers count against its backlog, which its writer never empties; the
+/// relay closes it there, having held no more than the bound.
+#[test]
+fn a_link_that_stops_reading_is_closed_not_fed() {
+    let config = Config {
+        queue_per_recipient: 100,
+        ..Config::default()
+    };
+    let mut relay = bare_relay(config);
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    relay.link_bytes(1, &PREAMBLE, t(1));
+    let mut total = 0;
+    let mut closed = false;
+    for second in 0..200 {
+        relay.link_bytes(1, &[0, 0], t(1 + second * 1_100));
+        let (_, bytes, done) = written(&mut relay, 1);
+        total += bytes;
+        if done {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "closed at its backlog");
+    assert!(total <= 100, "held {total} bytes, the bound is 100");
+}

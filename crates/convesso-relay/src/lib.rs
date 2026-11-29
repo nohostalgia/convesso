@@ -148,6 +148,13 @@ const PENDING_FOR: Duration = Duration::from_secs(5);
 /// carried packet, sealed.
 const MAX_OUT: usize = 2048;
 
+/// A link gets at most one keep-alive answer this often: those that arrive
+/// sooner are answered once, when it is up. A client sends one a minute and
+/// waits 20 seconds for its answer, so a second costs it nothing, while a
+/// flood of keep-alives costs the relay one answer a second. Sends at most
+/// what a client asked for.
+const ANSWER_EVERY: Duration = Duration::from_secs(1);
+
 /// A client with no link, no proven UDP and no session for this long is
 /// forgotten: nothing could reach it anyway, and a relay open to everyone must
 /// not keep every key that ever handshook.
@@ -375,6 +382,11 @@ struct LinkState {
     last_received: Instant,
     bound: Option<[u8; 32]>,
     backlog: usize,
+    /// When the link last got a keep-alive answer.
+    answered: Option<Instant>,
+    /// A keep-alive arrived too soon after the last answer: it is answered
+    /// at `answered + ANSWER_EVERY`.
+    answer_owed: bool,
 }
 
 struct IpState {
@@ -536,12 +548,11 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 last_received: now,
                 bound: None,
                 backlog: 0,
+                answered: None,
+                answer_owed: false,
             },
         );
-        self.actions.push_back(Action::Link {
-            id,
-            bytes: PREAMBLE.to_vec(),
-        });
+        self.write_control(id, &PREAMBLE);
         true
     }
 
@@ -560,6 +571,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
     /// Bytes read from link `id`.
     pub fn link_bytes(&mut self, id: LinkId, bytes: &[u8], now: Instant) {
         let mut at = 0;
+        let mut keepalives = false;
         loop {
             let Some(link) = self.links.get_mut(&id) else {
                 return;
@@ -569,13 +581,11 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             let (used, result) = link.deframer.feed(bytes.get(at..).unwrap_or_default());
             at += used;
             match result {
-                Deframed::NeedMore => return,
-                // Answered, so that the client can tell a live link from a dead
-                // one; the relay starts none.
-                Deframed::KeepAlive => self.actions.push_back(Action::Link {
-                    id,
-                    bytes: framing::KEEPALIVE.to_vec(),
-                }),
+                Deframed::NeedMore => break,
+                // Answered, so that the client can tell a live link from a
+                // dead one, once for all those read here; the relay starts
+                // none.
+                Deframed::KeepAlive => keepalives = true,
                 Deframed::Packet(packet) => {
                     let mut packet = packet.to_vec();
                     self.packet(&mut packet, Dest::Link(id), from.ip(), now);
@@ -587,6 +597,46 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 }
             }
         }
+        if keepalives {
+            self.keepalive_received(id, now);
+        }
+    }
+
+    /// A link carried one or more keep-alives: answered now, or once
+    /// [`ANSWER_EVERY`] has passed since the last answer.
+    fn keepalive_received(&mut self, id: LinkId, now: Instant) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        let due = link
+            .answered
+            .is_none_or(|at| now >= at.saturating_add(ANSWER_EVERY));
+        if due {
+            link.answered = Some(now);
+            link.answer_owed = false;
+            self.write_control(id, &framing::KEEPALIVE);
+        } else {
+            link.answer_owed = true;
+        }
+    }
+
+    /// Writes bytes the relay owes a link itself, its preamble or a
+    /// keep-alive answer. They count against the link's backlog as frames
+    /// do; a link that cannot take them has stopped reading, and is closed.
+    fn write_control(&mut self, id: LinkId, bytes: &[u8]) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        if link.backlog + bytes.len() > self.config.queue_per_recipient {
+            self.actions.push_back(Action::Close { id });
+            self.forget_link(id);
+            return;
+        }
+        link.backlog += bytes.len();
+        self.actions.push_back(Action::Link {
+            id,
+            bytes: bytes.to_vec(),
+        });
     }
 
     /// A UDP datagram from `from`.
@@ -615,10 +665,29 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             self.actions.push_back(Action::Close { id });
             self.forget_link(id);
         }
+        let owed: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, link)| {
+                link.answer_owed
+                    && link
+                        .answered
+                        .is_none_or(|at| now >= at.saturating_add(ANSWER_EVERY))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owed {
+            self.keepalive_received(id, now);
+        }
         self.prune(now);
         let mut next = self.drain(now);
         for link in self.links.values() {
-            let due = link.last_received.saturating_add(silence);
+            let mut due = link.last_received.saturating_add(silence);
+            if link.answer_owed
+                && let Some(at) = link.answered
+            {
+                due = due.min(at.saturating_add(ANSWER_EVERY));
+            }
             next = Some(next.map_or(due, |n: Instant| n.min(due)));
         }
         next
