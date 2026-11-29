@@ -11,6 +11,7 @@
 
 extern crate std;
 
+use std::format;
 use std::vec;
 use std::vec::Vec;
 
@@ -24,7 +25,9 @@ use super::*;
 use crate::dos::Source;
 use crate::identity::{Address, Identity, PeerId};
 use crate::noise::{self, CipherState};
-use crate::storage::Mcu;
+#[cfg(feature = "alloc")]
+use crate::storage::Server;
+use crate::storage::{Config, Mcu};
 use crate::time::Instant;
 use crate::wire::{Mac1Key, Version, VersionNotSupported};
 
@@ -1550,8 +1553,8 @@ fn handshake_time() {
 
 const OTHER_SOURCE: Source<'static> = Source::Direct(&[198, 51, 100, 7, 0xCA, 0x6C]);
 
-fn answer_from(
-    responder: &mut Responder<Mcu>,
+fn answer_from<C: Config>(
+    responder: &mut Responder<C>,
     packet: &[u8],
     source: Source<'_>,
     now: Instant,
@@ -1567,18 +1570,26 @@ fn answer_from(
 }
 
 /// Fills the responder's load bucket (burst 5 for `Mcu`) at `now`.
-fn exhaust(responder: &mut Responder<Mcu>, now: Instant, entropy: &mut TestEntropy) {
-    for _ in 0..5 {
+fn exhaust<C: Config>(responder: &mut Responder<C>, now: Instant, entropy: &mut TestEntropy) {
+    for _ in 0..C::LOAD_BURST {
         let (_, first) = dial(entropy, None);
-        let reply = answer(responder, &first, now, &mut Fixed::accept(), entropy).unwrap();
+        let reply = answer_from(
+            responder,
+            &first,
+            SOURCE,
+            now,
+            &mut Fixed::accept(),
+            entropy,
+        )
+        .unwrap();
         assert_eq!(reply.len(), RESPONSE_LEN);
     }
 }
 
 /// The cookie a responder would give `source`, obtained the honest way: a
 /// first contact without mac2 under load, and its cookie reply opened.
-fn cookie_for(
-    responder: &mut Responder<Mcu>,
+fn cookie_for<C: Config>(
+    responder: &mut Responder<C>,
     source: Source<'_>,
     now: Instant,
     entropy: &mut TestEntropy,
@@ -1694,7 +1705,7 @@ fn under_load_each_source_has_its_rate() {
     let other_cookie = cookie_for(&mut responder, OTHER_SOURCE, t(0), &mut entropy);
 
     let mut outcomes = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..3 {
         let packet = with_mac2(&mut entropy, &cookie);
         outcomes.push(
             answer(
@@ -1707,8 +1718,9 @@ fn under_load_each_source_has_its_rate() {
             .is_some(),
         );
     }
-    assert_eq!(outcomes, [true, true, true, true, true, false]);
-    assert_eq!(responder.diffie_hellmans, 5 + 5);
+    // The microcontroller profile: a burst of 2 from one source.
+    assert_eq!(outcomes, [true, true, false]);
+    assert_eq!(responder.diffie_hellmans, 5 + 2);
 
     let packet = with_mac2(&mut entropy, &other_cookie);
     assert!(
@@ -1722,7 +1734,158 @@ fn under_load_each_source_has_its_rate() {
         )
         .is_some()
     );
-    assert_eq!(responder.diffie_hellmans, 5 + 5 + 1);
+    assert_eq!(responder.diffie_hellmans, 5 + 2 + 1);
+}
+
+/// Under load, a first contact with a valid `mac2` from `source`, answered or
+/// not.
+fn passes<C: Config>(
+    responder: &mut Responder<C>,
+    source: &[u8],
+    cookies: &mut std::collections::BTreeMap<Vec<u8>, crate::dos::Cookie>,
+    now: Instant,
+    entropy: &mut TestEntropy,
+) -> bool {
+    let cookie = match cookies.get(source) {
+        Some(cookie) => *cookie,
+        None => {
+            let cookie = cookie_for(responder, Source::Direct(source), now, entropy);
+            cookies.insert(source.to_vec(), cookie);
+            cookie
+        }
+    };
+    let packet = with_mac2(entropy, &cookie);
+    answer_from(
+        responder,
+        &packet,
+        Source::Direct(source),
+        now,
+        &mut Fixed::accept(),
+        entropy,
+    )
+    .is_some()
+}
+
+/// An IP source in the drivers' encoding.
+fn ip_source(text: &str) -> Vec<u8> {
+    let (bytes, len) = crate::dos::encode_ip(text.parse().unwrap());
+    bytes[..len].to_vec()
+}
+
+/// Scenario: a server's source rate under load. On the server profile, 21
+/// first contacts at once from one source with a valid `mac2`: 20 are
+/// answered, the burst; then 50 a second.
+#[cfg(feature = "alloc")]
+#[test]
+fn under_load_a_server_answers_a_sources_burst() {
+    let mut entropy = TestEntropy(2410);
+    let mut responder: Responder<Server> = Responder::new(identity(RESPONDER), &[CONTEXT]).unwrap();
+    responder.overload(t(0));
+    let mut cookies = std::collections::BTreeMap::new();
+    let source = ip_source("192.0.2.1:51820");
+    let answered = (0..21)
+        .filter(|_| passes(&mut responder, &source, &mut cookies, t(0), &mut entropy))
+        .count();
+    assert_eq!(answered, 20);
+    // 50 a second: one every 20 ms, the load bucket spent again first.
+    responder.overload(t(20));
+    assert!(passes(
+        &mut responder,
+        &source,
+        &mut cookies,
+        t(20),
+        &mut entropy
+    ));
+    assert!(!passes(
+        &mut responder,
+        &source,
+        &mut cookies,
+        t(20),
+        &mut entropy
+    ));
+}
+
+/// Scenario: ports and the addresses of one /64 are one source. Under load,
+/// 100 ports of one IPv4 address, and 100 addresses of one IPv6 /64, are each
+/// answered for one source's burst, and another address still is.
+#[test]
+fn under_load_ports_and_a_v6_prefix_are_one_source() {
+    let mut entropy = TestEntropy(2420);
+    let mut responder = responder();
+    exhaust(&mut responder, t(0), &mut entropy);
+    let mut cookies = std::collections::BTreeMap::new();
+    let mut count = |sources: &[Vec<u8>], entropy: &mut TestEntropy| {
+        sources
+            .iter()
+            .filter(|source| passes(&mut responder, source, &mut cookies, t(0), entropy))
+            .count()
+    };
+    let ports: Vec<_> = (0..100)
+        .map(|port| ip_source(&format!("192.0.2.1:{}", 1000 + port)))
+        .collect();
+    assert_eq!(count(&ports, &mut entropy), 2);
+    let hosts: Vec<_> = (0..100)
+        .map(|host| ip_source(&format!("[2001:db8:1:2::{:x}]:1000", host + 1)))
+        .collect();
+    assert_eq!(count(&hosts, &mut entropy), 2);
+    // Another address: its own burst, within what is left of the cap of 5.
+    assert_eq!(count(&[ip_source("198.51.100.7:1000")], &mut entropy), 1);
+}
+
+/// Scenario: rotating sources are held to the cap. Under load, on the
+/// microcontroller profile, 50 sources at once, then 50 others a second
+/// later: 5 are answered each time, the cap, never their bursts together.
+#[test]
+fn under_load_rotating_sources_are_held_to_the_cap() {
+    let mut entropy = TestEntropy(2430);
+    let mut responder = responder();
+    exhaust(&mut responder, t(0), &mut entropy);
+    let mut cookies = std::collections::BTreeMap::new();
+    for second in 0..2u64 {
+        if second == 1 {
+            // A second later the load bucket has refilled: spent again.
+            exhaust(&mut responder, t(1000), &mut entropy);
+        }
+        let answered = (0..50u32)
+            .filter(|n| {
+                let source = ip_source(&format!("10.{second}.0.{}:1000", n + 1));
+                passes(
+                    &mut responder,
+                    &source,
+                    &mut cookies,
+                    t(1000 * second),
+                    &mut entropy,
+                )
+            })
+            .count();
+        assert_eq!(answered, 5, "second {second}");
+    }
+    assert_eq!(responder.diffie_hellmans, 5 + 5 + 5 + 5);
+}
+
+/// Scenario: a server's cap under load. 1,000 sources sending 10 first
+/// contacts each at once, all with a valid `mac2`: within their bursts, no
+/// more than 4,000 are answered, the cap.
+#[cfg(feature = "alloc")]
+#[test]
+#[ignore = "4,000 Diffie-Hellmans: run with --ignored"]
+fn under_load_a_server_answers_no_more_than_its_cap() {
+    let mut entropy = TestEntropy(2440);
+    let mut responder: Responder<Server> = Responder::new(identity(RESPONDER), &[CONTEXT]).unwrap();
+    responder.overload(t(0));
+    let mut cookies = std::collections::BTreeMap::new();
+    let sources: Vec<_> = (0..1000u32)
+        .map(|n| ip_source(&format!("10.0.{}.{}:1000", n / 250, n % 250 + 1)))
+        .collect();
+    let mut answered = 0;
+    for _ in 0..10 {
+        for source in &sources {
+            if passes(&mut responder, source, &mut cookies, t(0), &mut entropy) {
+                answered += 1;
+            }
+        }
+    }
+    assert_eq!(answered, 4000);
 }
 
 /// A direct source longer than 32 bytes is a driver bug: the packet is dropped.

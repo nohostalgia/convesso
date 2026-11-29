@@ -319,6 +319,8 @@ pub struct Responder<C: Config> {
     pending: C::Pending<Index, Pending>,
     accepted: u64,
     load: Option<Bucket>,
+    /// Under load, the first contacts with a valid `mac2` over all sources.
+    load_cap: Option<Bucket>,
     cookie_secret: CookieSecret,
     recent: C::RecentEphemerals<[u8; 32], Instant>,
     rates: C::SourceRates<SourceKey, Bucket>,
@@ -358,6 +360,7 @@ impl<C: Config> Responder<C> {
         pending: <C::Pending<Index, Pending> as Table<Index, Pending>>::EMPTY,
         accepted: 0,
         load: None,
+        load_cap: None,
         cookie_secret: CookieSecret::EMPTY,
         recent: <C::RecentEphemerals<[u8; 32], Instant> as Table<[u8; 32], Instant>>::EMPTY,
         rates: <C::SourceRates<SourceKey, Bucket> as Table<SourceKey, Bucket>>::EMPTY,
@@ -452,6 +455,13 @@ impl<C: Config> Responder<C> {
     pub fn accept_payload(&mut self, context: &[u8]) -> Result<(), ResponderError> {
         let context = Context::new(context).map_err(ResponderError::ContextTooLong)?;
         self.set_accepts_payload(&context, true)
+    }
+
+    /// Puts the responder under load at `now`: its load bucket empty, as
+    /// after its burst of first contacts, without their Diffie-Hellmans.
+    #[cfg(test)]
+    pub(crate) fn overload(&mut self, now: Instant) {
+        self.load = Some(Bucket::full(0, now));
     }
 
     /// Whether `context` is served and accepts first contacts with a payload.
@@ -605,8 +615,27 @@ impl<C: Config> Responder<C> {
             if !dos::verify_mac2(&cookie, packet) {
                 return self.cookie_reply(packet, first.initiator_index, &cookie, entropy, out);
             }
-            if !dos::take_source_token(&mut self.rates, source, now) {
+            // Its source's rate, the source an IP prefix whatever its ports,
+            // and the cap over all sources (`PROTOCOL.md §4`). The cap is only
+            // looked at first, so that a first contact its source refuses
+            // spends none of it.
+            let cap = self
+                .load_cap
+                .get_or_insert_with(|| Bucket::full(C::LOAD_CAP_BURST, now));
+            if !cap.ready(C::LOAD_CAP_PER_SECOND, C::LOAD_CAP_BURST, now) {
                 return Silent;
+            }
+            if !dos::take_source_token(
+                &mut self.rates,
+                source.rate_key(),
+                C::SOURCE_RATE_PER_SECOND,
+                C::SOURCE_BURST,
+                now,
+            ) {
+                return Silent;
+            }
+            if let Some(cap) = self.load_cap.as_mut() {
+                cap.take(C::LOAD_CAP_PER_SECOND, C::LOAD_CAP_BURST, now);
             }
         }
 

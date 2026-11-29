@@ -757,6 +757,16 @@ pub trait Config {
     const LOAD_RATE_PER_SECOND: u32;
     /// How many such first contacts may arrive at once.
     const LOAD_BURST: u32;
+    /// Under load, first contacts with a valid `mac2` a second from one
+    /// source, an IP prefix (`PROTOCOL.md §4`): never above the load rate.
+    const SOURCE_RATE_PER_SECOND: u32;
+    /// Under load, such first contacts from one source at once.
+    const SOURCE_BURST: u32;
+    /// Under load, first contacts with a valid `mac2` a second over all
+    /// sources together.
+    const LOAD_CAP_PER_SECOND: u32;
+    /// Under load, such first contacts at once over all sources.
+    const LOAD_CAP_BURST: u32;
     /// Where an endpoint keeps the closes of the sessions it evicted, until
     /// the next polls send them (`PROTOCOL.md §5`). Bounded.
     type Farewells<K: Ord, V: Empty>: Table<K, V> + Default;
@@ -804,6 +814,14 @@ pub struct Sizes {
     pub load_rate_per_second: u32,
     /// First contacts that may arrive at once.
     pub load_burst: u32,
+    /// Under load, first contacts with a valid `mac2` a second from one source.
+    pub source_rate_per_second: u32,
+    /// Under load, such first contacts from one source at once.
+    pub source_burst: u32,
+    /// Under load, first contacts with a valid `mac2` a second over all sources.
+    pub load_cap_per_second: u32,
+    /// Under load, such first contacts at once over all sources.
+    pub load_cap_burst: u32,
     /// Sessions that may be evicted between two polls, their closes waiting.
     pub farewells: usize,
     /// Unknown-index signals a second.
@@ -890,6 +908,10 @@ macro_rules! __fixed_config {
                 $crate::storage::FixedTable<K, V, { $name::SIZES.excluded }>;
             const LOAD_RATE_PER_SECOND: u32 = $name::SIZES.load_rate_per_second;
             const LOAD_BURST: u32 = $name::SIZES.load_burst;
+            const SOURCE_RATE_PER_SECOND: u32 = $name::SIZES.source_rate_per_second;
+            const SOURCE_BURST: u32 = $name::SIZES.source_burst;
+            const LOAD_CAP_PER_SECOND: u32 = $name::SIZES.load_cap_per_second;
+            const LOAD_CAP_BURST: u32 = $name::SIZES.load_cap_burst;
             type Farewells<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::FixedTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
@@ -930,6 +952,10 @@ macro_rules! __growable_config {
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.excluded }>;
             const LOAD_RATE_PER_SECOND: u32 = $name::SIZES.load_rate_per_second;
             const LOAD_BURST: u32 = $name::SIZES.load_burst;
+            const SOURCE_RATE_PER_SECOND: u32 = $name::SIZES.source_rate_per_second;
+            const SOURCE_BURST: u32 = $name::SIZES.source_burst;
+            const LOAD_CAP_PER_SECOND: u32 = $name::SIZES.load_cap_per_second;
+            const LOAD_CAP_BURST: u32 = $name::SIZES.load_cap_burst;
             type Farewells<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
@@ -969,6 +995,12 @@ impl Mcu {
         excluded: 4,
         load_rate_per_second: 5,
         load_burst: 5,
+        // Under load: 2 a second from one source, and 5 over all, the load
+        // rate; a board's Diffie-Hellman time stays what it allows.
+        source_rate_per_second: 2,
+        source_burst: 2,
+        load_cap_per_second: 5,
+        load_cap_burst: 5,
         // 4: every session but the relay's evicted before a poll, at most.
         farewells: 4,
         // 20 a second, 5 at once: a peer that lost its session learns it
@@ -1016,6 +1048,10 @@ impl Config for Boot {
     type Excluded<K: Ord, V: Empty> = BootTable<K, V>;
     const LOAD_RATE_PER_SECOND: u32 = Mcu::SIZES.load_rate_per_second;
     const LOAD_BURST: u32 = Mcu::SIZES.load_burst;
+    const SOURCE_RATE_PER_SECOND: u32 = Mcu::SIZES.source_rate_per_second;
+    const SOURCE_BURST: u32 = Mcu::SIZES.source_burst;
+    const LOAD_CAP_PER_SECOND: u32 = Mcu::SIZES.load_cap_per_second;
+    const LOAD_CAP_BURST: u32 = Mcu::SIZES.load_cap_burst;
     type Farewells<K: Ord, V: Empty> = BootTable<K, V>;
     const SIGNAL_RATE_PER_SECOND: u32 = Mcu::SIZES.signal_rate_per_second;
     const SIGNAL_BURST: u32 = Mcu::SIZES.signal_burst;
@@ -1050,6 +1086,13 @@ impl Server {
         excluded: 16,
         load_rate_per_second: 1000,
         load_burst: 1000,
+        // Under load: 50 a second from one prefix, with a burst of 20, so
+        // that many devices behind one address still come back; 4,000 over
+        // all sources, four times the load rate (`PROTOCOL.md §4`).
+        source_rate_per_second: 50,
+        source_burst: 20,
+        load_cap_per_second: 4000,
+        load_cap_burst: 4000,
         // A table without bound never evicts.
         farewells: 0,
         // A server restarted under thousands of sessions tells them fast.
