@@ -918,6 +918,48 @@ fn retries_follow_the_schedule_then_give_up() {
     ));
 }
 
+/// An entropy source that returns the same byte for everything.
+struct Repeating;
+
+impl Entropy for Repeating {
+    fn fill(&mut self, dest: &mut [u8]) {
+        dest.fill(7);
+    }
+}
+
+/// Scenario: a repeating generator never hangs a dial. Every index it
+/// draws is the first attempt's: no further attempt is sent, every call
+/// returns, and the dial gives up at 15 seconds with no response.
+#[test]
+fn a_repeating_generator_never_hangs_a_dial() {
+    let initiator = identity(INITIATOR);
+    let mut out = [0u8; 256];
+    let (mut dial, _) = Dial::start(
+        &initiator,
+        &responder_address(),
+        CONTEXT,
+        None,
+        t(0),
+        &mut Repeating,
+        &mut out,
+    )
+    .unwrap();
+    let mut sent = 0;
+    let mut failed_at = None;
+    for now in (0..20_000).step_by(100) {
+        match dial.poll(&initiator, t(now), &mut Repeating, &mut out) {
+            DialPoll::Send(_) => sent += 1,
+            DialPoll::Wait(_) => {}
+            DialPoll::Failed(DialError::NoResponse) => {
+                failed_at.get_or_insert(now);
+            }
+            DialPoll::Failed(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(sent, 0, "no attempt after the first");
+    assert_eq!(failed_at, Some(15_000));
+}
+
 /// Scenario: a late response to an earlier attempt completes the dial.
 #[test]
 fn a_late_response_to_an_earlier_attempt_completes() {

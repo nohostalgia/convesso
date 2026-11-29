@@ -21,6 +21,10 @@
 
 use core::time::Duration;
 
+/// How often an attempt draws its index before it gives up on a collision
+/// with the attempts kept.
+const INDEX_DRAWS: usize = 8;
+
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroize;
 
@@ -524,11 +528,14 @@ impl Dial {
         }
         self.sent += 1;
 
-        let index = loop {
-            let index = identity.issue_index(entropy);
-            if !self.attempts.iter().flatten().any(|a| a.index == index) {
-                break index;
-            }
+        // A generator that repeats would find the same index forever: a
+        // bounded number of draws, as the responder's, and no attempt when
+        // all collide (the dial keeps its schedule and gives up at its time).
+        let Some(index) = (0..INDEX_DRAWS)
+            .map(|_| identity.issue_index(entropy))
+            .find(|index| !self.attempts.iter().flatten().any(|a| a.index == *index))
+        else {
+            return 0;
         };
         let mut ephemeral = [0u8; 32];
         entropy.fill(&mut ephemeral);
