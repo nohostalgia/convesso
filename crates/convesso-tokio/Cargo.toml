@@ -38,7 +38,14 @@ toml = { version = "1.1.8", optional = true }
 # The relay's UDP socket on Windows: an ICMP error of an earlier send must
 # not fail its next receive (`SIO_UDP_CONNRESET`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+# The identity file's access list: the owner's and the system's alone.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 # The provision example: the scalar of a key file's seed, and the record's layout.
