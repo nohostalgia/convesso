@@ -867,19 +867,113 @@ fn an_unknown_version_is_answered_and_reported() {
     assert_eq!(decoded.versions(), &[Version::V1]);
     assert_eq!(admission.asked, 0);
 
-    // Our own dial's first contact echoed back as "version not supported".
+    // Our own dial's first contact echoed back as "version not supported":
+    // recorded, and reported when the dial gives up.
     let echo = crate::wire::carried_mac1(&first).unwrap();
+    let message = version_answer(&[Version::new(9).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    match give_up(&mut dial, &mut entropy) {
+        DialError::UnsupportedVersion(error) => {
+            assert_eq!(error.peer_versions(), &[Version::new(9).unwrap()]);
+        }
+        other => panic!("expected an unsupported-version error, not {other}"),
+    }
+}
+
+/// A "version not supported" listing `versions`, echoing `echo`.
+fn version_answer(versions: &[Version], echo: crate::wire::Mac) -> Vec<u8> {
     let mut out = [0u8; 64];
-    let len = VersionNotSupported::new(&[Version::new(9).unwrap()], echo)
+    let len = VersionNotSupported::new(versions, echo)
         .unwrap()
         .encode(&mut out)
         .unwrap();
-    match dial.handle(&identity(INITIATOR), &out[..len], t(1)) {
-        DialEvent::Failed(DialError::UnsupportedVersion(error)) => {
-            assert_eq!(error.peer_versions(), &[Version::new(9).unwrap()]);
+    out[..len].to_vec()
+}
+
+/// Polls `dial` without an answer until it gives up; returns why, and checks
+/// every first contact it sent meanwhile is of version 1.
+fn give_up(dial: &mut Dial, entropy: &mut TestEntropy) -> DialError {
+    let mut out = [0u8; 256];
+    for now in (0..20_000).step_by(100) {
+        match dial.poll(&identity(INITIATOR), t(now), entropy, &mut out) {
+            DialPoll::Send(_) => assert_eq!(out[0], 0x01, "version 1, never another"),
+            DialPoll::Wait(_) => {}
+            DialPoll::Failed(error) => {
+                assert_eq!(u128::from(now), GIVE_UP_AFTER.as_millis(), "at its time");
+                return error;
+            }
         }
-        _ => panic!("expected an unsupported-version error"),
     }
+    panic!("the dial never gave up")
+}
+
+/// Scenario: a matching message ends the attempt with a named error. The
+/// dial goes on after it, and gives up at its time naming the versions the
+/// peer listed.
+#[test]
+fn a_matching_version_answer_is_reported_at_give_up() {
+    let mut entropy = TestEntropy(1510);
+    let (mut dial, first) = dial(&mut entropy, None);
+    let echo = crate::wire::carried_mac1(&first).unwrap();
+    let message = version_answer(&[Version::new(2).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    match give_up(&mut dial, &mut entropy) {
+        DialError::UnsupportedVersion(error) => {
+            assert_eq!(error.peer_versions(), &[Version::new(2).unwrap()]);
+        }
+        other => panic!("expected an unsupported-version error, not {other}"),
+    }
+}
+
+/// Scenario: a forged message does not stop a working dial. A party on the
+/// path echoes the first contact's mac1 in a "version not supported"; the
+/// responder's genuine response, arriving after it, completes the dial.
+#[test]
+fn a_forged_version_answer_does_not_stop_a_working_dial() {
+    let mut entropy = TestEntropy(1520);
+    let (mut dial, first) = dial(&mut entropy, None);
+    let echo = crate::wire::carried_mac1(&first).unwrap();
+    let forged = version_answer(&[Version::new(2).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &forged, t(1)),
+        DialEvent::Ignored
+    ));
+    let response = answer(
+        &mut responder(),
+        &first,
+        t(2),
+        &mut Fixed::accept(),
+        &mut entropy,
+    )
+    .unwrap();
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &response, t(3)),
+        DialEvent::Established(_)
+    ));
+}
+
+/// Scenario: a message that matches no attempt is ignored. A dial that
+/// receives one gives up, when nothing answers, with no response, not with
+/// the versions it listed.
+#[test]
+fn a_version_answer_that_matches_no_attempt_is_ignored() {
+    let mut entropy = TestEntropy(1530);
+    let (mut dial, _) = dial(&mut entropy, None);
+    let message = version_answer(&[Version::new(2).unwrap()], [0x55; 16]);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    assert!(matches!(
+        give_up(&mut dial, &mut entropy),
+        DialError::NoResponse
+    ));
 }
 
 // --- the initiator ------------------------------------------------------------

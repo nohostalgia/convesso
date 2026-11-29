@@ -199,6 +199,10 @@ pub struct Dial {
     /// Whether it renews keys the initiator holds: its first contacts are of
     /// type `0x06`, and carry no payload.
     renewal: bool,
+    /// A "version not supported" that matched an attempt: what the dial
+    /// reports if it gives up without a response (`PROTOCOL.md §2`). Anyone
+    /// who saw a first contact can send one, so it ends nothing by itself.
+    unsupported: Maybe<UnsupportedVersion>,
 }
 
 impl crate::storage::Empty for Dial {
@@ -217,6 +221,7 @@ impl crate::storage::Empty for Dial {
         cookie: None,
         hurry: None,
         renewal: false,
+        unsupported: Maybe::None,
     };
 }
 
@@ -347,6 +352,7 @@ impl Dial {
         self.cookie = None;
         self.hurry = None;
         self.renewal = renewal;
+        self.unsupported = Maybe::None;
     }
 
     /// Writes the first contact of a dial made by [`Self::unsent`] in
@@ -387,7 +393,10 @@ impl Dial {
         let give_up = self.started.saturating_add(GIVE_UP_AFTER);
         if !self.live || now >= give_up {
             self.finish();
-            return DialPoll::Failed(DialError::NoResponse);
+            return DialPoll::Failed(match self.unsupported.get() {
+                Some(error) => DialError::UnsupportedVersion(error),
+                None => DialError::NoResponse,
+            });
         }
         if let Some(offset) = ATTEMPT_OFFSETS.get(self.sent) {
             let due = self.attempt_due(*offset);
@@ -514,13 +523,14 @@ impl Dial {
             slot.mac1 = attempt.mac1;
             count += 1;
         }
-        match wire::match_answer(&answer, pending.get(..count).unwrap_or_default()) {
-            Some((_, error)) => {
-                self.finish();
-                DialEvent::Failed(DialError::UnsupportedVersion(error))
-            }
-            None => DialEvent::Ignored,
+        // Recorded, and the dial goes on: a response that arrives still
+        // completes it; one that never does gives up with this error.
+        if let Some((_, error)) =
+            wire::match_answer(&answer, pending.get(..count).unwrap_or_default())
+        {
+            self.unsupported = Maybe::Some(error);
         }
+        DialEvent::Ignored
     }
 
     /// Writes a new first contact with a fresh ephemeral key and index, carrying

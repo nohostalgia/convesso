@@ -37,7 +37,7 @@ optional = true
 ["reference-embassy/riscv32imc-unknown-none-elf"]
 "main" = 12416
 "task application" = 12368
-"task driver" = 10672
+"task driver" = 10720
 "task network" = 3200
 
 ["reference-embassy/riscv32imc-unknown-none-elf".indirect]
@@ -53,7 +53,7 @@ optional = true
 ["reference-embassy/thumbv7em-none-eabihf"]
 "main" = 12040
 "task application" = 12016
-"task driver" = 10384
+"task driver" = 10424
 "task network" = 3240
 
 ["reference-embassy/thumbv7em-none-eabihf".indirect]
@@ -69,7 +69,7 @@ optional = true
 "main" = 12432
 "start" = 2384
 "task application" = 12384
-"task driver" = 10656
+"task driver" = 10688
 "task network" = 3200
 
 ["reference-stream/riscv32imc-unknown-none-elf".indirect]
@@ -88,7 +88,7 @@ optional = true
 "main" = 11976
 "start" = 2464
 "task application" = 11952
-"task driver" = 10400
+"task driver" = 10440
 "task network" = 3240
 
 ["reference-stream/thumbv7em-none-eabihf".indirect]
@@ -103,7 +103,7 @@ optional = true
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference/riscv32imc-unknown-none-elf"]
-"main" = 28016
+"main" = 28000
 
 ["reference/riscv32imc-unknown-none-elf".indirect]
 
