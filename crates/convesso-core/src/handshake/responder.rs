@@ -548,8 +548,9 @@ impl<C: Config> Responder<C> {
         // The initiator's static key and its payload, decrypted: erased
         // however the call returns.
         let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD]);
+        let kind = packet.get(1).copied().unwrap_or_default();
         let Some((read, context, access, payload_len)) =
-            self.decrypt_under_a_context(first.noise, &re, &es, &mut initiation)
+            self.decrypt_under_a_context(kind, first.noise, &re, &es, &mut initiation)
         else {
             return Silent;
         };
@@ -696,6 +697,7 @@ impl<C: Config> Responder<C> {
     /// costs a hash and an AEAD, never a Diffie-Hellman.
     fn decrypt_under_a_context(
         &self,
+        kind: u8,
         message: &[u8],
         re: &[u8; 32],
         es: &[u8; 32],
@@ -711,7 +713,7 @@ impl<C: Config> Responder<C> {
                 return;
             }
             let mut prologue = [0u8; PROLOGUE_MAX];
-            let prologue = context.prologue(&mut prologue);
+            let prologue = context.prologue(kind, &mut prologue);
             buffer.copy_from_slice(message);
             match noise::read_initiation(identity.secret(), prologue, re, es, buffer) {
                 Ok((read, len)) if len == expected => {

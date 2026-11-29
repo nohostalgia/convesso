@@ -4740,3 +4740,136 @@ fn a_crossing_whose_winner_never_confirms_leaves_the_loser_dialling() {
         "L's dial kept its schedule: {attempts} first contacts"
     );
 }
+
+// --- the first contact's type, bound by the prologue ----------------------------------
+
+/// Byte 1 of a first contact changed in transit, and `mac1` computed again
+/// from the responder's address, as anyone on the path can.
+fn retyped(packet: &[u8], kind: u8, responder: &Address) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    packet[1] = kind;
+    let n = packet.len();
+    let mac1 = crate::wire::Mac1Key::for_address(responder.as_bytes()).compute(&packet[..n - 32]);
+    packet[n - 32..n - 16].copy_from_slice(&mac1);
+    packet
+}
+
+/// A's first contacts produced at `now` by its polls, the others queued.
+fn first_contacts_of_a(net: &mut Net, queue: &mut VecDeque<(bool, Vec<u8>)>) -> Vec<Vec<u8>> {
+    let now = net.t();
+    let mut caught = Vec::new();
+    loop {
+        let mut out = [0u8; 2048];
+        match net
+            .a
+            .endpoint
+            .poll(now, &mut net.a.policy, &mut net.a.entropy, &mut out)
+        {
+            Poll::Transmit { len, .. } => {
+                let packet = out[..len].to_vec();
+                net.a.sent.push(packet.clone());
+                if crate::handshake::messages::is_first_contact_type(packet[1]) {
+                    caught.push(packet);
+                } else {
+                    queue.push_back((true, packet));
+                }
+            }
+            Poll::Event(event) => net.a.events.push(own(event)),
+            _ => return caught,
+        }
+    }
+}
+
+/// Scenario: a renewal turned into an opening in transit is silent. A
+/// renews at 121 s; a party on the path makes its renewal an opening, with
+/// `mac1` computed again. B, which holds live keys, cannot decrypt it, sends
+/// nothing and raises nothing, and both sides keep one binding.
+#[test]
+fn a_renewal_turned_into_an_opening_in_transit_is_silent() {
+    let mut net = Net::new();
+    net.a_sends(b"one").unwrap();
+    let before = bindings(&net);
+    let b_connections = Net::connections(&net.b);
+    net.at(121);
+    let now = net.t();
+    let address = net.b.address();
+    let mut out = [0u8; 2048];
+    let output = net
+        .a
+        .endpoint
+        .send(
+            Target::Address(&address),
+            b"session",
+            b"two",
+            PATH,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        )
+        .unwrap();
+    let mut queue = VecDeque::new();
+    if let Output::Transmit { len, .. } = output {
+        queue.push_back((true, out[..len].to_vec()));
+    }
+    let caught = first_contacts_of_a(&mut net, &mut queue);
+    let renewal = caught
+        .iter()
+        .find(|p| p[1] == crate::handshake::messages::TYPE_RENEWAL)
+        .expect("a renewal was sent");
+    let forged = retyped(
+        renewal,
+        crate::handshake::messages::TYPE_INITIATION,
+        &address,
+    );
+    assert!(net.deliver(true, &forged).is_none(), "B is silent");
+    net.settle_with(queue);
+    net.at(122);
+    net.a_sends(b"three").unwrap();
+    assert_eq!(
+        Net::connections(&net.b),
+        b_connections,
+        "B raised no connection"
+    );
+    assert_eq!(bindings(&net), before, "both keep the session's binding");
+    assert!(net.b_datagrams().contains(&b"three".to_vec()));
+}
+
+/// Scenario: an opening turned into a renewal in transit is silent. A's first
+/// attempt arrives as a renewal; B cannot decrypt it and keeps nothing, and
+/// A's next attempt, unchanged, completes the handshake.
+#[test]
+fn an_opening_turned_into_a_renewal_in_transit_is_silent() {
+    let mut net = Net::new();
+    let now = net.t();
+    let address = net.b.address();
+    let mut out = [0u8; 2048];
+    let Output::Transmit { len, .. } = net
+        .a
+        .endpoint
+        .send(
+            Target::Address(&address),
+            b"session",
+            b"hello",
+            PATH,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        )
+        .unwrap()
+    else {
+        panic!("a first contact");
+    };
+    let opening = out[..len].to_vec();
+    assert_eq!(opening[1], crate::handshake::messages::TYPE_INITIATION);
+    let forged = retyped(&opening, crate::handshake::messages::TYPE_RENEWAL, &address);
+    assert!(net.deliver(true, &forged).is_none(), "B is silent");
+    assert_eq!(net.b.policy.asked, 0, "and asked nothing");
+    for second in 1..=2 {
+        net.at(second);
+    }
+    assert!(net.b_datagrams().contains(&b"hello".to_vec()));
+    let (a, b) = bindings(&net);
+    assert!(a.is_some() && a == b, "one handshake, one binding");
+}

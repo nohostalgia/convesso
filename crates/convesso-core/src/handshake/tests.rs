@@ -182,7 +182,7 @@ fn crafted_first_contact(
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(context)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let mut noise_out = [0u8; INITIATION_NOISE_LEN];
     noise::write_initiation_presenting(
@@ -317,7 +317,7 @@ fn a_malformed_decision_is_ignored() {
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(CONTEXT)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let mut buffer = *parsed.noise;
     let (read, _) = noise::read_initiation(
@@ -539,7 +539,7 @@ fn equivalent_static_keys_are_refused_without_admission() {
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(CONTEXT)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let responder_secret = identity(2);
     for (i, presented) in equivalents.iter().enumerate() {
@@ -1360,10 +1360,15 @@ fn run_transcript(transcript: &Transcript) -> Value {
     // The same handshake through `snow`, with the same keys and ephemerals.
     let params: snow::params::NoiseParams =
         "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+    let kind = match (transcript.renewal.is_some(), payload.is_empty()) {
+        (true, _) => messages::TYPE_RENEWAL,
+        (false, true) => messages::TYPE_INITIATION,
+        (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+    };
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(transcript.context)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(kind, &mut prologue)
         .to_vec();
     let psk = transcript.psk.unwrap_or(NO_PSK);
     let keys = vectors();

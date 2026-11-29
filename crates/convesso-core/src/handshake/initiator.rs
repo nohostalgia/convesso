@@ -542,8 +542,15 @@ impl Dial {
         let e = StaticSecret::from(ephemeral);
         ephemeral.zeroize();
 
+        // The type the first contact will carry, as `write_first_contact_into`
+        // chooses it: the prologue binds it.
+        let kind = match (self.renewal, payload.is_empty()) {
+            (true, _) => messages::TYPE_RENEWAL,
+            (false, true) => messages::TYPE_INITIATION,
+            (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+        };
         let mut prologue = [0u8; PROLOGUE_MAX];
-        let prologue = self.context.prologue(&mut prologue);
+        let prologue = self.context.prologue(kind, &mut prologue);
         let mut noise_out = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
         let Ok((awaiting, noise_len)) = noise::write_initiation(
             identity.secret(),

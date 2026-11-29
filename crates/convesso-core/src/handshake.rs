@@ -219,8 +219,8 @@ pub struct Context {
     len: u8,
 }
 
-/// The prologue: `"convesso" || 0x01 || len || context`.
-const PROLOGUE_MAX: usize = 8 + 1 + 1 + MAX_CONTEXT_LEN;
+/// The prologue: `"convesso" || 0x01 || type || len || context`.
+const PROLOGUE_MAX: usize = 8 + 1 + 1 + 1 + MAX_CONTEXT_LEN;
 
 impl Context {
     /// The empty context, built at compile time.
@@ -251,14 +251,20 @@ impl Context {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 
-    /// Writes the prologue for this context into `out`, returning it.
-    fn prologue<'a>(&self, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
+    /// Writes the prologue for this context and a first contact of type
+    /// `kind` (its byte 1) into `out`, returning it. The type is in the
+    /// prologue so that the handshake authenticates it: a type changed in
+    /// transit fails to decrypt, where `mac1`, which anyone who knows the
+    /// responder's address can compute, would not stop it
+    /// (`PROTOCOL.md §3`).
+    fn prologue<'a>(&self, kind: u8, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
         let context = self.as_bytes();
         out[..8].copy_from_slice(b"convesso");
         out[8] = crate::wire::Version::V1.get();
-        out[9] = self.len;
-        let end = 10 + context.len();
-        if let Some(field) = out.get_mut(10..end) {
+        out[9] = kind;
+        out[10] = self.len;
+        let end = 11 + context.len();
+        if let Some(field) = out.get_mut(11..end) {
             field.copy_from_slice(context);
         }
         out.get(..end).unwrap_or_default()
