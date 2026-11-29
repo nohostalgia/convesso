@@ -31,6 +31,8 @@ serde = { version = "1.0.229", features = ["derive"], optional = true }
 socket2 = "0.6.5"
 tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"], optional = true }
+# The seed read from an identity file is erased once the identity is made.
+zeroize = { workspace = true, features = ["alloc"] }
 toml = { version = "1.1.8", optional = true }
 
 # The relay's UDP socket on Windows: an ICMP error of an earlier send must

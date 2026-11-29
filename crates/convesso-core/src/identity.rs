@@ -20,6 +20,7 @@ use blake2::digest::{KeyInit, Mac as _};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::handshake::{Entropy, Index};
 
@@ -258,11 +259,14 @@ impl Identity {
     /// [`IdentityMismatch`] when the scalar's public key is not the address's
     /// `PeerId`.
     pub fn from_parts(scalar: [u8; 32], address: Address) -> Result<Self, IdentityMismatch> {
+        let mut scalar = scalar;
         let secret = StaticSecret::from(scalar);
         if PublicKey::from(&secret).as_bytes() != address.peer_id().as_bytes() {
+            scalar.zeroize();
             return Err(IdentityMismatch);
         }
         let mut mac = <Blake2sMac256 as KeyInit>::new(&scalar.into());
+        scalar.zeroize();
         mac.update(INDEX_LABEL);
         let index_key = mac.finalize().into_bytes().into();
         Ok(Self {
@@ -292,6 +296,12 @@ impl Identity {
     #[must_use]
     pub const fn address(&self) -> &Address {
         &self.address
+    }
+
+    /// The index key, for the test that checks it is erased.
+    #[cfg(test)]
+    pub(crate) const fn index_key(&self) -> &[u8; 32] {
+        &self.index_key
     }
 
     /// This endpoint's identity as peers see it.
@@ -336,5 +346,60 @@ impl Identity {
         let mut random = [0u8; 4];
         random.copy_from_slice(bytes.get(..4).unwrap_or(&[0; 4]));
         bytes.get(4..) == Some(&self.index_tag(random)[..])
+    }
+}
+
+/// The secret scalar zeroizes itself (`x25519-dalek`'s `zeroize`); the index
+/// key derived from it is erased here.
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.erase();
+    }
+}
+
+impl Identity {
+    /// Overwrites the index key with zeros: what dropping the identity does.
+    fn erase(&mut self) {
+        self.index_key.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    /// Scenario: a dropped identity leaves no index key. Dropping it erases
+    /// it (`erase`, which `Drop` calls): the key it held is all zeros after.
+    #[test]
+    fn a_dropped_identity_leaves_no_index_key() {
+        let mut identity = test_identity();
+        assert_ne!(*identity.index_key(), [0; 32]);
+        identity.erase();
+        assert_eq!(*identity.index_key(), [0; 32]);
+    }
+
+    /// An identity of the committed vectors' first key.
+    fn test_identity() -> Identity {
+        let hex = |text: &str| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        };
+        let vectors = include_str!("../vectors/identity.json");
+        let field = |name: &str| {
+            let at = vectors.find(name).unwrap() + name.len();
+            let rest = &vectors[at..];
+            let start = rest.find('"').unwrap() + 1;
+            hex(&rest[start..start + 64])
+        };
+        Identity::from_parts(
+            field("\"x25519_scalar\":"),
+            Address::parse(field("\"address\":")).unwrap(),
+        )
+        .unwrap()
     }
 }

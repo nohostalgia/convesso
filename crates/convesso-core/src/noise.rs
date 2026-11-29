@@ -24,7 +24,7 @@ use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use hmac::SimpleHmac;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// `HASHLEN` for BLAKE2s.
 pub(crate) const HASHLEN: usize = 32;
@@ -81,12 +81,12 @@ fn hkdf3(chaining_key: &[u8; HASHLEN], ikm: &[u8]) -> [[u8; HASHLEN]; 3] {
     [out1, out2, out3]
 }
 
-fn dh(secret: &StaticSecret, public: &[u8; DHLEN]) -> Result<[u8; DHLEN], NoiseError> {
+fn dh(secret: &StaticSecret, public: &[u8; DHLEN]) -> Result<Zeroizing<[u8; DHLEN]>, NoiseError> {
     let shared = secret.diffie_hellman(&PublicKey::from(*public));
     if !shared.was_contributory() {
         return Err(NoiseError::ZeroDh);
     }
-    Ok(shared.to_bytes())
+    Ok(Zeroizing::new(shared.to_bytes()))
 }
 
 /// A `CipherState` (§5.1): a key, or none, and a nonce.
@@ -220,16 +220,20 @@ impl SymmetricState {
     }
 
     fn mix_key(&mut self, ikm: &[u8]) {
-        let [ck, temp_k, _] = hkdf3(&self.ck, ikm);
+        let mut out = hkdf3(&self.ck, ikm);
+        let [ck, temp_k, _] = out;
         self.ck = ck;
         self.cipher = CipherState::with_key(temp_k);
+        out.zeroize();
     }
 
     fn mix_key_and_hash(&mut self, ikm: &[u8]) {
-        let [ck, temp_h, temp_k] = hkdf3(&self.ck, ikm);
+        let mut out = hkdf3(&self.ck, ikm);
+        let [ck, temp_h, temp_k] = out;
         self.ck = ck;
         self.mix_hash(&temp_h);
         self.cipher = CipherState::with_key(temp_k);
+        out.zeroize();
     }
 
     /// `EncryptAndHash` over `buffer[..len]`, returning the ciphertext length.
@@ -253,7 +257,9 @@ impl SymmetricState {
     /// `Split()`: the two transport `CipherState`s, for the initiator's sending
     /// and the responder's sending direction.
     fn split(&self) -> (CipherState, CipherState) {
-        let [k1, k2, _] = hkdf3(&self.ck, &[]);
+        let mut out = hkdf3(&self.ck, &[]);
+        let [k1, k2, _] = out;
+        out.zeroize();
         (CipherState::with_key(k1), CipherState::with_key(k2))
     }
 
@@ -350,14 +356,14 @@ pub(crate) fn write_initiation_presenting(
     out_e.copy_from_slice(&e_pub);
     state.mix_ephemeral(&e_pub);
 
-    state.mix_key(&dh(&e, rs)?);
+    state.mix_key(&*dh(&e, rs)?);
 
     let rest = out.get_mut(DHLEN..).ok_or(NoiseError::Length)?;
     let s_field = rest.get_mut(..DHLEN).ok_or(NoiseError::Length)?;
     s_field.copy_from_slice(presented);
     let s_len = state.encrypt_and_hash(rest, DHLEN)?;
 
-    state.mix_key(&dh(s, rs)?);
+    state.mix_key(&*dh(s, rs)?);
 
     let rest = rest.get_mut(s_len..).ok_or(NoiseError::Length)?;
     let payload_field = rest.get_mut(..payload.len()).ok_or(NoiseError::Length)?;
@@ -372,7 +378,7 @@ pub(crate) fn write_initiation_presenting(
 pub(crate) fn initiation_es(
     s: &StaticSecret,
     message: &[u8],
-) -> Result<([u8; DHLEN], [u8; DHLEN]), NoiseError> {
+) -> Result<([u8; DHLEN], Zeroizing<[u8; DHLEN]>), NoiseError> {
     let re: [u8; DHLEN] = message
         .get(..DHLEN)
         .and_then(|e| e.try_into().ok())
@@ -406,7 +412,7 @@ pub(crate) fn read_initiation(
         .and_then(|k| k.try_into().ok())
         .ok_or(NoiseError::Length)?;
 
-    state.mix_key(&dh(s, &rs)?);
+    state.mix_key(&*dh(s, &rs)?);
 
     let payload_len = state.decrypt_and_hash(payload)?;
     Ok((ResponderRead { state, re: *re, rs }, payload_len))
@@ -428,8 +434,8 @@ pub(crate) fn write_response(
     out_e.copy_from_slice(&e_pub);
     state.mix_ephemeral(&e_pub);
 
-    state.mix_key(&dh(e, &re)?);
-    state.mix_key(&dh(e, &rs)?);
+    state.mix_key(&*dh(e, &re)?);
+    state.mix_key(&*dh(e, &rs)?);
     state.mix_key_and_hash(psk);
 
     let rest = out.get_mut(DHLEN..).ok_or(NoiseError::Length)?;
@@ -475,8 +481,8 @@ pub(crate) fn read_response(
         .and_then(|e| e.try_into().ok())
         .ok_or(NoiseError::Length)?;
     state.mix_ephemeral(&re);
-    state.mix_key(&dh(e, &re)?);
-    state.mix_key(&dh(s, &re)?);
+    state.mix_key(&*dh(e, &re)?);
+    state.mix_key(&*dh(s, &re)?);
     state.mix_key_and_hash(psk);
 
     let payload = message.get_mut(DHLEN..).ok_or(NoiseError::Length)?;

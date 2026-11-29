@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use convesso_core::identity::Identity;
+use zeroize::Zeroizing;
 
 /// Why an identity file could not be used.
 #[derive(Debug)]
@@ -59,19 +60,23 @@ impl From<io::Error> for IdentityFileError {
 /// An [`IdentityFileError`] when the file cannot be read, written, or trusted.
 pub fn load_or_create(path: &Path) -> Result<(Identity, bool), IdentityFileError> {
     match fs::read(path) {
-        Ok(seed) => {
+        Ok(read) => {
+            // The seed is erased once the identity is made, whatever happens.
+            let read = Zeroizing::new(read);
             check_permissions(path)?;
-            let seed: [u8; 32] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| IdentityFileError::WrongLength(seed.len()))?;
+            let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+                read.as_slice()
+                    .try_into()
+                    .map_err(|_| IdentityFileError::WrongLength(read.len()))?,
+            );
             let identity =
                 Identity::from_ed25519_seed(&seed).map_err(|_| IdentityFileError::Invalid)?;
             Ok((identity, false))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).map_err(|e| IdentityFileError::Entropy(e.to_string()))?;
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(seed.as_mut_slice())
+                .map_err(|e| IdentityFileError::Entropy(e.to_string()))?;
             write_private(path, &seed)?;
             let identity =
                 Identity::from_ed25519_seed(&seed).map_err(|_| IdentityFileError::Invalid)?;

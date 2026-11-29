@@ -27,7 +27,7 @@
 //! bounded per `PeerId` and in total, and expire after [`PENDING_LIFETIME`].
 
 use x25519_dalek::StaticSecret;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::messages::{
     self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, TYPE_INITIATION_PAYLOAD,
@@ -545,7 +545,9 @@ impl<C: Config> Responder<C> {
         let Ok((re, es)) = noise::initiation_es(identity.secret(), first.noise) else {
             return Silent;
         };
-        let mut initiation = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
+        // The initiator's static key and its payload, decrypted: erased
+        // however the call returns.
+        let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD]);
         let Some((read, context, access, payload_len)) =
             self.decrypt_under_a_context(first.noise, &re, &es, &mut initiation)
         else {
