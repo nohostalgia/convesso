@@ -11,6 +11,7 @@
 extern crate std;
 
 use std::collections::VecDeque;
+use std::format;
 use std::string::ToString;
 use std::vec;
 use std::vec::Vec;
@@ -2033,6 +2034,74 @@ fn a_list_lost_on_the_way_is_sent_again_after_a_silent_attempt() {
         net.a.endpoint.peer_candidates(&b, b"session"),
         net.b.endpoint.candidates(),
         "sent again, and received"
+    );
+}
+
+/// When B's attempts in its session with A started, B receiving from A a new
+/// list at each instant of `lists` (in ms), and the clock run to `until`.
+fn attempts_on_lists(lists: &[u64], until: u64) -> Vec<u64> {
+    let mut net = Net::new();
+    net.a_sends(b"hello").unwrap();
+    // A's probes and answers never arrive: no path ends B's attempts early.
+    net.drop_to_a = true;
+    let key = (net.a.peer_id(), ctx());
+    let mut starts = Vec::new();
+    let mut generation = 0u16;
+    let mut ms = 0;
+    while ms <= until {
+        net.now = ms;
+        if lists.contains(&ms) {
+            generation += 1;
+            let address = format!("192.0.2.{}:9", generation % 200 + 1);
+            let packet = crafted(
+                &mut net,
+                inner::CANDIDATES,
+                &candidates(generation, &[address.as_str()]),
+            );
+            net.settle_with(VecDeque::from([(true, packet)]));
+        } else {
+            net.settle();
+        }
+        let started = net
+            .b
+            .endpoint
+            .sessions
+            .get(&key)
+            .unwrap()
+            .paths
+            .last_attempt;
+        if let Some(at) = started.map(Instant::as_millis)
+            && starts.last() != Some(&at)
+        {
+            starts.push(at);
+        }
+        ms += 100;
+    }
+    starts
+}
+
+/// Scenario: a flood of lists becomes at most 3 attempts, then one every
+/// 10 s. A sends B a new list every 100 ms for 30 seconds: B starts 3
+/// attempts at once, then one each time its budget has one again.
+#[test]
+fn a_flood_of_lists_becomes_a_few_attempts() {
+    let lists: Vec<u64> = (0..=300).map(|n| n * 100).collect();
+    assert_eq!(
+        attempts_on_lists(&lists, 30_000),
+        [0, 100, 200, 10_000, 20_000, 30_000]
+    );
+}
+
+/// Scenario: a peer that moves is followed at once. A list, then 5 seconds
+/// later another from where the peer moved: B starts each attempt the moment
+/// the list arrives. And an attempt owed while the budget is spent starts
+/// when it has one again, not later.
+#[test]
+fn a_peer_that_moves_is_followed_at_once() {
+    assert_eq!(attempts_on_lists(&[0, 5_000], 6_000), [0, 5_000]);
+    assert_eq!(
+        attempts_on_lists(&[0, 100, 200, 300], 12_000),
+        [0, 100, 200, 10_000]
     );
 }
 

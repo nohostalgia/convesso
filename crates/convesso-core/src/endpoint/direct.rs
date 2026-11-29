@@ -204,7 +204,8 @@ pub(super) fn path_wants<W: ReplayWindow>(session: &Session<W>, now: Instant) ->
         .and_then(|attempt| attempt.next_due())
         .is_some_and(|due| due <= now);
     let ended = paths.attempt.is_some_and(|attempt| now >= attempt.ends());
-    (live && (paths.start_attempt || probe_due || paths.check == Maybe::Some(None)))
+    let start = paths.start_attempt && paths.budget.ready(now);
+    (live && (start || probe_due || paths.check == Maybe::Some(None)))
         || ended
         || check_lost_at(paths).is_some_and(|at| now >= at)
         || (paths.exchanged && paths.reported() != paths.announced)
@@ -218,7 +219,13 @@ pub(super) fn path_deadline<W: ReplayWindow>(session: &Session<W>) -> Option<Ins
         .and(Option::<Attempt>::from(session.paths.attempt))
         .and_then(|attempt| attempt.next_due());
     let end = session.paths.attempt.map(|attempt| attempt.ends());
-    [probe, end, check_lost_at(&session.paths)]
+    // An attempt owed and the budget spent: when the budget has one again.
+    let start = session
+        .current
+        .as_ref()
+        .filter(|_| session.paths.start_attempt)
+        .and_then(|_| session.paths.budget.spent_until());
+    [probe, end, start, check_lost_at(&session.paths)]
         .into_iter()
         .flatten()
         .min()
@@ -756,7 +763,12 @@ impl<C: Config> Endpoint<C> {
             }
         }
         let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
-        if live && paths.start_attempt {
+        // An attempt owed starts with one of the session's budget; without
+        // one, it stays owed until the budget has one again.
+        let start = live
+            && paths.start_attempt
+            && (paths.candidates.as_slice().is_empty() || paths.budget.take(now));
+        if start {
             paths.start_attempt = false;
             if !paths.candidates.as_slice().is_empty() {
                 let mut nonces = [[0u8; 8]; MAX_CANDIDATES];
