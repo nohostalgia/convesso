@@ -98,6 +98,12 @@ pub struct Config {
     /// (feature `stream`; ignored without `stream-boot`).
     #[cfg(feature = "stream")]
     pub channels: Option<usize>,
+    /// The boot epoch every first contact names, by which peers judge its
+    /// freshness (`PROTOCOL.md §3`): greater at each start of the same
+    /// identity, from a clock or a counter the integrator keeps across
+    /// resets. Unset, a random boot id is drawn, and the device keeps
+    /// nothing across a reset.
+    pub boot_epoch: Option<u64>,
 }
 
 /// Who may reach this node in a context.
@@ -224,6 +230,8 @@ pub enum StartError {
     Core(ResponderError),
     /// The slot holds a node started already.
     SlotInUse,
+    /// The boot epoch given is 2^63 or more.
+    BootEpoch(convesso_core::identity::EpochTooLarge),
 }
 
 impl core::fmt::Display for StartError {
@@ -232,6 +240,7 @@ impl core::fmt::Display for StartError {
             Self::Rng(error) => error.fmt(f),
             Self::Core(error) => write!(f, "the core: {error:?}"),
             Self::SlotInUse => f.write_str("the slot holds a node started already"),
+            Self::BootEpoch(error) => error.fmt(f),
         }
     }
 }
@@ -542,7 +551,7 @@ impl<'d, M: RawMutex, T: Tables> Slot<'d, M, T> {
         inner: Mutex::new(Inner {
             endpoint: Endpoint::EMPTY,
             contexts: <Contexts<'d, M, T> as Table<Name, Open<'d, M>>>::EMPTY,
-            entropy: Checked(None),
+            entropy: Checked::unstarted(None),
             out: [0; OUT_LEN],
             events: EventQueue::new(None),
             relay: Maybe::None,
@@ -668,6 +677,11 @@ where
     I: Interfaces,
 {
     let entropy = Checked::new(Some(rng)).map_err(StartError::Rng)?;
+    if let Some(epoch) = config.boot_epoch {
+        identity
+            .set_boot_epoch(epoch)
+            .map_err(StartError::BootEpoch)?;
+    }
     // No handle exists for a slot not started, so the locks are free; a
     // slot started already may be locked, or holds an identity.
     let (Ok(mut inner), Ok(buffers)) = (slot.inner.try_lock(), slot.runner.try_lock()) else {

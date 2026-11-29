@@ -10,8 +10,9 @@
 //!   contact without a valid `mac2`. The cookie is a MAC of the packet's
 //!   [`Source`] under a secret that rotates every 120 s, so a spoofed source
 //!   never receives the cookie it would need;
-//! - a **rate per source**, 20 a second with a burst of 5, for first contacts
-//!   whose `mac2` is valid;
+//! - a **rate per source**, an IP prefix whatever its ports, set by the
+//!   storage profile, for first contacts whose `mac2` is valid, and a **cap**
+//!   over all sources together;
 //! - a memory of **recent ephemerals**, so an exact replay costs no
 //!   Diffie-Hellman.
 //!
@@ -56,12 +57,6 @@ pub const COOKIE_LIFETIME: Duration = Duration::from_secs(120);
 /// How long a responder remembers an ephemeral key. Sends nothing.
 pub const EPHEMERAL_MEMORY: Duration = Duration::from_secs(5);
 
-/// A source's rate under load: first contacts per second.
-pub const SOURCE_RATE_PER_SECOND: u32 = 20;
-
-/// A source's burst under load.
-pub const SOURCE_BURST: u32 = 5;
-
 /// The longest direct source a driver may give.
 pub const MAX_DIRECT_SOURCE_LEN: usize = 32;
 
@@ -69,6 +64,8 @@ const COOKIE_LABEL: &[u8; 15] = b"convesso-cookie";
 const NONCE_LEN: usize = 24;
 const TAG_DIRECT: u8 = 0x01;
 const TAG_RELAYED: u8 = 0x02;
+/// A source's IP prefix, as rates count it: never a cookie's tag.
+const TAG_PREFIX: u8 = 0x03;
 
 /// Where a packet came from, as the driver knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +191,33 @@ impl SourceKey {
         (self.tag == TAG_DIRECT)
             .then(|| self.bytes.get(..usize::from(self.len)))
             .flatten()
+    }
+
+    /// The source as its rate under load is counted (`PROTOCOL.md §4`): an
+    /// IP source as its prefix, the IPv4 address or the first 64 bits of the
+    /// IPv6 one, without the port, so that ports and the addresses of one
+    /// /64 are one source; any other source as it is.
+    #[must_use]
+    pub fn rate_key(&self) -> Self {
+        let Some(address) = self.as_ip() else {
+            return *self;
+        };
+        let mut key = Self {
+            tag: TAG_PREFIX,
+            len: 0,
+            bytes: [0; MAX_DIRECT_SOURCE_LEN],
+        };
+        match address.ip() {
+            IpAddr::V4(v4) => {
+                key.bytes[..4].copy_from_slice(&v4.octets());
+                key.len = 4;
+            }
+            IpAddr::V6(v6) => {
+                key.bytes[..8].copy_from_slice(&v6.octets()[..8]);
+                key.len = 8;
+            }
+        }
+        key
     }
 
     /// The sender a relayed source names, or `None` for a direct source.
@@ -422,6 +446,17 @@ impl Bucket {
         }
     }
 
+    /// Whether a token is there at `now`, after refilling, taking none.
+    pub(crate) fn ready(&mut self, rate_per_second: u32, burst: u32, now: Instant) -> bool {
+        let elapsed = now.as_millis().saturating_sub(self.at.as_millis());
+        self.millitokens = self
+            .millitokens
+            .saturating_add(elapsed.saturating_mul(u64::from(rate_per_second)))
+            .min(u64::from(burst) * 1000);
+        self.at = self.at.max(now);
+        self.millitokens >= 1000
+    }
+
     /// Takes a token if one is there after refilling to `now`.
     pub(crate) fn take(&mut self, rate_per_second: u32, burst: u32, now: Instant) -> bool {
         let elapsed = now.as_millis().saturating_sub(self.at.as_millis());
@@ -440,15 +475,20 @@ impl Bucket {
     }
 }
 
-/// Takes a token from `source`'s bucket, creating it full if unknown and
-/// forgetting the source seen least recently when the table is full.
+/// Takes a token from `source`'s bucket, at `rate` a second with `burst` at
+/// once, creating it full if unknown. When the table is full, the source seen
+/// least recently is forgotten, and the new one starts with one token, not
+/// its burst: sources that rotate through a full table gain nothing by it.
 pub(crate) fn take_source_token<T: Table<SourceKey, Bucket>>(
     table: &mut T,
     source: SourceKey,
+    rate: u32,
+    burst: u32,
     now: Instant,
 ) -> bool {
     if table.get(&source).is_none() {
-        if table.capacity().is_some_and(|c| table.len() >= c) {
+        let full = table.capacity().is_some_and(|c| table.len() >= c);
+        if full {
             let mut oldest: Option<(Instant, SourceKey)> = None;
             table.for_each(|key, bucket| {
                 if oldest.is_none_or(|(at, _)| bucket.at < at) {
@@ -459,16 +499,18 @@ pub(crate) fn take_source_token<T: Table<SourceKey, Bucket>>(
                 table.remove(&key);
             }
         }
-        if table
-            .insert(source, Bucket::full(SOURCE_BURST, now))
-            .is_err()
-        {
+        let start = if full {
+            Bucket::full(1, now)
+        } else {
+            Bucket::full(burst, now)
+        };
+        if table.insert(source, start).is_err() {
             return false;
         }
     }
     table
         .get_mut(&source)
-        .is_some_and(|bucket| bucket.take(SOURCE_RATE_PER_SECOND, SOURCE_BURST, now))
+        .is_some_and(|bucket| bucket.take(rate, burst, now))
 }
 
 /// Whether `ephemeral` was seen within [`EPHEMERAL_MEMORY`] of `now`.

@@ -175,13 +175,13 @@ fn relay_frames_never_reach_the_application() {
 
 // --- the wake -------------------------------------------------------------------------
 
-/// The wake is one datagram: the relay's first contact, 310 bytes, carrying
-/// the forward of A's first contact to B.
+/// The wake is one datagram: the relay's first contact, 342 bytes (154, and
+/// the forward of A's first contact to B: 34 and 154), carrying it.
 #[test]
-fn a_wake_is_one_datagram_of_310_bytes() {
+fn a_wake_is_one_datagram_of_342_bytes() {
     let world = connected();
     let wake = &world.clients[0].udp_log[0];
-    assert_eq!(wake.len(), 310);
+    assert_eq!(wake.len(), 342);
     assert_eq!(&wake[..2], &[0x01, 0x05]);
 }
 
@@ -646,7 +646,11 @@ fn a_forward_too_large_to_carry_dials_first() {
     else {
         panic!("a dial to the relay");
     };
-    assert_eq!(len, 138, "a plain first contact");
+    assert_eq!(
+        len,
+        convesso_core::handshake::FIRST_CONTACT_LEN,
+        "a plain first contact"
+    );
     assert_eq!(out[1], 0x01);
     let mut to_relay = vec![out[..len].to_vec()];
     let mut forwarded = false;

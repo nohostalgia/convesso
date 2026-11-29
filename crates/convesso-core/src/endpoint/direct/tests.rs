@@ -49,6 +49,70 @@ fn listed(endpoint: &Endpoint<Mcu>) -> Vec<(CandidateKind, SocketAddr)> {
         .collect()
 }
 
+fn peer(n: u8) -> PeerId {
+    PeerId::vouched([n; 32])
+}
+
+fn ms(millis: u64) -> Instant {
+    Instant::from_millis(millis)
+}
+
+/// Scenario: one peer cannot add a candidate. A peer reporting this endpoint
+/// seen at an address of its choosing, however often, adds nothing: the
+/// endpoint's other sessions are never sent it.
+#[test]
+fn one_peer_cannot_add_a_candidate() {
+    let mut endpoint = endpoint();
+    endpoint.set_local_addresses(&[a("10.0.0.2:7500")]);
+    let generation = endpoint.own.list.generation;
+    for at in 0..5 {
+        endpoint.observed_by_peer(a("198.51.100.66:4444"), peer(7), ms(at * 1000));
+    }
+    endpoint.observed_by_peer(a("[2001:db8:66::1]:4444"), peer(7), ms(6000));
+    assert_eq!(
+        listed(&endpoint),
+        [(CandidateKind::Local, a("10.0.0.2:7500"))]
+    );
+    assert_eq!(endpoint.own.list.generation, generation);
+}
+
+/// Scenario: two peers that see the same address add it. Within 120 seconds,
+/// a second peer reporting the same IP address, at another port, makes it a
+/// seen-by-peer candidate, at the port the second saw.
+#[test]
+fn two_peers_that_see_the_same_address_add_it() {
+    let mut endpoint = endpoint();
+    endpoint.set_local_addresses(&[a("10.0.0.2:7500")]);
+    endpoint.observed_by_peer(a("198.51.100.9:4000"), peer(1), ms(0));
+    endpoint.observed_by_peer(a("198.51.100.9:4001"), peer(2), ms(119_999));
+    assert_eq!(
+        listed(&endpoint),
+        [
+            (CandidateKind::Local, a("10.0.0.2:7500")),
+            (CandidateKind::SeenByPeer, a("198.51.100.9:4001")),
+        ]
+    );
+}
+
+/// A second peer's report too late, or of another address, confirms nothing;
+/// it waits for a confirmation in its place, one per family.
+#[test]
+fn a_late_or_different_report_confirms_nothing() {
+    let mut endpoint = endpoint();
+    endpoint.observed_by_peer(a("198.51.100.9:4000"), peer(1), ms(0));
+    endpoint.observed_by_peer(a("198.51.100.9:4000"), peer(2), ms(120_000));
+    assert!(listed(&endpoint).is_empty(), "too late");
+    endpoint.observed_by_peer(a("198.51.100.10:4000"), peer(3), ms(121_000));
+    assert!(listed(&endpoint).is_empty(), "another address");
+    // An IPv6 report keeps the IPv4 one waiting.
+    endpoint.observed_by_peer(a("[2001:db8::9]:4000"), peer(4), ms(122_000));
+    endpoint.observed_by_peer(a("198.51.100.10:4000"), peer(1), ms(123_000));
+    assert_eq!(
+        listed(&endpoint),
+        [(CandidateKind::SeenByPeer, a("198.51.100.10:4000"))]
+    );
+}
+
 /// Scenario: a dual-stack endpoint offers both families, local first.
 #[test]
 fn a_dual_stack_endpoint_offers_both_families_local_first() {

@@ -3,6 +3,13 @@ udp = "0.0.0.0:7400"
 tcp = "0.0.0.0:7400"
 identity = "/data/relay.key"
 
+# Who may use the relay: every key here. A relay for one network lists its
+# members instead, and then drops this line (the two exclude each other):
+# [allowlist]
+# keys = ["d75a9801..."]              # Ed25519 addresses, in hex
+# refusal_code = 256                  # what every other key is refused with
+open = true
+
 # Optional limits; each field left out keeps the relay's default, shown here.
 # [limits]
 # bytes_per_second = 2500000          # forwards per client

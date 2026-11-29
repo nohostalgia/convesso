@@ -90,7 +90,29 @@ pub struct Config {
     /// TCP links open at once from one IP address: several devices behind one
     /// NAT must fit.
     pub links_per_ip: usize,
-    /// New TCP links a second, over all addresses.
+    /// TCP links open at once from one IPv6 /64, where every device has an
+    /// address of its own: an IPv6 LAN must fit, and one attacker's /64 no
+    /// longer has 2^64 addresses to use.
+    pub links_per_v6_prefix: usize,
+    /// TCP links of one prefix (an IPv4 address, an IPv6 /64) waiting for
+    /// their binding at once: as many as `links_per_ip`, so that the devices
+    /// behind one NAT that reconnect together are never refused for it.
+    pub unbound_per_prefix: usize,
+    /// TCP links waiting for their binding at once, over all prefixes.
+    pub max_unbound_links: usize,
+    /// TCP links at once, over all prefixes: set it under the process's limit
+    /// of open files, with room for the relay's own.
+    pub max_links: usize,
+    /// A TCP link that has not bound to a key this long after it was
+    /// accepted is closed. Sends nothing.
+    pub bind_within: Duration,
+    /// New TCP links a second from one prefix, after a burst of as many as
+    /// it may hold (`links_per_ip`, or `links_per_v6_prefix` for a /64). A
+    /// link gives its token back when it binds.
+    pub new_links_per_prefix: u64,
+    /// New TCP links a second, over all addresses. It bounds links that
+    /// have not bound to a key: a link gives its token back when it binds,
+    /// and a prefix's first link waiting to bind is never refused for it.
     pub new_links_per_second: u64,
     /// New TCP links at once.
     pub new_links_burst: u64,
@@ -122,6 +144,14 @@ impl Default for Config {
             handshakes_per_ip: 20,
             handshakes_burst: 20,
             links_per_ip: 64,
+            links_per_v6_prefix: 1024,
+            unbound_per_prefix: 64,
+            max_unbound_links: 4096,
+            max_links: 65_536,
+            // Longer than a relay dial (15 s): a client whose relay session
+            // goes unanswered gives up first, and waits its longer backoff.
+            bind_within: Duration::from_secs(20),
+            new_links_per_prefix: 2,
             new_links_per_second: 5,
             new_links_burst: 50,
             queue_per_recipient: 256 * 1024,
@@ -147,6 +177,13 @@ const PENDING_FOR: Duration = Duration::from_secs(5);
 /// The largest packet the relay sends a client: a deliver of the largest
 /// carried packet, sealed.
 const MAX_OUT: usize = 2048;
+
+/// A link gets at most one keep-alive answer this often: those that arrive
+/// sooner are answered once, when it is up. A client sends one a minute and
+/// waits 20 seconds for its answer, so a second costs it nothing, while a
+/// flood of keep-alives costs the relay one answer a second. Sends at most
+/// what a client asked for.
+const ANSWER_EVERY: Duration = Duration::from_secs(1);
 
 /// A client with no link, no proven UDP and no session for this long is
 /// forgotten: nothing could reach it anyway, and a relay open to everyone must
@@ -231,6 +268,19 @@ impl Bucket {
         } else {
             false
         }
+    }
+
+    /// Whether a token is there at `now`, taking none.
+    fn ready(&mut self, rate: u64, burst: u64, now: Instant) -> bool {
+        self.take(0, rate, burst, now) && self.level >= 1000
+    }
+
+    /// Gives back one token taken, up to the burst.
+    fn give_back(&mut self, burst: u64) {
+        self.level = self
+            .level
+            .saturating_add(1000)
+            .min(burst.saturating_mul(1000));
     }
 }
 
@@ -374,12 +424,58 @@ struct LinkState {
     deframer: Box<Deframer>,
     last_received: Instant,
     bound: Option<[u8; 32]>,
+    /// When the relay accepted it.
+    opened: Instant,
+    /// Not bound yet: counted among its prefix's links waiting for their
+    /// binding until it binds or goes.
+    waiting: bool,
     backlog: usize,
+    /// When the link last got a keep-alive answer.
+    answered: Option<Instant>,
+    /// A keep-alive arrived too soon after the last answer: it is answered
+    /// at `answered + ANSWER_EVERY`.
+    answer_owed: bool,
 }
 
 struct IpState {
     links: usize,
+}
+
+/// What the relay holds for one prefix: an IPv4 address, or an IPv6 /64.
+struct PrefixState {
+    /// Its links, bound or not.
+    links: usize,
+    /// Its links waiting for their binding, oldest first.
+    unbound: VecDeque<LinkId>,
     handshakes: Bucket,
+    new_links: Bucket,
+}
+
+/// How many links a prefix may open at once before its rate holds it: as
+/// many as it may hold, `links_per_ip` for an IPv4 address and
+/// `links_per_v6_prefix` for an IPv6 /64.
+fn link_burst(config: &Config, prefix: IpAddr) -> u64 {
+    let links = if prefix.is_ipv4() {
+        config.links_per_ip
+    } else {
+        config.links_per_v6_prefix
+    };
+    u64::try_from(links).unwrap_or(u64::MAX)
+}
+
+/// The prefix the relay's limits count an address in: an IPv4 address
+/// itself, an IPv6 address's first 64 bits, the IPv4-mapped ones as IPv4.
+fn prefix_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let bits = u128::from(v6) & !((1u128 << 64) - 1);
+                IpAddr::V6(bits.into())
+            }
+        },
+    }
 }
 
 /// The policy as the core's admission: records the limits of each client the
@@ -430,6 +526,13 @@ pub struct Relay<P, E> {
     owners: HashMap<Dest, [u8; 32]>,
     links: HashMap<LinkId, LinkState>,
     ips: HashMap<IpAddr, IpState>,
+    prefixes: HashMap<IpAddr, PrefixState>,
+    /// Links waiting for their binding, over all prefixes.
+    unbound: usize,
+    /// The prefixes with links waiting for their binding, by how many: the
+    /// one with the most gives way first when the relay holds as many as it
+    /// may.
+    crowded: std::collections::BTreeSet<(usize, IpAddr)>,
     new_links: Bucket,
     /// The forwards it could not carry: for the notices it limits and the
     /// arrivals it tells (`PROTOCOL.md §6`), bounded.
@@ -486,6 +589,9 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             owners: HashMap::new(),
             links: HashMap::new(),
             ips: HashMap::new(),
+            prefixes: HashMap::new(),
+            unbound: 0,
+            crowded: std::collections::BTreeSet::new(),
             new_links: Bucket::full(config.new_links_burst, now),
             asked: Asked::default(),
             actions: VecDeque::new(),
@@ -506,6 +612,21 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         self.address
     }
 
+    /// Gives the relay's boot an ordered epoch, greater at each start, such
+    /// as the Unix time in milliseconds: the freshness of the first contacts
+    /// it sends to wake its clients is judged by it (`PROTOCOL.md §3`).
+    ///
+    /// # Errors
+    ///
+    /// [`EpochTooLarge`](convesso_core::identity::EpochTooLarge) for an epoch
+    /// of 2^63 or more.
+    pub fn set_boot_epoch(&self, epoch: u64) -> Result<(), convesso_core::identity::EpochTooLarge> {
+        match self.endpoint.identity() {
+            Some(identity) => identity.set_boot_epoch(epoch),
+            None => Ok(()),
+        }
+    }
+
     /// The next thing to do, if any.
     pub fn next_action(&mut self) -> Option<Action> {
         self.actions.pop_front()
@@ -515,19 +636,77 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
     /// it; when it does not, an [`Action::Close`] follows.
     pub fn link_opened(&mut self, id: LinkId, from: SocketAddr, now: Instant) -> bool {
         let config = self.config;
-        let ip = self.ips.entry(from.ip()).or_insert_with(|| IpState {
+        let prefix = prefix_of(from.ip());
+        let ip_links = self.ips.get(&from.ip()).map_or(0, |ip| ip.links);
+        let state = self.prefixes.entry(prefix).or_insert_with(|| PrefixState {
             links: 0,
+            unbound: VecDeque::new(),
             handshakes: Bucket::full(config.handshakes_burst, now),
+            new_links: Bucket::full(link_burst(&config, prefix), now),
         });
-        if ip.links >= config.links_per_ip
-            || !self
+        let waiting = state.unbound.len();
+        let link_burst = link_burst(&config, prefix);
+        // Tokens are looked at here and taken only once the link is kept: a
+        // refused link spends nothing, so that a device's retries after a
+        // refusal still find their prefix's budget.
+        let mut refused = self.links.len() >= config.max_links
+            || ip_links >= config.links_per_ip
+            || (prefix.is_ipv6() && state.links >= config.links_per_v6_prefix)
+            || waiting >= config.unbound_per_prefix
+            || !state
                 .new_links
-                .take(1, config.new_links_per_second, config.new_links_burst, now)
-        {
+                .ready(config.new_links_per_prefix, link_burst, now);
+        // The global budget bounds links that have not bound. A prefix's
+        // first link waiting to bind takes a token if there is one, and is
+        // not refused for its lack: a device opens one link at a time, and
+        // no flood of anonymous links from elsewhere can keep it out.
+        let global = !refused
+            && self
+                .new_links
+                .ready(config.new_links_per_second, config.new_links_burst, now);
+        if !refused && !global && waiting > 0 {
+            refused = true;
+        }
+        // When the relay holds as many waiting links as it may, the prefix
+        // with the most gives its oldest up, if it has more than this one
+        // would.
+        if !refused && self.unbound >= config.max_unbound_links {
+            match self.crowded.last().copied() {
+                Some((count, crowded)) if count > waiting + 1 => {
+                    let oldest = self
+                        .prefixes
+                        .get(&crowded)
+                        .and_then(|state| state.unbound.front().copied());
+                    if let Some(oldest) = oldest {
+                        self.actions.push_back(Action::Close { id: oldest });
+                        self.forget_link(oldest);
+                    }
+                }
+                _ => refused = true,
+            }
+        }
+        if refused {
             self.actions.push_back(Action::Close { id });
             return false;
         }
-        ip.links += 1;
+        if global {
+            self.new_links
+                .take(1, config.new_links_per_second, config.new_links_burst, now);
+        }
+        self.ips
+            .entry(from.ip())
+            .or_insert(IpState { links: 0 })
+            .links += 1;
+        if let Some(state) = self.prefixes.get_mut(&prefix) {
+            state
+                .new_links
+                .take(1, config.new_links_per_prefix, link_burst, now);
+            state.links += 1;
+            self.crowded.remove(&(state.unbound.len(), prefix));
+            state.unbound.push_back(id);
+            self.crowded.insert((state.unbound.len(), prefix));
+        }
+        self.unbound += 1;
         self.links.insert(
             id,
             LinkState {
@@ -535,13 +714,14 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 deframer: Box::default(),
                 last_received: now,
                 bound: None,
+                opened: now,
+                waiting: true,
                 backlog: 0,
+                answered: None,
+                answer_owed: false,
             },
         );
-        self.actions.push_back(Action::Link {
-            id,
-            bytes: PREAMBLE.to_vec(),
-        });
+        self.write_control(id, &PREAMBLE);
         true
     }
 
@@ -560,22 +740,25 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
     /// Bytes read from link `id`.
     pub fn link_bytes(&mut self, id: LinkId, bytes: &[u8], now: Instant) {
         let mut at = 0;
+        let mut keepalives = false;
         loop {
             let Some(link) = self.links.get_mut(&id) else {
                 return;
             };
-            link.last_received = now;
+            // Before it binds, a link's bytes are not activity: its deadline
+            // to bind holds whatever it sends.
+            if !link.waiting {
+                link.last_received = now;
+            }
             let from = link.from;
             let (used, result) = link.deframer.feed(bytes.get(at..).unwrap_or_default());
             at += used;
             match result {
-                Deframed::NeedMore => return,
-                // Answered, so that the client can tell a live link from a dead
-                // one; the relay starts none.
-                Deframed::KeepAlive => self.actions.push_back(Action::Link {
-                    id,
-                    bytes: framing::KEEPALIVE.to_vec(),
-                }),
+                Deframed::NeedMore => break,
+                // Answered, so that the client can tell a live link from a
+                // dead one, once for all those read here; the relay starts
+                // none.
+                Deframed::KeepAlive => keepalives = true,
                 Deframed::Packet(packet) => {
                     let mut packet = packet.to_vec();
                     self.packet(&mut packet, Dest::Link(id), from.ip(), now);
@@ -587,6 +770,46 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 }
             }
         }
+        if keepalives {
+            self.keepalive_received(id, now);
+        }
+    }
+
+    /// A link carried one or more keep-alives: answered now, or once
+    /// [`ANSWER_EVERY`] has passed since the last answer.
+    fn keepalive_received(&mut self, id: LinkId, now: Instant) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        let due = link
+            .answered
+            .is_none_or(|at| now >= at.saturating_add(ANSWER_EVERY));
+        if due {
+            link.answered = Some(now);
+            link.answer_owed = false;
+            self.write_control(id, &framing::KEEPALIVE);
+        } else {
+            link.answer_owed = true;
+        }
+    }
+
+    /// Writes bytes the relay owes a link itself, its preamble or a
+    /// keep-alive answer. They count against the link's backlog as frames
+    /// do; a link that cannot take them has stopped reading, and is closed.
+    fn write_control(&mut self, id: LinkId, bytes: &[u8]) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        if link.backlog + bytes.len() > self.config.queue_per_recipient {
+            self.actions.push_back(Action::Close { id });
+            self.forget_link(id);
+            return;
+        }
+        link.backlog += bytes.len();
+        self.actions.push_back(Action::Link {
+            id,
+            bytes: bytes.to_vec(),
+        });
     }
 
     /// A UDP datagram from `from`.
@@ -605,20 +828,46 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
     /// Does what is due at `now`, and returns when it next has something to do.
     pub fn poll(&mut self, now: Instant) -> Option<Instant> {
         let silence = self.config.link_silence;
+        let bind_within = self.config.bind_within;
         let silent: Vec<LinkId> = self
             .links
             .iter()
-            .filter(|(_, link)| now >= link.last_received.saturating_add(silence))
+            .filter(|(_, link)| {
+                now >= link.last_received.saturating_add(silence)
+                    || (link.waiting && now >= link.opened.saturating_add(bind_within))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in silent {
             self.actions.push_back(Action::Close { id });
             self.forget_link(id);
         }
+        let owed: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, link)| {
+                link.answer_owed
+                    && link
+                        .answered
+                        .is_none_or(|at| now >= at.saturating_add(ANSWER_EVERY))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owed {
+            self.keepalive_received(id, now);
+        }
         self.prune(now);
         let mut next = self.drain(now);
         for link in self.links.values() {
-            let due = link.last_received.saturating_add(silence);
+            let mut due = link.last_received.saturating_add(silence);
+            if link.waiting {
+                due = due.min(link.opened.saturating_add(bind_within));
+            }
+            if link.answer_owed
+                && let Some(at) = link.answered
+            {
+                due = due.min(at.saturating_add(ANSWER_EVERY));
+            }
             next = Some(next.map_or(due, |n: Instant| n.min(due)));
         }
         next
@@ -639,16 +888,20 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         self.owners.retain(|_, key| clients.contains_key(key));
         self.asked.prune(now);
         let config = self.config;
-        // An address with no link and a full bucket holds nothing worth keeping.
-        self.ips.retain(|_, ip| {
-            let mut bucket = ip.handshakes;
-            ip.links > 0
-                || !bucket.take(
+        self.ips.retain(|_, ip| ip.links > 0);
+        // A prefix with no link and a full bucket holds nothing worth keeping.
+        self.prefixes.retain(|prefix, state| {
+            let link_burst = link_burst(&config, *prefix);
+            let mut handshakes = state.handshakes;
+            let mut new_links = state.new_links;
+            state.links > 0
+                || !handshakes.take(
                     config.handshakes_burst,
                     config.handshakes_per_ip,
                     config.handshakes_burst,
                     now,
                 )
+                || !new_links.take(link_burst, config.new_links_per_prefix, link_burst, now)
         });
     }
 
@@ -659,7 +912,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         (
             self.clients.len(),
             self.links.len(),
-            self.ips.len(),
+            self.prefixes.len(),
             self.asked.len(),
         )
     }
@@ -669,6 +922,20 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         if let Some(link) = self.links.remove(&id) {
             if let Some(ip) = self.ips.get_mut(&link.from.ip()) {
                 ip.links = ip.links.saturating_sub(1);
+            }
+            let prefix = prefix_of(link.from.ip());
+            if let Some(state) = self.prefixes.get_mut(&prefix) {
+                state.links = state.links.saturating_sub(1);
+                if link.waiting {
+                    self.crowded.remove(&(state.unbound.len(), prefix));
+                    state.unbound.retain(|waiting| *waiting != id);
+                    if !state.unbound.is_empty() {
+                        self.crowded.insert((state.unbound.len(), prefix));
+                    }
+                }
+            }
+            if link.waiting {
+                self.unbound = self.unbound.saturating_sub(1);
             }
             if let Some(client) = link.bound.and_then(|key| self.clients.get_mut(&key))
                 && client.link == Some(id)
@@ -683,10 +950,15 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let config = self.config;
         self.reported = false;
         if is_first_contact(packet) {
-            let state = self.ips.entry(ip).or_insert_with(|| IpState {
-                links: 0,
-                handshakes: Bucket::full(config.handshakes_burst, now),
-            });
+            let state = self
+                .prefixes
+                .entry(prefix_of(ip))
+                .or_insert_with(|| PrefixState {
+                    links: 0,
+                    unbound: VecDeque::new(),
+                    handshakes: Bucket::full(config.handshakes_burst, now),
+                    new_links: Bucket::full(link_burst(&config, prefix_of(ip)), now),
+                });
             if !state
                 .handshakes
                 .take(1, config.handshakes_per_ip, config.handshakes_burst, now)
@@ -807,6 +1079,24 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                     };
                     link.bound = Some(*peer.as_bytes());
                     let addr = link.from;
+                    if core::mem::take(&mut link.waiting) {
+                        link.last_received = now;
+                        self.unbound = self.unbound.saturating_sub(1);
+                        // A link that binds gives its global token back.
+                        self.new_links.give_back(self.config.new_links_burst);
+                        let prefix = prefix_of(addr.ip());
+                        let burst = link_burst(&self.config, prefix);
+                        if let Some(state) = self.prefixes.get_mut(&prefix) {
+                            // And its prefix's: the bucket bounds the churn
+                            // of anonymous links, not a LAN's devices.
+                            state.new_links.give_back(burst);
+                            self.crowded.remove(&(state.unbound.len(), prefix));
+                            state.unbound.retain(|waiting| *waiting != id);
+                            if !state.unbound.is_empty() {
+                                self.crowded.insert((state.unbound.len(), prefix));
+                            }
+                        }
+                    }
                     if let Some(old) = old {
                         self.actions.push_back(Action::Close { id: old });
                         if let Some(link) = self.links.get_mut(&old) {

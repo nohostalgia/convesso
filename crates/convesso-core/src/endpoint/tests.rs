@@ -11,6 +11,7 @@
 extern crate std;
 
 use std::collections::VecDeque;
+use std::format;
 use std::string::ToString;
 use std::vec;
 use std::vec::Vec;
@@ -480,10 +481,10 @@ fn a_receive_only_initiator_connects_with_a_keepalive() {
     net.connected();
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(net.b.events, vec![Ev::Connected(b"session".to_vec())]);
-    // A sent its first contact and its address, which confirms: 138 + 67
+    // A sent its first contact and its address, which confirms: 154 + 67
     // bytes.
     let lens: Vec<usize> = net.a.sent.iter().map(Vec::len).collect();
-    assert_eq!(lens, vec![138, 67]);
+    assert_eq!(lens, vec![crate::handshake::FIRST_CONTACT_LEN, 67]);
     assert!(
         net.b
             .endpoint
@@ -1914,6 +1915,7 @@ fn excluding_the_current_path_ends_it() {
 #[test]
 fn new_keys_send_the_list_again() {
     let mut net = Net::new();
+    net.a.endpoint.set_local_addresses(&[addr("10.0.0.1:1")]);
     net.b.endpoint.set_local_addresses(&[addr("10.0.0.2:2")]);
     net.a_sends(b"hello").unwrap();
     let packet = crafted(
@@ -1929,8 +1931,8 @@ fn new_keys_send_the_list_again() {
     net.at(130);
     net.a_sends(b"later").unwrap();
     assert!(net.b.sent.len() >= sent + 2, "a response, then B's list");
-    // A's own list (the address B's answer told it it is seen at), of a
-    // generation below the 5 accepted before, is taken under the new keys.
+    // A's own list, of a generation below the 5 accepted before, is taken
+    // under the new keys.
     let a = net.a.peer_id();
     let own = net.a.endpoint.candidates().to_vec();
     assert!(!own.is_empty());
@@ -2032,6 +2034,74 @@ fn a_list_lost_on_the_way_is_sent_again_after_a_silent_attempt() {
         net.a.endpoint.peer_candidates(&b, b"session"),
         net.b.endpoint.candidates(),
         "sent again, and received"
+    );
+}
+
+/// When B's attempts in its session with A started, B receiving from A a new
+/// list at each instant of `lists` (in ms), and the clock run to `until`.
+fn attempts_on_lists(lists: &[u64], until: u64) -> Vec<u64> {
+    let mut net = Net::new();
+    net.a_sends(b"hello").unwrap();
+    // A's probes and answers never arrive: no path ends B's attempts early.
+    net.drop_to_a = true;
+    let key = (net.a.peer_id(), ctx());
+    let mut starts = Vec::new();
+    let mut generation = 0u16;
+    let mut ms = 0;
+    while ms <= until {
+        net.now = ms;
+        if lists.contains(&ms) {
+            generation += 1;
+            let address = format!("192.0.2.{}:9", generation % 200 + 1);
+            let packet = crafted(
+                &mut net,
+                inner::CANDIDATES,
+                &candidates(generation, &[address.as_str()]),
+            );
+            net.settle_with(VecDeque::from([(true, packet)]));
+        } else {
+            net.settle();
+        }
+        let started = net
+            .b
+            .endpoint
+            .sessions
+            .get(&key)
+            .unwrap()
+            .paths
+            .last_attempt;
+        if let Some(at) = started.map(Instant::as_millis)
+            && starts.last() != Some(&at)
+        {
+            starts.push(at);
+        }
+        ms += 100;
+    }
+    starts
+}
+
+/// Scenario: a flood of lists becomes at most 3 attempts, then one every
+/// 10 s. A sends B a new list every 100 ms for 30 seconds: B starts 3
+/// attempts at once, then one each time its budget has one again.
+#[test]
+fn a_flood_of_lists_becomes_a_few_attempts() {
+    let lists: Vec<u64> = (0..=300).map(|n| n * 100).collect();
+    assert_eq!(
+        attempts_on_lists(&lists, 30_000),
+        [0, 100, 200, 10_000, 20_000, 30_000]
+    );
+}
+
+/// Scenario: a peer that moves is followed at once. A list, then 5 seconds
+/// later another from where the peer moved: B starts each attempt the moment
+/// the list arrives. And an attempt owed while the budget is spent starts
+/// when it has one again, not later.
+#[test]
+fn a_peer_that_moves_is_followed_at_once() {
+    assert_eq!(attempts_on_lists(&[0, 5_000], 6_000), [0, 5_000]);
+    assert_eq!(
+        attempts_on_lists(&[0, 100, 200, 300], 12_000),
+        [0, 100, 200, 10_000]
     );
 }
 
@@ -4616,4 +4686,316 @@ fn an_address_of_another_identity_is_ignored() {
         net.b.endpoint.sessions.get(&key).unwrap().address,
         Some(own)
     );
+}
+
+// --- a crossing's losing side keeps its dial -----------------------------------------
+
+impl Net {
+    /// The node with the greater `PeerId` (the winner of a crossing), and
+    /// whether it is A.
+    fn greater_is_a(&self) -> bool {
+        self.a.peer_id() > self.b.peer_id()
+    }
+
+    /// Node `a` (or B) sends `data` to the other by address, at the current
+    /// instant, without settling: the first packet it produced.
+    fn send_unsettled(&mut self, from_a: bool, data: &[u8]) -> Vec<u8> {
+        let now = self.t();
+        let (node, address) = if from_a {
+            (&mut self.a, self.b.address())
+        } else {
+            (&mut self.b, self.a.address())
+        };
+        let mut out = [0u8; 2048];
+        match node
+            .endpoint
+            .send(
+                Target::Address(&address),
+                b"session",
+                data,
+                PATH,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            )
+            .unwrap()
+        {
+            Output::Transmit { len, .. } => {
+                node.sent.push(out[..len].to_vec());
+                out[..len].to_vec()
+            }
+            other => panic!("a first contact, got {other:?}"),
+        }
+    }
+
+    fn node(&self, a: bool) -> &Node {
+        if a { &self.a } else { &self.b }
+    }
+}
+
+/// Scenario: a replayed opening does not cancel a dial. L, the lesser, dials
+/// G with a datagram queued; before G answers, a first contact of G recorded
+/// long before reaches L. L's dial goes on, G receives the datagram at once,
+/// and L is told of the connection.
+#[test]
+fn a_replayed_opening_does_not_cancel_a_dial() {
+    let mut net = Net::new();
+    let g_is_a = net.greater_is_a();
+    let recorded = net.send_unsettled(g_is_a, b"from g");
+    net.settle_with(VecDeque::from([(g_is_a, recorded.clone())]));
+    // Long after: both dormant. L dials G.
+    net.at(400);
+    let connected_before = Net::connections(net.node(!g_is_a));
+    let l_dial = net.send_unsettled(!g_is_a, b"from l");
+    // The replay reaches L first; L answers it.
+    let answer = net.deliver(g_is_a, &recorded);
+    let mut queue = VecDeque::from([(!g_is_a, l_dial)]);
+    if let Some(answer) = answer {
+        queue.push_back((!g_is_a, answer));
+    }
+    net.settle_with(queue);
+    let g = net.node(g_is_a);
+    assert!(
+        g.events
+            .iter()
+            .any(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"from l")),
+        "G got L's datagram at once: {:?}",
+        g.events
+    );
+    assert!(
+        Net::connections(net.node(!g_is_a)) > connected_before,
+        "L is told of the connection"
+    );
+}
+
+/// Scenario: a crossing whose winner never confirms leaves the loser dialling.
+/// G's opening reaches L while L dials it, and nothing L sends reaches G any
+/// more: L's dial goes on, and ends with an event at 15 seconds, never in
+/// silence.
+#[test]
+fn a_crossing_whose_winner_never_confirms_leaves_the_loser_dialling() {
+    let mut net = Net::new();
+    let g_is_a = net.greater_is_a();
+    net.at(1);
+    let l_dial = net.send_unsettled(!g_is_a, b"from l");
+    let g_opening = net.send_unsettled(g_is_a, b"from g");
+    // Nothing reaches G from here: neither L's dial nor its answer.
+    if g_is_a {
+        net.drop_to_a = true;
+    } else {
+        net.drop_to_b = true;
+    }
+    let _ = l_dial;
+    let answer = net.deliver(g_is_a, &g_opening);
+    let mut queue = VecDeque::new();
+    if let Some(answer) = answer {
+        queue.push_back((!g_is_a, answer));
+    }
+    net.settle_with(queue);
+    for second in 2..=17 {
+        net.at(second);
+    }
+    let l = net.node(!g_is_a);
+    assert!(
+        l.events
+            .iter()
+            .any(|e| matches!(e, Ev::ReopenFailed(_, DialError::NoResponse))),
+        "L's dial ended with an event: {:?}",
+        l.events
+    );
+    let attempts = l.first_contacts_sent();
+    assert!(
+        attempts >= 8,
+        "L's dial kept its schedule: {attempts} first contacts"
+    );
+}
+
+// --- the first contact's type, bound by the prologue ----------------------------------
+
+/// Byte 1 of a first contact changed in transit, and `mac1` computed again
+/// from the responder's address, as anyone on the path can.
+fn retyped(packet: &[u8], kind: u8, responder: &Address) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    packet[1] = kind;
+    let n = packet.len();
+    let mac1 = crate::wire::Mac1Key::for_address(responder.as_bytes()).compute(&packet[..n - 32]);
+    packet[n - 32..n - 16].copy_from_slice(&mac1);
+    packet
+}
+
+/// A's first contacts produced at `now` by its polls, the others queued.
+fn first_contacts_of_a(net: &mut Net, queue: &mut VecDeque<(bool, Vec<u8>)>) -> Vec<Vec<u8>> {
+    let now = net.t();
+    let mut caught = Vec::new();
+    loop {
+        let mut out = [0u8; 2048];
+        match net
+            .a
+            .endpoint
+            .poll(now, &mut net.a.policy, &mut net.a.entropy, &mut out)
+        {
+            Poll::Transmit { len, .. } => {
+                let packet = out[..len].to_vec();
+                net.a.sent.push(packet.clone());
+                if crate::handshake::messages::is_first_contact_type(packet[1]) {
+                    caught.push(packet);
+                } else {
+                    queue.push_back((true, packet));
+                }
+            }
+            Poll::Event(event) => net.a.events.push(own(event)),
+            _ => return caught,
+        }
+    }
+}
+
+/// Scenario: a renewal turned into an opening in transit is silent. A
+/// renews at 121 s; a party on the path makes its renewal an opening, with
+/// `mac1` computed again. B, which holds live keys, cannot decrypt it, sends
+/// nothing and raises nothing, and both sides keep one binding.
+#[test]
+fn a_renewal_turned_into_an_opening_in_transit_is_silent() {
+    let mut net = Net::new();
+    net.a_sends(b"one").unwrap();
+    let before = bindings(&net);
+    let b_connections = Net::connections(&net.b);
+    net.at(121);
+    let now = net.t();
+    let address = net.b.address();
+    let mut out = [0u8; 2048];
+    let output = net
+        .a
+        .endpoint
+        .send(
+            Target::Address(&address),
+            b"session",
+            b"two",
+            PATH,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        )
+        .unwrap();
+    let mut queue = VecDeque::new();
+    if let Output::Transmit { len, .. } = output {
+        queue.push_back((true, out[..len].to_vec()));
+    }
+    let caught = first_contacts_of_a(&mut net, &mut queue);
+    let renewal = caught
+        .iter()
+        .find(|p| p[1] == crate::handshake::messages::TYPE_RENEWAL)
+        .expect("a renewal was sent");
+    let forged = retyped(
+        renewal,
+        crate::handshake::messages::TYPE_INITIATION,
+        &address,
+    );
+    assert!(net.deliver(true, &forged).is_none(), "B is silent");
+    net.settle_with(queue);
+    net.at(122);
+    net.a_sends(b"three").unwrap();
+    assert_eq!(
+        Net::connections(&net.b),
+        b_connections,
+        "B raised no connection"
+    );
+    assert_eq!(bindings(&net), before, "both keep the session's binding");
+    assert!(net.b_datagrams().contains(&b"three".to_vec()));
+}
+
+/// Scenario: an opening turned into a renewal in transit is silent. A's first
+/// attempt arrives as a renewal; B cannot decrypt it and keeps nothing, and
+/// A's next attempt, unchanged, completes the handshake.
+#[test]
+fn an_opening_turned_into_a_renewal_in_transit_is_silent() {
+    let mut net = Net::new();
+    let now = net.t();
+    let address = net.b.address();
+    let mut out = [0u8; 2048];
+    let Output::Transmit { len, .. } = net
+        .a
+        .endpoint
+        .send(
+            Target::Address(&address),
+            b"session",
+            b"hello",
+            PATH,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        )
+        .unwrap()
+    else {
+        panic!("a first contact");
+    };
+    let opening = out[..len].to_vec();
+    assert_eq!(opening[1], crate::handshake::messages::TYPE_INITIATION);
+    let forged = retyped(&opening, crate::handshake::messages::TYPE_RENEWAL, &address);
+    assert!(net.deliver(true, &forged).is_none(), "B is silent");
+    assert_eq!(net.b.policy.asked, 0, "and asked nothing");
+    for second in 1..=2 {
+        net.at(second);
+    }
+    assert!(net.b_datagrams().contains(&b"hello".to_vec()));
+    let (a, b) = bindings(&net);
+    assert!(a.is_some() && a == b, "one handshake, one binding");
+}
+
+// --- freshness, end to end --------------------------------------------------------------
+
+/// Scenario: a stale initiator's datagram is not lost. A sends early data
+/// under an ordered epoch; A restarts with a lower epoch and sends again
+/// while B remembers the newer one. B answers `00 01 00` and hands nothing
+/// over unconfirmed; the datagram arrives once, under the session's keys.
+#[test]
+fn a_stale_initiators_datagram_is_not_lost() {
+    let mut net = Net::new();
+    early_data(&mut net);
+    net.a
+        .endpoint
+        .identity()
+        .unwrap()
+        .set_boot_epoch(2_000)
+        .unwrap();
+    net.a_sends(b"first").unwrap();
+    assert!(
+        net.b
+            .events
+            .contains(&Ev::Payload(b"session".to_vec(), b"first".to_vec()))
+    );
+    // A restarts, its epoch set back, while B's session is gone.
+    net.at(400);
+    let source = net.a.source;
+    net.a = Node::new(1, source, 900);
+    net.a
+        .endpoint
+        .set_hints(net.b.peer_id(), &[&net.b.source], net.t())
+        .unwrap();
+    net.a
+        .endpoint
+        .identity()
+        .unwrap()
+        .set_boot_epoch(1_000)
+        .unwrap();
+    early_data(&mut net);
+    let payloads = |net: &Net| {
+        net.b
+            .events
+            .iter()
+            .filter(|e| matches!(e, Ev::Payload(..)))
+            .count()
+    };
+    let before = payloads(&net);
+    net.a_sends(b"second").unwrap();
+    assert_eq!(payloads(&net), before, "no unconfirmed hand-over");
+    let delivered = net
+        .b
+        .events
+        .iter()
+        .filter(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"second"))
+        .count();
+    assert_eq!(delivered, 1, "delivered once, under the keys");
 }

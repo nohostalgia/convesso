@@ -220,12 +220,54 @@ fn each_source_has_its_rate() {
     let a = Source::Direct(&[1]).key().unwrap();
     let b = Source::Direct(&[2]).key().unwrap();
     let results: Vec<bool> = (0..6)
-        .map(|_| take_source_token(&mut table, a, t(0)))
+        .map(|_| take_source_token(&mut table, a, 20, 5, t(0)))
         .collect();
     assert_eq!(results, [true, true, true, true, true, false]);
-    assert!(take_source_token(&mut table, b, t(0)));
+    assert!(take_source_token(&mut table, b, 20, 5, t(0)));
     // 20 a second: one token every 50 ms.
-    assert!(take_source_token(&mut table, a, t(50)));
+    assert!(take_source_token(&mut table, a, 20, 5, t(50)));
+}
+
+/// Scenario: a new source in a full table starts with one token. Sources
+/// that rotate through a full table each get one first contact, not a burst.
+#[test]
+fn a_source_new_to_a_full_table_starts_with_one_token() {
+    let mut table: FixedTable<SourceKey, Bucket, 2> = FixedTable::new();
+    let key = |n: u8| Source::Direct(&[n]).key().unwrap();
+    // Not full: a new source has its burst.
+    let first: usize = (0..6)
+        .filter(|_| take_source_token(&mut table, key(1), 20, 5, t(0)))
+        .count();
+    assert_eq!(first, 5);
+    take_source_token(&mut table, key(2), 20, 5, t(0));
+    // Full: each new one passes once, then waits for its rate.
+    for n in 3..20 {
+        assert!(take_source_token(&mut table, key(n), 20, 5, t(0)));
+        assert!(!take_source_token(&mut table, key(n), 20, 5, t(0)));
+    }
+}
+
+/// Scenario: a source's rate counts its IP prefix. The ports of one IPv4
+/// address are one source, the addresses of one IPv6 /64 too; another
+/// address, or another /64, is another source; a source that is not an IP
+/// address is counted as it is.
+#[test]
+fn a_rate_counts_the_prefix_of_a_source() {
+    let ip = |text: &str| SourceKey::from_ip(text.parse().unwrap()).rate_key();
+    assert_eq!(ip("192.0.2.1:1000"), ip("192.0.2.1:2000"));
+    assert_ne!(ip("192.0.2.1:1000"), ip("192.0.2.2:1000"));
+    assert_eq!(
+        ip("[2001:db8:1:2::1]:1000"),
+        ip("[2001:db8:1:2:ffff::9]:2000")
+    );
+    assert_ne!(ip("[2001:db8:1:2::1]:1000"), ip("[2001:db8:1:3::1]:1000"));
+    let other = Source::Direct(&[1, 2, 3]).key().unwrap();
+    assert_eq!(other.rate_key(), other);
+    // A prefix is never taken for the address it starts with.
+    assert_ne!(
+        ip("192.0.2.1:1000"),
+        SourceKey::from_ip("192.0.2.1:1000".parse().unwrap())
+    );
 }
 
 #[test]
@@ -234,9 +276,9 @@ fn a_full_rate_table_forgets_the_source_seen_least_recently() {
     let a = Source::Direct(&[1]).key().unwrap();
     let b = Source::Direct(&[2]).key().unwrap();
     let c = Source::Direct(&[3]).key().unwrap();
-    take_source_token(&mut table, a, t(0));
-    take_source_token(&mut table, b, t(10));
-    assert!(take_source_token(&mut table, c, t(20)));
+    take_source_token(&mut table, a, 20, 5, t(0));
+    take_source_token(&mut table, b, 20, 5, t(10));
+    assert!(take_source_token(&mut table, c, 20, 5, t(20)));
     assert!(table.get(&a).is_none());
     assert!(table.get(&b).is_some());
     assert!(table.get(&c).is_some());

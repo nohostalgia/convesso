@@ -899,3 +899,99 @@ async fn holding_a_peer_with_no_session_is_refused() {
         Err(NodeError::NoSession)
     );
 }
+
+// --- freshness across starts ------------------------------------------------------------
+
+/// Node 33, with `epoch` or the clock's, early data in `app`, and node 34,
+/// each knowing where the other is; returns them, B's events last.
+async fn early_pair(
+    epoch: Option<u64>,
+    b: Option<(Node, Context, ContextEvents)>,
+) -> (Node, Context, (Node, Context, ContextEvents)) {
+    let early = || ContextOptions {
+        early_data: true,
+        ..ContextOptions::default()
+    };
+    let (a, _) = convesso_tokio::start(
+        identity(33),
+        Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            boot_epoch: epoch,
+            ..Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b = match b {
+        Some(b) => b,
+        None => {
+            let (node, _) = start(34, None).await;
+            let (app, events) = node.context(b"app", early()).await.unwrap();
+            (node, app, events)
+        }
+    };
+    a.set_hint(b.0.address().peer_id(), b.0.local_addr())
+        .await
+        .unwrap();
+    b.0.set_hint(a.address().peer_id(), a.local_addr())
+        .await
+        .unwrap();
+    let (a_app, _) = a.context(b"app", early()).await.unwrap();
+    (a, a_app, b)
+}
+
+/// The next datagram B's application gets, and whether it came early.
+async fn early_or_not(events: &mut ContextEvents) -> (Vec<u8>, bool) {
+    next(events, |e| match e {
+        ContextEvent::EarlyDatagram { data, .. } => Some((data, true)),
+        ContextEvent::Datagram { data, .. } => Some((data, false)),
+        _ => None,
+    })
+    .await
+}
+
+/// Scenario: two starts of a tokio node are ordered. A starts, sends B early
+/// data, stops, starts again a moment later and sends again: both first
+/// contacts are fresh at B, both datagrams early.
+#[tokio::test]
+async fn two_starts_of_a_tokio_node_are_ordered() {
+    let (a, a_app, mut b) = early_pair(None, None).await;
+    a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
+    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    drop(a_app);
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    b.0.close_peer(identity(33).peer_id(), 0x0100)
+        .await
+        .unwrap();
+    let (_a, a_app, mut b) = early_pair(None, Some(b)).await;
+    a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
+    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), true));
+}
+
+/// Scenario: a clock set back delays, never refuses. A starts with an epoch,
+/// then again with a lower one, as a clock set back would give: the session
+/// opens, and the datagram arrives once, under its keys rather than early.
+#[tokio::test]
+async fn a_clock_set_back_delays_never_refuses() {
+    let (a, a_app, mut b) = early_pair(Some(2_000), None).await;
+    a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
+    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    drop(a_app);
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    b.0.close_peer(identity(33).peer_id(), 0x0100)
+        .await
+        .unwrap();
+    let (_a, a_app, mut b) = early_pair(Some(1_000), Some(b)).await;
+    a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
+    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), false));
+    settle(300).await;
+    assert!(
+        !waiting(&mut b.2).await.iter().any(|e| matches!(
+            e,
+            ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. }
+        )),
+        "delivered once"
+    );
+}

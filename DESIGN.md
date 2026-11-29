@@ -99,6 +99,18 @@ The crates are layered so that a microcontroller links only what it needs:
   protection against replay. A packet is not trusted because of the address it came from.
 - **Keys are short-lived.** A key pair is renewed after 120 seconds of use and deleted after 180.
   A device that slept runs a fresh handshake when it wakes, in about one round trip.
+- **A replayed first contact does nothing.** Every first contact names the sender's boot and a
+  stamp that only rises, inside its encryption, as WireGuard's timestamp does. A responder
+  remembers the newest it saw from each peer, and a first contact that is not newer has no effect
+  before its handshake is confirmed: it is answered, so a sender whose clock went back is never
+  refused, but it delivers nothing, wakes nobody and displaces nothing.
+- **Early data is weaker than data in a session, and says so.** A datagram carried in a first
+  contact, to save a round trip, is authenticated and handed over only from a fresh first contact.
+  It can still be replayed to a responder that forgot the sender, after a restart or once its
+  table of peers is full, and it loses its secrecy if the responder's key is ever stolen. The
+  application receives it marked unconfirmed, and declares per context whether it wants it at all.
+- **Secrets do not outlive their use.** Keys, the chaining key and the buffers a first contact is
+  decrypted in are overwritten with zeros when they are no longer needed.
 
 The primitives come from widely used crates, audited where an audit exists, and each is kept
 above the version that fixes its known advisories:
@@ -173,9 +185,37 @@ acknowledgements, keep-alives and commands go on whatever the application reads.
 - **Reliable messages** wait in their channel while their context's stream is full: its window
   closes, and only their sender waits (§8).
 
+Each driver gives the core a **boot** when it starts, which every first contact names (§3). The
+tokio driver uses the Unix time in milliseconds, or an epoch the application keeps; a clock set
+back costs early data a round trip, never a connection. The embedded driver uses an epoch its
+integrator gives, from a clock or a counter kept across resets, or else draws a random boot.
+
+**The relay runs whatever its sockets do.** An accept that fails, for lack of descriptors for
+instance, rests the listener for 50 ms and never stops it; a receive error on the UDP socket is
+skipped. A reader that outpaces the relay is held back, never buffered without a bound.
+
 An embedded device is given its identity when it is made, as a 64-byte record, and takes its
 randomness from the chip's hardware generator. If the generator does not work, the driver does not
 start.
+
+The core does not draw from the hardware directly, but from a generator over ChaCha20 that the
+hardware seeds. Its key is the XOR of two 32-byte hardware blocks read at start. Each draw takes
+the keystream of the key, whose first 32 bytes become the next key, written over the old one: a
+state read later reveals nothing drawn before it. Every 1 KiB drawn, or every 256 draws, a fresh
+hardware block is mixed into the key. Every hardware block is health-tested: one equal to the
+block before, all zeros or all ones, or holding a run of 8 equal bytes (SP 800-90B's repetition
+count) fails. A failure at start refuses the start. After it, a failure stops the device, as a
+read error does: the core is never handed bytes from a generator that stuck.
+
+The health test catches a generator that stopped, not one that is merely weak. What makes the
+hardware's output fit for keys is the integrator's part, per chip:
+
+- **ESP32:** the generator draws its entropy from the radio's noise. With Wi-Fi and Bluetooth off,
+  its output is fit for keys only after the bootloader's entropy source has been enabled
+  (`bootloader_random_enable`), and until it is disabled.
+- **STM32 with a TRNG:** its clock must be enabled and within the range the reference manual
+  gives. A read must check the seed and clock error flags (`SECS`, `CECS`) and fail when either is
+  set, so that the driver stops rather than draws from a stalled generator.
 
 The tokio driver takes the relay's host by name, and resolves it when the relay is needed: at each
 opening of the link, or for a packet to the relay with no address yet. A name that does not resolve
@@ -203,7 +243,17 @@ Two devices behind NATs often cannot reach each other at first. A relay helps th
   remembers for this, and for its not-connected notices, is bounded per sender and in total, so it
   cannot grow without limit however many clients ask, nor however fast.
 - **The relay does not wait on a slow recipient.** Each client has limits; a packet beyond them,
-  or for a recipient whose queue is full, is dropped.
+  or for a recipient whose queue is full, is dropped. Every write the relay makes on a link counts
+  against that link's backlog, its answers to keep-alives included.
+- **Who may use a relay is declared.** Its operator gives an allowlist of client keys, or says
+  `open = true`; a configuration that says neither, or both, does not start. An open relay carries
+  anyone's packets, within its limits: an operator chooses it knowing so.
+- **Anonymous links cost their sender, not others.** Before a TCP link binds to a key, it is
+  anyone's: it must bind within 20 seconds, at most 64 links of one IP prefix wait at once, and at
+  the bound over all prefixes the most crowded prefix gives way. New links are limited per prefix,
+  and over all prefixes only until they bind: a prefix's first link is never refused for the
+  global budget. However many links an attacker opens, a device reconnecting after a relay restart
+  is back within a round trip.
 - **A client backs off until it is registered.** A link attempt that ends before the client is
   registered on it waits for a backoff, with jitter: 1 to 15 seconds after a link not opened, an
   opening that hangs or a link that dies, so that a resting device is back within about 22 seconds
@@ -254,6 +304,12 @@ Two devices behind NATs often cannot reach each other at first. A relay helps th
   on the relay rather than trying to guess ports.
 - **An application can exclude address ranges,** such as those of its own tunnels, so that a path
   never loops through them.
+- **No peer alone chooses an endpoint's addresses.** An address peers saw it at becomes a
+  candidate, offered to its other peers, only once two different peers have seen it at the same
+  IP address within two minutes.
+- **A peer cannot make a session probe without end.** A session starts at most 3 attempts at
+  once, then one every 10 seconds, however many lists its peer sends. A peer that moves is still
+  followed at once: the budget is full when it is needed.
 
 ## 8. Reliable messages
 

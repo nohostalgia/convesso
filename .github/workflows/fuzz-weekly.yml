@@ -1,0 +1,75 @@
+# Every fuzz target for 20 minutes, once a week: the CI fuzzes a change for
+# 60 seconds a target, which finds the shallow bugs; this run goes deeper.
+# Each target's corpus is kept in the Actions cache from one week to the
+# next, so each run starts where the last one ended. A crash fails the
+# target's job and leaves the input that caused it as an artifact.
+#
+# Every action is pinned by its commit, with its tag in a comment.
+name: Fuzz (weekly)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * 6"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The targets, read from fuzz/Cargo.toml: a target added there is fuzzed
+  # here with no change to this file.
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: list
+        run: |
+          list=$(grep -A1 '^\[\[bin\]\]' fuzz/Cargo.toml \
+            | sed -n 's/^name = "\(.*\)"/\1/p' \
+            | jq -R . | jq -sc .)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install the nightly pinned for fuzzing
+        run: cd fuzz && rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "fuzz -> target"
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz@0.13.2
+      - name: Restore the corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz for 20 minutes
+        run: sh scripts/fuzz.sh 1200 "${{ matrix.target }}"
+      # Kept even after a crash: what was found up to it is worth having.
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Keep the input that crashed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

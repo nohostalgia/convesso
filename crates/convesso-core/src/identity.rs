@@ -20,6 +20,7 @@ use blake2::digest::{KeyInit, Mac as _};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::handshake::{Entropy, Index};
 
@@ -154,6 +155,11 @@ impl PeerId {
     }
 }
 
+/// No peer: what a free slot of a table of peers holds, never read.
+impl crate::storage::Empty for PeerId {
+    const EMPTY: Self = Self([0; 32]);
+}
+
 /// An endpoint's address: an Ed25519 public key, validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address {
@@ -245,7 +251,27 @@ pub struct Identity {
     /// Keyed BLAKE2s-256 of [`INDEX_LABEL`] under the X25519 scalar: what
     /// tags the indices this endpoint issues (`PROTOCOL.md §3`).
     index_key: [u8; 32],
+    /// The boot every first contact names, its top bit set for an ordered
+    /// epoch; 0 until it is given or drawn (`PROTOCOL.md §3`).
+    boot: core::cell::Cell<u64>,
+    /// The last stamp a first contact carried.
+    stamp: core::cell::Cell<u64>,
 }
+
+/// The top bit of a boot: an ordered epoch, rather than a random boot id.
+pub(crate) const ORDERED: u64 = 1 << 63;
+
+/// An epoch above 2^63 - 1: it cannot be told from the ordered flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochTooLarge;
+
+impl core::fmt::Display for EpochTooLarge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a boot epoch is below 2^63")
+    }
+}
+
+impl core::error::Error for EpochTooLarge {}
 
 impl Identity {
     /// An identity from the X25519 scalar of an Ed25519 key (the first 32 bytes
@@ -258,18 +284,68 @@ impl Identity {
     /// [`IdentityMismatch`] when the scalar's public key is not the address's
     /// `PeerId`.
     pub fn from_parts(scalar: [u8; 32], address: Address) -> Result<Self, IdentityMismatch> {
+        let mut scalar = scalar;
         let secret = StaticSecret::from(scalar);
         if PublicKey::from(&secret).as_bytes() != address.peer_id().as_bytes() {
+            scalar.zeroize();
             return Err(IdentityMismatch);
         }
         let mut mac = <Blake2sMac256 as KeyInit>::new(&scalar.into());
+        scalar.zeroize();
         mac.update(INDEX_LABEL);
         let index_key = mac.finalize().into_bytes().into();
         Ok(Self {
             secret,
             address,
             index_key,
+            boot: core::cell::Cell::new(0),
+            stamp: core::cell::Cell::new(0),
         })
+    }
+
+    /// Gives this endpoint's boot an ordered epoch: a value greater than at
+    /// any earlier start of the same identity, such as the Unix time in
+    /// milliseconds at start, or a counter kept across resets. Without one,
+    /// the first first contact draws a random boot id. Freshness is judged
+    /// on it (`PROTOCOL.md §3`): an epoch that goes back costs early data a
+    /// round trip, never a connection.
+    ///
+    /// # Errors
+    ///
+    /// [`EpochTooLarge`] for an epoch of 2^63 or more.
+    pub fn set_boot_epoch(&self, epoch: u64) -> Result<(), EpochTooLarge> {
+        if epoch & ORDERED != 0 {
+            return Err(EpochTooLarge);
+        }
+        self.boot.set(epoch | ORDERED);
+        Ok(())
+    }
+
+    /// The freshness of a first contact sent at `now`: the boot (drawn the
+    /// first time when no epoch was given), then a stamp above every one
+    /// sent before (`PROTOCOL.md §3`).
+    pub(crate) fn freshness(
+        &self,
+        now: crate::time::Instant,
+        entropy: &mut impl Entropy,
+    ) -> [u8; crate::handshake::FRESHNESS_LEN] {
+        if self.boot.get() == 0 {
+            let mut id = [0u8; 8];
+            entropy.fill(&mut id);
+            // A random boot id has its top bit clear, and is never 0, which
+            // means "not yet drawn".
+            let drawn = u64::from_le_bytes(id) & !ORDERED;
+            self.boot.set(drawn.max(1));
+        }
+        let stamp = now
+            .as_millis()
+            .saturating_mul(1024)
+            .max(self.stamp.get().saturating_add(1));
+        self.stamp.set(stamp);
+        let mut out = [0u8; crate::handshake::FRESHNESS_LEN];
+        out[..8].copy_from_slice(&self.boot.get().to_le_bytes());
+        out[8..].copy_from_slice(&stamp.to_le_bytes());
+        out
     }
 
     /// An identity from an Ed25519 seed, deriving its X25519 scalar as RFC 8032
@@ -292,6 +368,12 @@ impl Identity {
     #[must_use]
     pub const fn address(&self) -> &Address {
         &self.address
+    }
+
+    /// The index key, for the test that checks it is erased.
+    #[cfg(test)]
+    pub(crate) const fn index_key(&self) -> &[u8; 32] {
+        &self.index_key
     }
 
     /// This endpoint's identity as peers see it.
@@ -336,5 +418,60 @@ impl Identity {
         let mut random = [0u8; 4];
         random.copy_from_slice(bytes.get(..4).unwrap_or(&[0; 4]));
         bytes.get(4..) == Some(&self.index_tag(random)[..])
+    }
+}
+
+/// The secret scalar zeroizes itself (`x25519-dalek`'s `zeroize`); the index
+/// key derived from it is erased here.
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.erase();
+    }
+}
+
+impl Identity {
+    /// Overwrites the index key with zeros: what dropping the identity does.
+    fn erase(&mut self) {
+        self.index_key.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    /// Scenario: a dropped identity leaves no index key. Dropping it erases
+    /// it (`erase`, which `Drop` calls): the key it held is all zeros after.
+    #[test]
+    fn a_dropped_identity_leaves_no_index_key() {
+        let mut identity = test_identity();
+        assert_ne!(*identity.index_key(), [0; 32]);
+        identity.erase();
+        assert_eq!(*identity.index_key(), [0; 32]);
+    }
+
+    /// An identity of the committed vectors' first key.
+    fn test_identity() -> Identity {
+        let hex = |text: &str| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        };
+        let vectors = include_str!("../vectors/identity.json");
+        let field = |name: &str| {
+            let at = vectors.find(name).unwrap() + name.len();
+            let rest = &vectors[at..];
+            let start = rest.find('"').unwrap() + 1;
+            hex(&rest[start..start + 64])
+        };
+        Identity::from_parts(
+            field("\"x25519_scalar\":"),
+            Address::parse(field("\"address\":")).unwrap(),
+        )
+        .unwrap()
     }
 }

@@ -166,6 +166,12 @@ pub struct Config {
     /// How the relay's host is resolved: the system's resolver when `None`.
     #[doc(hidden)]
     pub resolver: Option<Resolver>,
+    /// The boot epoch every first contact names, by which peers judge its
+    /// freshness (`PROTOCOL.md §3`): greater at each start of the same
+    /// identity. Unset, the Unix time in milliseconds at start; a node
+    /// whose clock may go back can give a counter it keeps. An epoch that
+    /// goes back costs its early data a round trip, never a connection.
+    pub boot_epoch: Option<u64>,
 }
 
 impl Default for Config {
@@ -176,8 +182,17 @@ impl Default for Config {
             events: 64,
             socket_hook: None,
             resolver: None,
+            boot_epoch: None,
         }
     }
+}
+
+/// The Unix time in milliseconds now, as a boot epoch; 1 for a clock set
+/// before 1970, still an epoch.
+pub(crate) fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| u64::try_from(since.as_millis()).unwrap_or(1))
 }
 
 /// Who may reach this node in a context.
@@ -279,11 +294,14 @@ pub enum StartError {
     NoTls,
     /// The core refused the configuration.
     Core(ResponderError),
+    /// The boot epoch given is 2^63 or more.
+    BootEpoch(convesso_core::identity::EpochTooLarge),
 }
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::BootEpoch(error) => write!(f, "the boot epoch: {error}"),
             Self::Entropy(error) => error.fmt(f),
             Self::Bind(error) => write!(f, "binding the UDP socket: {error}"),
             Self::Hook(error) => write!(f, "the socket hook: {error}"),
@@ -1220,6 +1238,9 @@ async fn build<E: SystemEntropy, C: Profile>(
 ) -> Result<(Task<E, C>, Node, Events), StartError> {
     entropy.check().map_err(StartError::Entropy)?;
     let address = *identity.address();
+    identity
+        .set_boot_epoch(config.boot_epoch.unwrap_or_else(unix_millis))
+        .map_err(StartError::BootEpoch)?;
     let mut endpoint = Endpoint::<Server>::new(identity, &[]).map_err(StartError::Core)?;
     let clock = Clock::now();
     let hook = config.socket_hook.take();

@@ -35,6 +35,10 @@ use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
 use crate::transport::{self, ReplayWindow, inner};
 
+/// How long an address one peer saw this endpoint at waits for a second
+/// peer to see it at the same IP address before it is forgotten.
+pub(crate) const SEEN_CONFIRMED_WITHIN: Duration = Duration::from_secs(120);
+
 /// Why a prefix could not be excluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludeError {
@@ -67,9 +71,13 @@ pub(crate) struct Own {
     local_len: u8,
     public_v4: Maybe<SocketAddr>,
     public_v6: Maybe<SocketAddr>,
-    /// Addresses a peer saw this endpoint at that nothing else names.
+    /// Addresses peers saw this endpoint at that nothing else names.
     seen_v4: Maybe<SocketAddr>,
     seen_v6: Maybe<SocketAddr>,
+    /// In each family, the last address one peer saw this endpoint at, which
+    /// a second peer has not confirmed yet: who saw it, and when.
+    unconfirmed_v4: Maybe<(SocketAddr, PeerId, Instant)>,
+    unconfirmed_v6: Maybe<(SocketAddr, PeerId, Instant)>,
     /// The list peers are sent, with its generation.
     pub(crate) list: CandidateList,
 }
@@ -85,6 +93,8 @@ impl Own {
             public_v6: Maybe::None,
             seen_v4: Maybe::None,
             seen_v6: Maybe::None,
+            unconfirmed_v4: Maybe::None,
+            unconfirmed_v6: Maybe::None,
             list: CandidateList::new(0),
         }
     }
@@ -194,7 +204,8 @@ pub(super) fn path_wants<W: ReplayWindow>(session: &Session<W>, now: Instant) ->
         .and_then(|attempt| attempt.next_due())
         .is_some_and(|due| due <= now);
     let ended = paths.attempt.is_some_and(|attempt| now >= attempt.ends());
-    (live && (paths.start_attempt || probe_due || paths.check == Maybe::Some(None)))
+    let start = paths.start_attempt && paths.budget.ready(now);
+    (live && (start || probe_due || paths.check == Maybe::Some(None)))
         || ended
         || check_lost_at(paths).is_some_and(|at| now >= at)
         || (paths.exchanged && paths.reported() != paths.announced)
@@ -208,7 +219,13 @@ pub(super) fn path_deadline<W: ReplayWindow>(session: &Session<W>) -> Option<Ins
         .and(Option::<Attempt>::from(session.paths.attempt))
         .and_then(|attempt| attempt.next_due());
     let end = session.paths.attempt.map(|attempt| attempt.ends());
-    [probe, end, check_lost_at(&session.paths)]
+    // An attempt owed and the budget spent: when the budget has one again.
+    let start = session
+        .current
+        .as_ref()
+        .filter(|_| session.paths.start_attempt)
+        .and_then(|_| session.paths.budget.spent_until());
+    [probe, end, start, check_lost_at(&session.paths)]
         .into_iter()
         .flatten()
         .min()
@@ -481,10 +498,13 @@ impl<C: Config> Endpoint<C> {
         self.refresh_candidates();
     }
 
-    /// A peer saw this endpoint at `seen`: a candidate when its IP address is
-    /// one no other candidate has. Another port at the public address only
-    /// says the NAT is symmetric, and is no candidate for anyone else.
-    fn observed_by_peer(&mut self, seen: SocketAddr) {
+    /// `peer` saw this endpoint at `seen`: a candidate when its IP address is
+    /// one no other candidate has, and another peer saw it at the same IP
+    /// address within [`SEEN_CONFIRMED_WITHIN`], so that no peer alone places
+    /// an address of its choosing into this endpoint's other sessions. Another
+    /// port at the public address only says the NAT is symmetric, and is no
+    /// candidate for anyone else.
+    fn observed_by_peer(&mut self, seen: SocketAddr, peer: PeerId, now: Instant) {
         let seen = paths::canonical(seen);
         let known = self
             .own
@@ -495,11 +515,22 @@ impl<C: Config> Endpoint<C> {
         if known || !usable(seen) || self.is_excluded(seen.ip()) {
             return;
         }
-        if seen.is_ipv4() {
-            self.own.seen_v4 = Maybe::Some(seen);
+        let (unconfirmed, slot) = if seen.is_ipv4() {
+            (&mut self.own.unconfirmed_v4, &mut self.own.seen_v4)
         } else {
-            self.own.seen_v6 = Maybe::Some(seen);
+            (&mut self.own.unconfirmed_v6, &mut self.own.seen_v6)
+        };
+        let confirmed = unconfirmed.get().is_some_and(|(address, by, at)| {
+            address.ip() == seen.ip()
+                && by != peer
+                && now < at.saturating_add(SEEN_CONFIRMED_WITHIN)
+        });
+        if !confirmed {
+            *unconfirmed = Maybe::Some((seen, peer, now));
+            return;
         }
+        *unconfirmed = Maybe::None;
+        *slot = Maybe::Some(seen);
         self.refresh_candidates();
     }
 
@@ -709,7 +740,7 @@ impl<C: Config> Endpoint<C> {
         if public.is_some_and(|public| public.ip() == seen.ip() && public.port() != seen.port()) {
             paths.own_symmetric = true;
         } else {
-            self.observed_by_peer(seen);
+            self.observed_by_peer(seen, key.0, now);
         }
     }
 
@@ -732,7 +763,12 @@ impl<C: Config> Endpoint<C> {
             }
         }
         let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
-        if live && paths.start_attempt {
+        // An attempt owed starts with one of the session's budget; without
+        // one, it stays owed until the budget has one again.
+        let start = live
+            && paths.start_attempt
+            && (paths.candidates.as_slice().is_empty() || paths.budget.take(now));
+        if start {
             paths.start_attempt = false;
             if !paths.candidates.as_slice().is_empty() {
                 let mut nonces = [[0u8; 8]; MAX_CANDIDATES];

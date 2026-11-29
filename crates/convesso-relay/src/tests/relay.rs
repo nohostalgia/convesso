@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use convesso_core::endpoint::{Output, To};
-use convesso_core::relay::framing::{PREAMBLE, frame};
+use convesso_core::relay::framing::frame;
 use convesso_core::relay::{self, Frame};
 
 use super::world::*;
@@ -424,17 +424,24 @@ fn a_recipient_is_shielded_from_a_handshake_flood() {
 }
 
 /// Scenario: a silent link is closed after 180 seconds; and links keep their
-/// preamble rule.
+/// preamble rule. The link is a client's, bound: one that never binds is
+/// closed sooner, by its deadline to bind.
 #[test]
 fn a_silent_link_is_closed() {
     let mut world = World::new(Open, Config::default(), 1);
+    // A client that sends no keep-alive for an hour: its link falls silent.
+    world.clients[0]
+        .endpoint
+        .set_relay_keepalive(std::time::Duration::from_secs(3_600))
+        .unwrap();
+    let link = world.open_link(0);
+    world.run_for(5_000);
+    assert!(world.relay.links[&link].bound.is_some(), "bound");
+    world.run_for(170_000);
+    assert!(world.relay.links.contains_key(&link), "kept while silent");
+    world.run_for(11_500);
+    assert!(!world.relay.links.contains_key(&link), "closed at 180 s");
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), 1234);
-    assert!(world.relay.link_opened(77, from, world.instant()));
-    world.relay.link_bytes(77, &PREAMBLE, world.instant());
-    world.run_for(179_000);
-    assert!(world.relay.links.contains_key(&77));
-    world.run_for(1_500);
-    assert!(!world.relay.links.contains_key(&77));
     assert!(world.relay.link_opened(78, from, world.instant()));
     world
         .relay
@@ -445,11 +452,12 @@ fn a_silent_link_is_closed() {
     );
 }
 
-/// Per-IP and global link limits refuse, with a close.
+/// The per-address, per-prefix and global link limits refuse, with a close.
 #[test]
 fn link_limits_refuse() {
     let config = Config {
         links_per_ip: 2,
+        new_links_burst: 3,
         ..Config::default()
     };
     let mut world = World::new(Open, config, 1);
@@ -457,7 +465,8 @@ fn link_limits_refuse() {
     let now = world.instant();
     assert!(world.relay.link_opened(1, from, now));
     assert!(world.relay.link_opened(2, from, now));
-    assert!(!world.relay.link_opened(3, from, now));
+    assert!(!world.relay.link_opened(3, from, now), "two per address");
+    // One prefix opening and closing at once: its own burst, then its rate.
     let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 1234);
     let mut opened = 0;
     for id in 10..100 {
@@ -466,7 +475,85 @@ fn link_limits_refuse() {
         }
         world.relay.link_closed(id);
     }
-    assert_eq!(opened, 48, "the global burst of 50, two of it used above");
+    assert_eq!(opened, 2, "the prefix's burst, links_per_ip");
+    // The global budget is spent: a prefix's further waiting links are
+    // refused, while another prefix's first one is not.
+    let third = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 1234);
+    assert!(world.relay.link_opened(200, third, now));
+    assert!(
+        !world.relay.link_opened(201, third, now),
+        "no token for a second one"
+    );
+    let fourth = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)), 1234);
+    assert!(
+        world.relay.link_opened(300, fourth, now),
+        "a prefix's first is never refused for it"
+    );
+}
+
+/// Scenario: one address cannot starve the others of links. It opens and
+/// closes 50 TCP links at once, then 5 a second for a minute, never
+/// authenticating; another client opens a link each second, and every one is
+/// accepted.
+#[test]
+fn one_address_cannot_starve_the_others_of_links() {
+    let mut world = World::new(Open, Config::default(), 1);
+    let attacker = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 40000);
+    let victim = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 50000);
+    let mut id = 1;
+    for _ in 0..50 {
+        let _ = world.relay.link_opened(id, attacker, t(0));
+        world.relay.link_closed(id);
+        id += 1;
+    }
+    let mut accepted = 0;
+    for second in 0..60u64 {
+        for fifth in 0..5u64 {
+            let at = t(second * 1000 + fifth * 200);
+            let _ = world.relay.link_opened(id, attacker, at);
+            world.relay.link_closed(id);
+            id += 1;
+        }
+        let at = t(second * 1000 + 500);
+        if world.relay.link_opened(id, victim, at) {
+            accepted += 1;
+        }
+        world.relay.link_closed(id);
+        id += 1;
+    }
+    assert_eq!(accepted, 60, "the other client's links, every second");
+}
+
+/// Many prefixes cannot starve the others either. 300 IPv6 /64s each hold
+/// 20 links that never bind, more than the relay keeps waiting: it keeps no
+/// more than its bound, and a client from elsewhere is still accepted.
+#[test]
+fn many_prefixes_cannot_starve_the_others_of_links() {
+    let config = Config {
+        new_links_burst: 1_000_000,
+        ..Config::default()
+    };
+    let max_unbound = config.max_unbound_links;
+    let mut world = World::new(Open, config, 1);
+    let mut id = 1;
+    for prefix in 0..300u64 {
+        for host in 1..=20u64 {
+            let from: SocketAddr = format!("[2001:db8:{prefix:x}:1::{host:x}]:40000")
+                .parse()
+                .unwrap();
+            let _ = world.relay.link_opened(id, from, t(0));
+            id += 1;
+        }
+    }
+    assert!(
+        world.relay.table_sizes().1 <= max_unbound,
+        "the bound holds"
+    );
+    let victim = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 50000);
+    assert!(
+        world.relay.link_opened(id, victim, t(1)),
+        "a client from elsewhere gets in"
+    );
 }
 
 /// A client that comes back over a new link (a restart, or a new network)

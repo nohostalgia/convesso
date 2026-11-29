@@ -436,3 +436,156 @@ fn stopping_is_not_unavailability() {
         world.clients[0].events
     );
 }
+
+// --- links that do not authenticate --------------------------------------------------
+
+/// A relay with nothing else: links opened on it directly, as a driver does.
+fn bare_relay(config: Config) -> crate::Relay<Open, TestEntropy> {
+    crate::Relay::new(identity(0), Open, TestEntropy(9), config, t(0)).unwrap()
+}
+
+/// The bytes the relay wrote on link `id` since the last call, and whether it
+/// closed it.
+fn written(relay: &mut crate::Relay<Open, TestEntropy>, id: crate::LinkId) -> (usize, usize, bool) {
+    let (mut writes, mut bytes, mut closed) = (0, 0, false);
+    while let Some(action) = relay.next_action() {
+        match action {
+            crate::Action::Link { id: link, bytes: b } if link == id => {
+                writes += 1;
+                bytes += b.len();
+            }
+            crate::Action::Close { id: link } if link == id => closed = true,
+            _ => {}
+        }
+    }
+    (writes, bytes, closed)
+}
+
+/// Scenario: a flood of keep-alives gets one answer. 100,000 keep-alives in
+/// one read, on a link that never authenticated, are answered with one.
+#[test]
+fn a_flood_of_keepalives_gets_one_answer() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    let _ = written(&mut relay, 1);
+    let mut bytes = PREAMBLE.to_vec();
+    bytes.extend(std::iter::repeat_n(0u8, 2 * 100_000));
+    relay.link_bytes(1, &bytes, t(1));
+    assert_eq!(written(&mut relay, 1), (1, 2, false));
+}
+
+/// A keep-alive that comes less than a second after the last answer is
+/// answered once, a second after it: none goes unanswered, and none is
+/// answered twice.
+#[test]
+fn a_keepalive_too_soon_is_answered_a_second_after_the_last() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    relay.link_bytes(1, &PREAMBLE, t(1));
+    let _ = written(&mut relay, 1);
+    relay.link_bytes(1, &[0, 0], t(10));
+    assert_eq!(written(&mut relay, 1), (1, 2, false), "answered at once");
+    relay.link_bytes(1, &[0, 0, 0, 0], t(500));
+    assert_eq!(written(&mut relay, 1), (0, 0, false), "owed");
+    let next = relay.poll(t(600));
+    assert_eq!(next, Some(t(1010)), "due a second after the last answer");
+    let _ = relay.poll(t(1010));
+    assert_eq!(written(&mut relay, 1), (1, 2, false), "answered once");
+    let _ = relay.poll(t(5000));
+    assert_eq!(written(&mut relay, 1), (0, 0, false), "and not again");
+}
+
+/// Scenario: a link that stops reading is closed, not fed. Its keep-alive
+/// answers count against its backlog, which its writer never empties; the
+/// relay closes it there, having held no more than the bound.
+#[test]
+fn a_link_that_stops_reading_is_closed_not_fed() {
+    let config = Config {
+        queue_per_recipient: 100,
+        ..Config::default()
+    };
+    let mut relay = bare_relay(config);
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(1)));
+    relay.link_bytes(1, &PREAMBLE, t(1));
+    let mut total = 0;
+    let mut closed = false;
+    for second in 0..200 {
+        relay.link_bytes(1, &[0, 0], t(1 + second * 1_100));
+        let (_, bytes, done) = written(&mut relay, 1);
+        total += bytes;
+        if done {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "closed at its backlog");
+    assert!(total <= 100, "held {total} bytes, the bound is 100");
+}
+
+/// Scenario: an anonymous link does not stay. It sends the preamble and a
+/// keep-alive every 5 seconds, and never a packet that opens under a key:
+/// the relay closes it 20 seconds after accepting it.
+#[test]
+fn an_anonymous_link_does_not_stay() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(0)));
+    relay.link_bytes(1, &PREAMBLE, t(0));
+    let mut closed_at = None;
+    for ms in (0..=22_000).step_by(500) {
+        if ms % 5_000 == 0 {
+            relay.link_bytes(1, &[0, 0], t(ms));
+        }
+        let _ = relay.poll(t(ms));
+        if written(&mut relay, 1).2 {
+            closed_at = Some(ms);
+            break;
+        }
+    }
+    assert_eq!(closed_at, Some(20_000));
+    assert_eq!(relay.table_sizes().1, 0, "and forgotten");
+}
+
+/// Scenario: a /64 holds a bounded number of anonymous links. 100 addresses
+/// of one IPv6 /64 each open a link that never binds: the relay holds at most
+/// 64 of them at once, closes the others, and holds none 20 seconds later.
+#[test]
+fn a_prefix_holds_a_bounded_number_of_anonymous_links() {
+    let config = Config {
+        new_links_burst: 1_000,
+        ..Config::default()
+    };
+    let mut relay = bare_relay(config);
+    let mut kept = 0;
+    for host in 1..=100u64 {
+        let from = format!("[2001:db8:0:7::{host:x}]:40000").parse().unwrap();
+        if relay.link_opened(host, from, t(0)) {
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 64);
+    assert_eq!(relay.table_sizes().1, 64);
+    let _ = relay.poll(t(20_000));
+    assert_eq!(relay.table_sizes().1, 0);
+    // The prefix is free again: a new link from it is accepted.
+    let from = "[2001:db8:0:7::1]:40001".parse().unwrap();
+    assert!(relay.link_opened(1_000, from, t(20_000)));
+}
+
+/// Scenario: a client binds well within the deadline. Its relay handshake on
+/// the link is late by 2.5 seconds, a cookie round trip and a retry: the link
+/// binds, stays open, and the client is registered.
+#[test]
+fn a_client_binds_well_within_the_deadline() {
+    let mut world = World::new(Open, Config::default(), 1);
+    world.clients[0].first_contacts_delayed = 2_500;
+    let link = world.open_link(0);
+    world.run_for(15_000);
+    assert_eq!(world.clients[0].link, Some(link), "the link stayed open");
+    assert_eq!(count(&world, &Ev::RelayAvailable), 1);
+    let bound = world.relay.clients[world.clients[0].peer_id().as_bytes()].link;
+    assert_eq!(bound, Some(link));
+}

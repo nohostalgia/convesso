@@ -16,8 +16,8 @@ repository = "https://github.com/nohostalgia/convesso"
 [workspace.dependencies]
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-# >= 4.1.3 for RUSTSEC-2024-0344; enforced by cargo-deny.
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["zeroize"] }
+# >= 5.1.0 for RUSTSEC-2026-0620 (and 4.1.3 for RUSTSEC-2024-0344); enforced by cargo-deny.
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 hmac = { version = "0.13.0", features = ["zeroize"] }
 # Only to derive the X25519 scalar from an Ed25519 seed (feature `ed25519-seed`);
 # the transport key never signs.

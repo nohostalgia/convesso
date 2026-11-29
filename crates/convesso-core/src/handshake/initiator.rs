@@ -21,6 +21,10 @@
 
 use core::time::Duration;
 
+/// How often an attempt draws its index before it gives up on a collision
+/// with the attempts kept.
+const INDEX_DRAWS: usize = 8;
+
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroize;
 
@@ -102,6 +106,7 @@ pub struct Established {
     context: Context,
     completed: Completed,
     opens: bool,
+    taken: bool,
 }
 
 impl Established {
@@ -143,6 +148,14 @@ impl Established {
         self.opens
     }
 
+    /// Whether the responder took the payload the attempt carried: not when
+    /// it answered `00 01 00`, its first contact being stale. A payload not
+    /// taken is still to send, under the session's keys.
+    #[must_use]
+    pub const fn payload_taken(&self) -> bool {
+        self.taken
+    }
+
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
@@ -162,6 +175,9 @@ struct Attempt {
     index: Index,
     mac1: Mac,
     awaiting: InitiatorAwaiting,
+    /// Whether this attempt carried a payload: only then may the answer
+    /// say it did not take it.
+    carried: bool,
 }
 
 /// A dial in progress towards one address.
@@ -183,6 +199,10 @@ pub struct Dial {
     /// Whether it renews keys the initiator holds: its first contacts are of
     /// type `0x06`, and carry no payload.
     renewal: bool,
+    /// A "version not supported" that matched an attempt: what the dial
+    /// reports if it gives up without a response (`PROTOCOL.md §2`). Anyone
+    /// who saw a first contact can send one, so it ends nothing by itself.
+    unsupported: Maybe<UnsupportedVersion>,
 }
 
 impl crate::storage::Empty for Dial {
@@ -201,6 +221,7 @@ impl crate::storage::Empty for Dial {
         cookie: None,
         hurry: None,
         renewal: false,
+        unsupported: Maybe::None,
     };
 }
 
@@ -331,6 +352,7 @@ impl Dial {
         self.cookie = None;
         self.hurry = None;
         self.renewal = renewal;
+        self.unsupported = Maybe::None;
     }
 
     /// Writes the first contact of a dial made by [`Self::unsent`] in
@@ -371,7 +393,10 @@ impl Dial {
         let give_up = self.started.saturating_add(GIVE_UP_AFTER);
         if !self.live || now >= give_up {
             self.finish();
-            return DialPoll::Failed(DialError::NoResponse);
+            return DialPoll::Failed(match self.unsupported.get() {
+                Some(error) => DialError::UnsupportedVersion(error),
+                None => DialError::NoResponse,
+            });
         }
         if let Some(offset) = ATTEMPT_OFFSETS.get(self.sent) {
             let due = self.attempt_due(*offset);
@@ -427,14 +452,19 @@ impl Dial {
             return DialEvent::Ignored;
         };
         // `02 00 00` answers only a renewal; to an opening it is malformed.
-        let opens = match messages::decode_decision(plaintext) {
-            Ok(WireDecision::Accept) => !self.renewal,
-            Ok(WireDecision::AcceptAsNew) if self.renewal => true,
+        // `02 00 00` answers only a renewal, `00 01 00` only an attempt that
+        // carried a payload; to anything else either is malformed.
+        let (opens, taken) = match messages::decode_decision(plaintext) {
+            Ok(WireDecision::Accept) => (!self.renewal, true),
+            Ok(WireDecision::AcceptNotTaken) if attempt.carried => (!self.renewal, false),
+            Ok(WireDecision::AcceptAsNew) if self.renewal => (true, true),
             Ok(WireDecision::Refuse(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Ok(WireDecision::AcceptAsNew) | Err(_) => return DialEvent::Ignored,
+            Ok(WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken) | Err(_) => {
+                return DialEvent::Ignored;
+            }
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -443,6 +473,7 @@ impl Dial {
             context: self.context,
             completed,
             opens,
+            taken,
         };
         self.finish();
         DialEvent::Established(established)
@@ -492,13 +523,14 @@ impl Dial {
             slot.mac1 = attempt.mac1;
             count += 1;
         }
-        match wire::match_answer(&answer, pending.get(..count).unwrap_or_default()) {
-            Some((_, error)) => {
-                self.finish();
-                DialEvent::Failed(DialError::UnsupportedVersion(error))
-            }
-            None => DialEvent::Ignored,
+        // Recorded, and the dial goes on: a response that arrives still
+        // completes it; one that never does gives up with this error.
+        if let Some((_, error)) =
+            wire::match_answer(&answer, pending.get(..count).unwrap_or_default())
+        {
+            self.unsupported = Maybe::Some(error);
         }
+        DialEvent::Ignored
     }
 
     /// Writes a new first contact with a fresh ephemeral key and index, carrying
@@ -524,25 +556,39 @@ impl Dial {
         }
         self.sent += 1;
 
-        let index = loop {
-            let index = identity.issue_index(entropy);
-            if !self.attempts.iter().flatten().any(|a| a.index == index) {
-                break index;
-            }
+        // A generator that repeats would find the same index forever: a
+        // bounded number of draws, as the responder's, and no attempt when
+        // all collide (the dial keeps its schedule and gives up at its time).
+        let Some(index) = (0..INDEX_DRAWS)
+            .map(|_| identity.issue_index(entropy))
+            .find(|index| !self.attempts.iter().flatten().any(|a| a.index == *index))
+        else {
+            return 0;
         };
         let mut ephemeral = [0u8; 32];
         entropy.fill(&mut ephemeral);
         let e = StaticSecret::from(ephemeral);
         ephemeral.zeroize();
 
+        // The type the first contact will carry, as `write_first_contact_into`
+        // chooses it: the prologue binds it.
+        let kind = match (self.renewal, payload.is_empty()) {
+            (true, _) => messages::TYPE_RENEWAL,
+            (false, true) => messages::TYPE_INITIATION,
+            (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+        };
         let mut prologue = [0u8; PROLOGUE_MAX];
-        let prologue = self.context.prologue(&mut prologue);
+        let prologue = self.context.prologue(kind, &mut prologue);
+        // The Noise payload: the freshness, then the application's payload,
+        // written straight into the message.
+        let fresh = identity.freshness(now, entropy);
         let mut noise_out = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
-        let Ok((awaiting, noise_len)) = noise::write_initiation(
+        let Ok((awaiting, noise_len)) = noise::write_initiation_with_head(
             identity.secret(),
             self.remote.peer_id().as_bytes(),
             e,
             prologue,
+            &fresh,
             payload,
             &mut noise_out,
         ) else {
@@ -571,6 +617,7 @@ impl Dial {
                 index,
                 mac1,
                 awaiting,
+                carried: !payload.is_empty(),
             });
         }
         len

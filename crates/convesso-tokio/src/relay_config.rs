@@ -4,6 +4,7 @@
 //! udp = "0.0.0.0:7400"
 //! tcp = "0.0.0.0:7400"
 //! identity = "relay.key"          # a 32-byte seed, created on first start
+//! open = true                     # admit every key; or give an [allowlist], never both
 //!
 //! [limits]                        # optional, each field: the defaults of convesso-relay
 //! bytes_per_second = 2500000      # forwards per client
@@ -15,7 +16,13 @@
 //! handshakes_per_ip = 20          # handshakes with the relay
 //! handshakes_burst = 20
 //! links_per_ip = 64               # TCP links at once
-//! new_links_per_second = 5        # new TCP links, over all addresses
+//! links_per_v6_prefix = 1024      # TCP links at once from one IPv6 /64
+//! unbound_per_prefix = 64         # links of one prefix not yet bound to a key
+//! max_unbound_links = 4096        # links not yet bound, over all prefixes
+//! max_links = 65536               # TCP links at once, under the limit of open files
+//! bind_within_seconds = 20        # a link not bound to a key by then is closed
+//! new_links_per_prefix = 2        # new TCP links a second from one prefix, after a burst of links_per_ip
+//! new_links_per_second = 5        # new TCP links not yet bound, over all addresses
 //! new_links_burst = 50
 //! queue_per_recipient = 262144    # bytes waiting on one link
 //! link_silence_seconds = 180      # a silent link is closed
@@ -65,6 +72,10 @@ pub struct FileConfig {
     /// Limits, over the defaults.
     #[serde(default)]
     pub limits: LimitsFile,
+    /// Every client key admitted: what a relay serving anyone declares,
+    /// rather than becomes by leaving the allowlist out.
+    #[serde(default)]
+    pub open: bool,
     /// Only these clients, if set.
     pub allowlist: Option<AllowlistFile>,
     /// TLS on the TCP port, beside plain links, if set.
@@ -103,9 +114,22 @@ pub struct LimitsFile {
     pub handshakes_burst: Option<u64>,
     /// TCP links at once from one IP address.
     pub links_per_ip: Option<usize>,
+    /// `links_per_v6_prefix`, at least 1.
+    pub links_per_v6_prefix: Option<usize>,
+    /// `unbound_per_prefix`, at least 1.
+    pub unbound_per_prefix: Option<usize>,
+    /// `max_unbound_links`, at least 1.
+    pub max_unbound_links: Option<usize>,
+    /// `max_links`, at least 1.
+    pub max_links: Option<usize>,
+    /// `bind_within`, in seconds, at least 16: a client's relay dial, 15
+    /// seconds, must give up before its link is closed.
+    pub bind_within_seconds: Option<u64>,
     /// New TCP links a second, over all addresses: what bounds how fast
     /// clients come back after a restart.
     pub new_links_per_second: Option<u64>,
+    /// `new_links_per_prefix`, at least 1.
+    pub new_links_per_prefix: Option<u64>,
     /// New TCP links at once, over all addresses.
     pub new_links_burst: Option<u64>,
     /// Bytes waiting on one recipient's link before packets for it drop.
@@ -264,6 +288,34 @@ impl FileConfig {
                 1,
             )?,
             links_per_ip,
+            links_per_v6_prefix: at_least_one(
+                "links_per_v6_prefix",
+                l.links_per_v6_prefix,
+                d.links_per_v6_prefix,
+            )?,
+            unbound_per_prefix: at_least_one(
+                "unbound_per_prefix",
+                l.unbound_per_prefix,
+                d.unbound_per_prefix,
+            )?,
+            max_unbound_links: at_least_one(
+                "max_unbound_links",
+                l.max_unbound_links,
+                d.max_unbound_links,
+            )?,
+            max_links: at_least_one("max_links", l.max_links, d.max_links)?,
+            bind_within: Duration::from_secs(at_least(
+                "bind_within_seconds",
+                l.bind_within_seconds,
+                d.bind_within.as_secs(),
+                16,
+            )?),
+            new_links_per_prefix: at_least(
+                "new_links_per_prefix",
+                l.new_links_per_prefix,
+                d.new_links_per_prefix,
+                1,
+            )?,
             new_links_per_second: at_least(
                 "new_links_per_second",
                 l.new_links_per_second,
@@ -292,10 +344,26 @@ impl FileConfig {
     /// # Errors
     ///
     /// A message naming `allowlist.keys` or `allowlist.refusal_code` when one
-    /// is not usable.
+    /// is not usable; naming both options when the configuration gives
+    /// neither an allowlist nor `open = true`, or gives both.
     pub fn policy(&self) -> Result<FilePolicy, String> {
-        let Some(list) = &self.allowlist else {
-            return Ok(FilePolicy::Open);
+        let list = match (&self.allowlist, self.open) {
+            (None, true) => return Ok(FilePolicy::Open),
+            (None, false) => {
+                return Err(
+                    "who may use the relay is not said: give an [allowlist] of client keys, \
+                     or `open = true` to admit every key"
+                        .into(),
+                );
+            }
+            (Some(_), true) => {
+                return Err(
+                    "open = true and [allowlist] exclude each other: an allowlist admits only \
+                     its keys"
+                        .into(),
+                );
+            }
+            (Some(list), false) => list,
         };
         let code = RefusalCode::application(list.refusal_code).ok_or_else(|| {
             format!(
@@ -403,6 +471,9 @@ pub async fn start(config: &FileConfig) -> Result<Started, RelayStartError> {
         convesso_core::time::Instant::from_millis(0),
     )
     .map_err(|error| RelayStartError::Config(error.to_string()))?;
+    relay
+        .set_boot_epoch(crate::node::unix_millis())
+        .map_err(|error| RelayStartError::Config(error.to_string()))?;
     Ok(Started {
         address,
         created,

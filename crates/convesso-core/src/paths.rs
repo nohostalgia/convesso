@@ -309,6 +309,71 @@ pub const DIRECT_FRESH_FOR: Duration = Duration::from_secs(15);
 /// costs a busy session. Only on use.
 pub const ATTEMPT_EVERY: Duration = Duration::from_secs(30);
 
+/// How many attempts a session may start at once (`PROTOCOL.md §7`): a peer
+/// that sends list after list costs at most this many, then one every
+/// [`ATTEMPT_REFILL`].
+pub const ATTEMPT_BURST: u8 = 3;
+
+/// How often a session's spent attempt comes back.
+pub const ATTEMPT_REFILL: Duration = Duration::from_secs(10);
+
+/// A session's budget of attempts: [`ATTEMPT_BURST`] at once, one more every
+/// [`ATTEMPT_REFILL`]. Its empty state, nothing spent, is a full budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttemptBudget {
+    /// How many of the burst are spent.
+    spent: u8,
+    /// Since when the next one comes back, while one is spent.
+    since: Instant,
+}
+
+impl AttemptBudget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            spent: 0,
+            since: Instant::from_millis(0),
+        }
+    }
+
+    /// Gives back what came back by `now`.
+    fn refill(&mut self, now: Instant) {
+        let every = u64::try_from(ATTEMPT_REFILL.as_millis()).unwrap_or(u64::MAX);
+        let back = now.as_millis().saturating_sub(self.since.as_millis()) / every.max(1);
+        let back = u8::try_from(back).unwrap_or(u8::MAX).min(self.spent);
+        self.spent -= back;
+        self.since = Instant::from_millis(
+            self.since
+                .as_millis()
+                .saturating_add(u64::from(back).saturating_mul(every)),
+        );
+    }
+
+    /// Spends one attempt at `now`, if one is left.
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        if self.spent >= ATTEMPT_BURST {
+            return false;
+        }
+        if self.spent == 0 {
+            self.since = now;
+        }
+        self.spent += 1;
+        true
+    }
+
+    /// Whether an attempt is left at `now`, spending none.
+    pub(crate) fn ready(&self, now: Instant) -> bool {
+        let mut budget = *self;
+        budget.refill(now);
+        budget.spent < ATTEMPT_BURST
+    }
+
+    /// When the next attempt comes back, while the whole burst is spent.
+    pub(crate) fn spent_until(&self) -> Option<Instant> {
+        (self.spent >= ATTEMPT_BURST).then(|| self.since.saturating_add(ATTEMPT_REFILL))
+    }
+}
+
 /// How long the probe that checks a stale direct path waits for its answer
 /// before the path is taken for lost. Only on use.
 pub const CHECK_WITHIN: Duration = Duration::from_millis(2000);
@@ -415,10 +480,13 @@ pub(crate) struct PeerPaths {
     /// Whether this session ever carried lists: its path is then the direct
     /// one while fresh, or the relay; and the peer is told of changes.
     pub(crate) exchanged: bool,
-    /// An attempt is to start at the next poll, which draws its nonces.
+    /// An attempt is to start at the next poll, which draws its nonces, as
+    /// soon as the budget has one.
     pub(crate) start_attempt: bool,
     pub(crate) attempt: Maybe<Attempt>,
     pub(crate) last_attempt: Option<Instant>,
+    /// The attempts this session may still start.
+    pub(crate) budget: AttemptBudget,
     pub(crate) direct: Maybe<Direct>,
     /// A probe to check a stale direct path is owed (`None` sent), or was
     /// sent with this nonce at this instant.
@@ -445,6 +513,7 @@ impl PeerPaths {
             start_attempt: false,
             attempt: Maybe::None,
             last_attempt: None,
+            budget: AttemptBudget::new(),
             direct: Maybe::None,
             check: Maybe::None,
             announced: PathKind::Relayed,

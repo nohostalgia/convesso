@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! initiator                                             responder
-//!   Dial::start ---- first contact (138 B) ---------------->  mac1, decrypt, canonical s,
+//!   Dial::start ---- first contact (154 B) ---------------->  mac1, decrypt, canonical s,
 //!                                                              Admission::admit(PeerId)
 //!               <--- response (69 B): accept | refuse(code) -- Pending (5 s, no event)
 //!   Established                                            confirmed later, by the
@@ -38,7 +38,11 @@ pub type Index = u64;
 pub const INDEX_LEN: usize = 8;
 
 /// Length of version 1's first contact.
-pub const FIRST_CONTACT_LEN: usize = 138;
+pub const FIRST_CONTACT_LEN: usize = 154;
+
+/// Length of the freshness every first contact carries first in its Noise
+/// payload (`PROTOCOL.md §3`): the initiator's boot and its stamp.
+pub const FRESHNESS_LEN: usize = 16;
 
 /// The longest payload a first contact carries (type `0x05`).
 pub const MAX_PAYLOAD: usize = 1200;
@@ -74,7 +78,7 @@ pub const PENDING_LIFETIME: Duration = Duration::from_secs(5);
 /// Every 2 seconds after the first: a peer that becomes reachable at any time
 /// during the dial is tried within 2 seconds. Not every second: the responder
 /// keeps [`PENDING_PER_PEER`] attempts of a peer, so attempts `t` apart lose a
-/// response to a round trip longer than `2t`. Sends at most 8 × 138 bytes per
+/// response to a round trip longer than `2t`. Sends at most 8 × 154 bytes per
 /// dial, and nothing on an idle device. Without retries, one lost packet would
 /// fail the dial.
 pub const ATTEMPT_OFFSETS: [Duration; 8] = [
@@ -219,8 +223,8 @@ pub struct Context {
     len: u8,
 }
 
-/// The prologue: `"convesso" || 0x01 || len || context`.
-const PROLOGUE_MAX: usize = 8 + 1 + 1 + MAX_CONTEXT_LEN;
+/// The prologue: `"convesso" || 0x01 || type || len || context`.
+const PROLOGUE_MAX: usize = 8 + 1 + 1 + 1 + MAX_CONTEXT_LEN;
 
 impl Context {
     /// The empty context, built at compile time.
@@ -251,14 +255,20 @@ impl Context {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 
-    /// Writes the prologue for this context into `out`, returning it.
-    fn prologue<'a>(&self, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
+    /// Writes the prologue for this context and a first contact of type
+    /// `kind` (its byte 1) into `out`, returning it. The type is in the
+    /// prologue so that the handshake authenticates it: a type changed in
+    /// transit fails to decrypt, where `mac1`, which anyone who knows the
+    /// responder's address can compute, would not stop it
+    /// (`PROTOCOL.md §3`).
+    fn prologue<'a>(&self, kind: u8, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
         let context = self.as_bytes();
         out[..8].copy_from_slice(b"convesso");
         out[8] = crate::wire::Version::V1.get();
-        out[9] = self.len;
-        let end = 10 + context.len();
-        if let Some(field) = out.get_mut(10..end) {
+        out[9] = kind;
+        out[10] = self.len;
+        let end = 11 + context.len();
+        if let Some(field) = out.get_mut(11..end) {
             field.copy_from_slice(context);
         }
         out.get(..end).unwrap_or_default()

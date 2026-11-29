@@ -16,6 +16,15 @@ targets = [
     "riscv32imc-unknown-none-elf",
 ]
 all-features = true
+# One exception, for a dev-dependency alone: snow 0.10.0, the reference
+# implementation the tests compare the handshake with, never built into
+# convesso. It is left out of every check, with what only it pulls in: the
+# curve25519-dalek 4.1.3 under RUSTSEC-2026-0620 (the AVX-512 backend), fixed
+# only in 5.1.0, which snow does not use yet; the 4.x AVX-512 backend needs
+# nightly, and the tests build on stable. convesso's own curve25519-dalek
+# stays under every advisory. Pinned to this version, so that a newer snow is
+# checked again; remove it once snow moves to curve25519-dalek 5.
+exclude = ["snow@0.10.0"]
 
 [advisories]
 # Unmaintained crates are reported, not refused: an advisory with a fix is the

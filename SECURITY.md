@@ -16,6 +16,14 @@ and credit in the advisory if you want it.
   the handshake is one Noise instance, `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, checked byte for
   byte against `snow`. See [DESIGN.md](DESIGN.md) §3.
 - **The wire format is public,** in [PROTOCOL.md](PROTOCOL.md), with the test vectors that fix it.
+- **Early data is weaker than data in a session.** A datagram an application lets travel in a
+  first contact is authenticated, and handed over only from a fresh first contact; but it can be
+  replayed to a responder that no longer remembers its sender, and loses its secrecy if the
+  responder's key is ever stolen. It arrives marked unconfirmed. A context carries none unless the
+  application declares it (DESIGN.md §3).
+- **An open relay carries anyone's packets.** A relay starts only when its configuration names
+  the client keys it serves, or says `open = true`. An open relay is reachable by anyone who knows
+  its key, within its limits; that is the operator's choice, and not a vulnerability.
 
 ## What counts
 

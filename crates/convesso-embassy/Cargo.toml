@@ -35,6 +35,9 @@ embassy-time = "0.5.1"
 embedded-io-async = "0.7.0"
 convesso-core = { path = "../convesso-core", version = "0.0.0" }
 convesso-stream = { path = "../convesso-stream", version = "0.0.0", optional = true }
+# The generator's stream cipher: the ChaCha20 the core links already.
+chacha20 = { version = "0.10.2", default-features = false, features = ["cipher", "zeroize"] }
+zeroize.workspace = true
 rand_core = { version = "0.9.3", default-features = false, optional = true }
 
 [dev-dependencies]

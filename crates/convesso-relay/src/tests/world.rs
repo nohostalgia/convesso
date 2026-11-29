@@ -357,6 +357,8 @@ pub(crate) struct Client {
     pub(crate) udp_log: Vec<Vec<u8>>,
     /// Every packet this client sent on its TCP link.
     pub(crate) tcp_log: Vec<Vec<u8>>,
+    /// Every packet it received from the relay, UDP or link, in order.
+    pub(crate) from_relay: Vec<Vec<u8>>,
     pub(crate) deadline: Option<Instant>,
     /// Reliable messages, when the test turns them on.
     pub(crate) stream: Option<Box<Channels<StreamServer>>>,
@@ -467,6 +469,37 @@ pub(crate) struct World<P: Policy> {
     /// Extra one-way delay of the TCP link from a client to the relay: a
     /// stream slower than UDP, as behind a busy socket or a real stack.
     pub(crate) link_lag: u64,
+    /// For a world of thousands of clients: each settle polls only the
+    /// clients with a deadline due or something just handed to them, instead
+    /// of every client. Off by default, since a scenario may act on a
+    /// client's endpoint directly and count on the next settle to poll it;
+    /// with it on, call [`Self::touch_all`] after doing so.
+    pub(crate) sparse: bool,
+    /// The clients to poll at the next settle, in sparse mode.
+    touched: std::collections::BTreeSet<usize>,
+    /// Where each client was last found by its UDP address or its link:
+    /// checked before it is used, and found again by a walk when stale.
+    by_address: std::collections::HashMap<SocketAddr, usize>,
+    by_link: std::collections::HashMap<LinkId, usize>,
+}
+
+/// Client `i`'s public and LAN IPv4 addresses: `203.0.113.(i + 1)` and
+/// `10.(i + 1).0.2` for the first 254, as every scenario names them; past
+/// them, for a world of many clients, in `198.18.0.0/15` and from `10.200.0.0`.
+fn addresses_of(i: usize) -> (Ipv4Addr, Ipv4Addr) {
+    match u8::try_from(i + 1) {
+        Ok(host) if host < 255 => (
+            Ipv4Addr::new(203, 0, 113, host),
+            Ipv4Addr::new(10, host, 0, 2),
+        ),
+        _ => {
+            let n = u32::try_from(i).unwrap();
+            (
+                Ipv4Addr::from(0xC612_0000 + n),
+                Ipv4Addr::from(0x0AC8_0000 + (n << 8) + 2),
+            )
+        }
+    }
 }
 
 pub(crate) fn t(ms: u64) -> Instant {
@@ -496,24 +529,28 @@ impl<P: Policy> World<P> {
             lossy_direct: false,
             direct_delay: None,
             link_lag: 0,
+            sparse: false,
+            touched: std::collections::BTreeSet::new(),
+            by_address: std::collections::HashMap::new(),
+            by_link: std::collections::HashMap::new(),
             hairpin: false,
         };
         for i in 0..clients {
             let mut endpoint = Endpoint::new(identity(i + 1), &[SESSION]).unwrap();
             endpoint.pin_relay(address, t(0)).unwrap();
-            let host = u8::try_from(i + 1).unwrap();
+            let (public, lan) = addresses_of(i);
             world.clients.push(Client {
                 endpoint,
                 policy: AcceptAll,
                 entropy: TestEntropy(100 + i as u64),
-                nat: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, host)), 40000),
+                nat: SocketAddr::new(IpAddr::V4(public), 40000),
                 nat6: None,
                 alternate: false,
-                lan: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, host, 0, 2)), INSIDE_PORT),
+                lan: SocketAddr::new(IpAddr::V4(lan), INSIDE_PORT),
                 lan_id: i,
                 nats: Vec::new(),
                 firewall6: None,
-                tcp_from: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, host)), 50000),
+                tcp_from: SocketAddr::new(IpAddr::V4(public), 50000),
                 link: None,
                 deframer: Deframer::default(),
                 udp_blocked: false,
@@ -531,6 +568,7 @@ impl<P: Policy> World<P> {
                 sent: Sent::default(),
                 udp_log: Vec::new(),
                 tcp_log: Vec::new(),
+                from_relay: Vec::new(),
                 deadline: None,
                 stream: None,
                 deliver: true,
@@ -671,6 +709,7 @@ impl<P: Policy> World<P> {
                 client.endpoint.relay_link_closed(now);
             }
         }
+        self.touch_all();
         self.settle();
     }
 
@@ -1154,9 +1193,10 @@ impl<P: Policy> World<P> {
     }
 
     /// Hands a packet from the relay to client `i`.
-    fn client_receives(&mut self, i: usize, link: Link, packet: &[u8]) {
+    pub(crate) fn client_receives(&mut self, i: usize, link: Link, packet: &[u8]) {
         let now = self.instant();
         let client = &mut self.clients[i];
+        client.from_relay.push(packet.to_vec());
         let mut buffer = packet.to_vec();
         let mut out = [0u8; 2048];
         let output: Step = client
@@ -1303,16 +1343,48 @@ impl<P: Policy> World<P> {
         result
     }
 
+    /// The client whose UDP address is `to`.
+    fn client_at(&mut self, to: SocketAddr) -> Option<usize> {
+        if let Some(&i) = self.by_address.get(&to)
+            && self
+                .clients
+                .get(i)
+                .is_some_and(|c| c.nat == to || c.nat6 == Some(to))
+        {
+            return Some(i);
+        }
+        let i = self
+            .clients
+            .iter()
+            .position(|c| c.nat == to || c.nat6 == Some(to))?;
+        self.by_address.insert(to, i);
+        Some(i)
+    }
+
+    /// The client whose link is `id`.
+    fn client_on(&mut self, id: LinkId) -> Option<usize> {
+        if let Some(&i) = self.by_link.get(&id)
+            && self.clients.get(i).is_some_and(|c| c.link == Some(id))
+        {
+            return Some(i);
+        }
+        let i = self.clients.iter().position(|c| c.link == Some(id))?;
+        self.by_link.insert(id, i);
+        Some(i)
+    }
+
+    /// In sparse mode, has every client polled at the next settle.
+    pub(crate) fn touch_all(&mut self) {
+        self.touched.extend(0..self.clients.len());
+    }
+
     /// Moves the relay's actions onto the wire.
     pub(crate) fn relay_actions(&mut self) {
         while let Some(action) = self.relay.next_action() {
             match action {
                 Action::Udp { to, packet } => {
                     self.relay_udp_sent.push((to, packet.len()));
-                    if let Some(i) = self
-                        .clients
-                        .iter()
-                        .position(|c| c.nat == to || c.nat6 == Some(to))
+                    if let Some(i) = self.client_at(to)
                         && !self.clients[i].udp_blocked
                     {
                         self.put(self.delay, Msg::ClientUdp { client: i, packet });
@@ -1323,7 +1395,7 @@ impl<P: Policy> World<P> {
                     if bytes.len() > 3 && !bytes.starts_with(&PREAMBLE) {
                         self.relay_link_types.entry(id).or_default().push(bytes[3]);
                     }
-                    if let Some(i) = self.clients.iter().position(|c| c.link == Some(id)) {
+                    if let Some(i) = self.client_on(id) {
                         self.put(
                             self.delay,
                             Msg::ClientLink {
@@ -1336,9 +1408,10 @@ impl<P: Policy> World<P> {
                 }
                 Action::Close { id } => {
                     let now = self.instant();
-                    if let Some(i) = self.clients.iter().position(|c| c.link == Some(id)) {
+                    if let Some(i) = self.client_on(id) {
                         self.clients[i].link = None;
                         self.clients[i].endpoint.relay_link_closed(now);
+                        self.touched.insert(i);
                     }
                 }
             }
@@ -1347,6 +1420,15 @@ impl<P: Policy> World<P> {
 
     fn deliver(&mut self, msg: Msg) {
         let now = self.instant();
+        match &msg {
+            Msg::ClientUdp { client, .. } | Msg::ClientLink { client, .. } => {
+                self.touched.insert(*client);
+            }
+            Msg::Direct { to, .. } | Msg::DirectIp { to, .. } => {
+                self.touched.insert(*to);
+            }
+            Msg::RelayUdp { .. } | Msg::RelayLink { .. } => {}
+        }
         let deaf = match &msg {
             Msg::Direct { to, .. } | Msg::DirectIp { to, .. } => self.clients[*to].deaf,
             Msg::ClientUdp { client, .. } => self.clients[*client].deaf,
@@ -1480,8 +1562,22 @@ impl<P: Policy> World<P> {
                 self.deliver(msg);
                 moved = true;
             }
-            for i in 0..self.clients.len() {
-                self.poll_client(i);
+            if self.sparse {
+                let due: Vec<usize> = (0..self.clients.len())
+                    .filter(|&i| {
+                        self.clients[i]
+                            .deadline
+                            .is_some_and(|at| at.as_millis() <= self.now)
+                    })
+                    .chain(std::mem::take(&mut self.touched))
+                    .collect();
+                for i in due {
+                    self.poll_client(i);
+                }
+            } else {
+                for i in 0..self.clients.len() {
+                    self.poll_client(i);
+                }
             }
             let now = self.instant();
             self.relay_deadline = self.relay.poll(now);

@@ -11,6 +11,7 @@
 
 extern crate std;
 
+use std::format;
 use std::vec;
 use std::vec::Vec;
 
@@ -24,7 +25,9 @@ use super::*;
 use crate::dos::Source;
 use crate::identity::{Address, Identity, PeerId};
 use crate::noise::{self, CipherState};
-use crate::storage::Mcu;
+#[cfg(feature = "alloc")]
+use crate::storage::Server;
+use crate::storage::{Config, Mcu};
 use crate::time::Instant;
 use crate::wire::{Mac1Key, Version, VersionNotSupported};
 
@@ -182,7 +185,7 @@ fn crafted_first_contact(
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(context)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let mut noise_out = [0u8; INITIATION_NOISE_LEN];
     noise::write_initiation_presenting(
@@ -191,7 +194,7 @@ fn crafted_first_contact(
         address.peer_id().as_bytes(),
         StaticSecret::from(ephemeral_secret),
         &prologue,
-        &[],
+        &[0x11; crate::handshake::FRESHNESS_LEN],
         &mut noise_out,
     )
     .unwrap();
@@ -215,14 +218,14 @@ fn crafted_first_contact(
 fn only_exact_messages_parse() {
     let mut entropy = TestEntropy(0);
     let (_, first) = dial(&mut entropy, None);
-    assert_eq!(first.len(), 138);
+    assert_eq!(first.len(), FIRST_CONTACT_LEN);
     assert_eq!(&first[..2], &[0x01, 0x01]);
     assert!(messages::parse_first_contact(&first).is_ok());
     assert_eq!(
-        messages::parse_first_contact(&first[..137]),
+        messages::parse_first_contact(&first[..FIRST_CONTACT_LEN - 1]),
         Err(MessageError::WrongLength {
-            expected: 138,
-            actual: 137
+            expected: FIRST_CONTACT_LEN,
+            actual: FIRST_CONTACT_LEN - 1
         })
     );
     let mut longer = first.clone();
@@ -237,7 +240,11 @@ fn only_exact_messages_parse() {
 
     let mut responder = responder();
     let mut admission = Fixed::accept();
-    for packet in [&first[..137], &longer[..], &wrong_type[..]] {
+    for packet in [
+        &first[..FIRST_CONTACT_LEN - 1],
+        &longer[..],
+        &wrong_type[..],
+    ] {
         assert_eq!(
             answer(&mut responder, packet, t(0), &mut admission, &mut entropy),
             None
@@ -278,6 +285,10 @@ fn decisions_decode_strictly() {
     );
     assert_eq!(
         decode_decision(&[0, 1, 0]),
+        Ok(WireDecision::AcceptNotTaken)
+    );
+    assert_eq!(
+        decode_decision(&[0, 2, 0]),
         Err(DecisionError::AcceptWithCode)
     );
     assert_eq!(
@@ -317,7 +328,7 @@ fn a_malformed_decision_is_ignored() {
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(CONTEXT)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let mut buffer = *parsed.noise;
     let (read, _) = noise::read_initiation(
@@ -539,7 +550,7 @@ fn equivalent_static_keys_are_refused_without_admission() {
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(CONTEXT)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
         .to_vec();
     let responder_secret = identity(2);
     for (i, presented) in equivalents.iter().enumerate() {
@@ -587,8 +598,9 @@ fn a_small_order_ephemeral_meets_silence() {
     let (_, mut first) = dial(&mut entropy, None);
     // Replace `e` with the u-coordinate 0, a point of small order, and re-MAC.
     first[10..42].copy_from_slice(&[0; 32]);
-    let mac1 = Mac1Key::for_address(responder_address().as_bytes()).compute(&first[..106]);
-    first[106..122].copy_from_slice(&mac1);
+    let mac1 = Mac1Key::for_address(responder_address().as_bytes())
+        .compute(&first[..FIRST_CONTACT_LEN - 32]);
+    first[FIRST_CONTACT_LEN - 32..FIRST_CONTACT_LEN - 16].copy_from_slice(&mac1);
     let mut admission = Fixed::accept();
     assert_eq!(
         answer(&mut responder(), &first, t(0), &mut admission, &mut entropy),
@@ -847,26 +859,121 @@ fn an_unknown_version_is_answered_and_reported() {
 
     let mut v2 = first.clone();
     v2[0] = 0x02;
-    let mac1 = Mac1Key::for_address(responder_address().as_bytes()).compute(&v2[..106]);
-    v2[106..122].copy_from_slice(&mac1);
+    let mac1 =
+        Mac1Key::for_address(responder_address().as_bytes()).compute(&v2[..FIRST_CONTACT_LEN - 32]);
+    v2[FIRST_CONTACT_LEN - 32..FIRST_CONTACT_LEN - 16].copy_from_slice(&mac1);
     let answer_bytes = answer(&mut responder, &v2, t(0), &mut admission, &mut entropy).unwrap();
     let decoded = VersionNotSupported::decode(&answer_bytes).unwrap();
     assert_eq!(decoded.versions(), &[Version::V1]);
     assert_eq!(admission.asked, 0);
 
-    // Our own dial's first contact echoed back as "version not supported".
+    // Our own dial's first contact echoed back as "version not supported":
+    // recorded, and reported when the dial gives up.
     let echo = crate::wire::carried_mac1(&first).unwrap();
+    let message = version_answer(&[Version::new(9).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    match give_up(&mut dial, &mut entropy) {
+        DialError::UnsupportedVersion(error) => {
+            assert_eq!(error.peer_versions(), &[Version::new(9).unwrap()]);
+        }
+        other => panic!("expected an unsupported-version error, not {other}"),
+    }
+}
+
+/// A "version not supported" listing `versions`, echoing `echo`.
+fn version_answer(versions: &[Version], echo: crate::wire::Mac) -> Vec<u8> {
     let mut out = [0u8; 64];
-    let len = VersionNotSupported::new(&[Version::new(9).unwrap()], echo)
+    let len = VersionNotSupported::new(versions, echo)
         .unwrap()
         .encode(&mut out)
         .unwrap();
-    match dial.handle(&identity(INITIATOR), &out[..len], t(1)) {
-        DialEvent::Failed(DialError::UnsupportedVersion(error)) => {
-            assert_eq!(error.peer_versions(), &[Version::new(9).unwrap()]);
+    out[..len].to_vec()
+}
+
+/// Polls `dial` without an answer until it gives up; returns why, and checks
+/// every first contact it sent meanwhile is of version 1.
+fn give_up(dial: &mut Dial, entropy: &mut TestEntropy) -> DialError {
+    let mut out = [0u8; 256];
+    for now in (0..20_000).step_by(100) {
+        match dial.poll(&identity(INITIATOR), t(now), entropy, &mut out) {
+            DialPoll::Send(_) => assert_eq!(out[0], 0x01, "version 1, never another"),
+            DialPoll::Wait(_) => {}
+            DialPoll::Failed(error) => {
+                assert_eq!(u128::from(now), GIVE_UP_AFTER.as_millis(), "at its time");
+                return error;
+            }
         }
-        _ => panic!("expected an unsupported-version error"),
     }
+    panic!("the dial never gave up")
+}
+
+/// Scenario: a matching message ends the attempt with a named error. The
+/// dial goes on after it, and gives up at its time naming the versions the
+/// peer listed.
+#[test]
+fn a_matching_version_answer_is_reported_at_give_up() {
+    let mut entropy = TestEntropy(1510);
+    let (mut dial, first) = dial(&mut entropy, None);
+    let echo = crate::wire::carried_mac1(&first).unwrap();
+    let message = version_answer(&[Version::new(2).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    match give_up(&mut dial, &mut entropy) {
+        DialError::UnsupportedVersion(error) => {
+            assert_eq!(error.peer_versions(), &[Version::new(2).unwrap()]);
+        }
+        other => panic!("expected an unsupported-version error, not {other}"),
+    }
+}
+
+/// Scenario: a forged message does not stop a working dial. A party on the
+/// path echoes the first contact's mac1 in a "version not supported"; the
+/// responder's genuine response, arriving after it, completes the dial.
+#[test]
+fn a_forged_version_answer_does_not_stop_a_working_dial() {
+    let mut entropy = TestEntropy(1520);
+    let (mut dial, first) = dial(&mut entropy, None);
+    let echo = crate::wire::carried_mac1(&first).unwrap();
+    let forged = version_answer(&[Version::new(2).unwrap()], echo);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &forged, t(1)),
+        DialEvent::Ignored
+    ));
+    let response = answer(
+        &mut responder(),
+        &first,
+        t(2),
+        &mut Fixed::accept(),
+        &mut entropy,
+    )
+    .unwrap();
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &response, t(3)),
+        DialEvent::Established(_)
+    ));
+}
+
+/// Scenario: a message that matches no attempt is ignored. A dial that
+/// receives one gives up, when nothing answers, with no response, not with
+/// the versions it listed.
+#[test]
+fn a_version_answer_that_matches_no_attempt_is_ignored() {
+    let mut entropy = TestEntropy(1530);
+    let (mut dial, _) = dial(&mut entropy, None);
+    let message = version_answer(&[Version::new(2).unwrap()], [0x55; 16]);
+    assert!(matches!(
+        dial.handle(&identity(INITIATOR), &message, t(1)),
+        DialEvent::Ignored
+    ));
+    assert!(matches!(
+        give_up(&mut dial, &mut entropy),
+        DialError::NoResponse
+    ));
 }
 
 // --- the initiator ------------------------------------------------------------
@@ -918,6 +1025,48 @@ fn retries_follow_the_schedule_then_give_up() {
     ));
 }
 
+/// An entropy source that returns the same byte for everything.
+struct Repeating;
+
+impl Entropy for Repeating {
+    fn fill(&mut self, dest: &mut [u8]) {
+        dest.fill(7);
+    }
+}
+
+/// Scenario: a repeating generator never hangs a dial. Every index it
+/// draws is the first attempt's: no further attempt is sent, every call
+/// returns, and the dial gives up at 15 seconds with no response.
+#[test]
+fn a_repeating_generator_never_hangs_a_dial() {
+    let initiator = identity(INITIATOR);
+    let mut out = [0u8; 256];
+    let (mut dial, _) = Dial::start(
+        &initiator,
+        &responder_address(),
+        CONTEXT,
+        None,
+        t(0),
+        &mut Repeating,
+        &mut out,
+    )
+    .unwrap();
+    let mut sent = 0;
+    let mut failed_at = None;
+    for now in (0..20_000).step_by(100) {
+        match dial.poll(&initiator, t(now), &mut Repeating, &mut out) {
+            DialPoll::Send(_) => sent += 1,
+            DialPoll::Wait(_) => {}
+            DialPoll::Failed(DialError::NoResponse) => {
+                failed_at.get_or_insert(now);
+            }
+            DialPoll::Failed(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(sent, 0, "no attempt after the first");
+    assert_eq!(failed_at, Some(15_000));
+}
+
 /// Scenario: a late response to an earlier attempt completes the dial.
 #[test]
 fn a_late_response_to_an_earlier_attempt_completes() {
@@ -927,7 +1076,7 @@ fn a_late_response_to_an_earlier_attempt_completes() {
     let mut out = [0u8; 256];
     assert!(matches!(
         dial.poll(&initiator, t(1000), &mut entropy, &mut out),
-        DialPoll::Send(138)
+        DialPoll::Send(FIRST_CONTACT_LEN)
     ));
     let first_index = messages::parse_first_contact(&first)
         .unwrap()
@@ -1222,6 +1371,9 @@ fn run_transcript(transcript: &Transcript) -> Value {
     let responder_identity = identity(transcript.responder);
     let address = *responder_identity.address();
 
+    // An ordered epoch, so that the freshness draws nothing: the Unix time
+    // in milliseconds of 2025-11-24, as the tokio driver would give it.
+    initiator.set_boot_epoch(TRANSCRIPT_EPOCH).unwrap();
     let mut script = transcript.initiator_index.to_le_bytes().to_vec();
     script.extend_from_slice(&transcript.initiator_ephemeral);
     let payload = a_payload(transcript.payload);
@@ -1318,10 +1470,15 @@ fn run_transcript(transcript: &Transcript) -> Value {
     // The same handshake through `snow`, with the same keys and ephemerals.
     let params: snow::params::NoiseParams =
         "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+    let kind = match (transcript.renewal.is_some(), payload.is_empty()) {
+        (true, _) => messages::TYPE_RENEWAL,
+        (false, true) => messages::TYPE_INITIATION,
+        (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+    };
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(transcript.context)
         .unwrap()
-        .prologue(&mut prologue)
+        .prologue(kind, &mut prologue)
         .to_vec();
     let psk = transcript.psk.unwrap_or(NO_PSK);
     let keys = vectors();
@@ -1351,7 +1508,10 @@ fn run_transcript(transcript: &Transcript) -> Value {
         .unwrap();
     let mut buffer = [0u8; 2048];
     let mut read = [0u8; 2048];
-    let n = snow_init.write_message(&payload, &mut buffer).unwrap();
+    // The Noise payload: the freshness, then the application's payload.
+    let freshness = transcript_freshness();
+    let plaintext = [&freshness[..], &payload[..]].concat();
+    let n = snow_init.write_message(&plaintext, &mut buffer).unwrap();
     assert_eq!(
         &buffer[..n],
         &first[10..first.len() - 32],
@@ -1361,8 +1521,8 @@ fn run_transcript(transcript: &Transcript) -> Value {
     let read_len = snow_resp.read_message(&buffer[..n], &mut read).unwrap();
     assert_eq!(
         read[..read_len],
-        payload[..],
-        "{}: snow reads another payload",
+        plaintext[..],
+        "{}: snow reads another freshness or payload",
         transcript.name
     );
     let n = snow_resp
@@ -1389,6 +1549,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
         "responder_index": u64::from_le_bytes(response[2..10].try_into().unwrap()),
         "responder_ephemeral": to_hex(&transcript.responder_ephemeral),
         "decision": to_hex(&decision_bytes),
+        "freshness": to_hex(&freshness),
         "first_contact": to_hex(&first),
         "response": to_hex(&response),
         "channel_binding": binding.map(|b| to_hex(&b)),
@@ -1400,6 +1561,18 @@ fn run_transcript(transcript: &Transcript) -> Value {
         record["renewal"] = Value::from(true);
     }
     record
+}
+
+/// The boot epoch of every transcript's initiator.
+const TRANSCRIPT_EPOCH: u64 = 1_763_942_400_000;
+
+/// The freshness of a transcript's first contact: its ordered boot, and the
+/// stamp of a first first contact at 0 ms.
+fn transcript_freshness() -> [u8; crate::handshake::FRESHNESS_LEN] {
+    let mut out = [0u8; crate::handshake::FRESHNESS_LEN];
+    out[..8].copy_from_slice(&(TRANSCRIPT_EPOCH | crate::identity::ORDERED).to_le_bytes());
+    out[8..].copy_from_slice(&1u64.to_le_bytes());
+    out
 }
 
 /// Every committed transcript is rebuilt byte for byte, and `snow` agrees with
@@ -1474,8 +1647,8 @@ fn handshake_time() {
 
 const OTHER_SOURCE: Source<'static> = Source::Direct(&[198, 51, 100, 7, 0xCA, 0x6C]);
 
-fn answer_from(
-    responder: &mut Responder<Mcu>,
+fn answer_from<C: Config>(
+    responder: &mut Responder<C>,
     packet: &[u8],
     source: Source<'_>,
     now: Instant,
@@ -1491,18 +1664,26 @@ fn answer_from(
 }
 
 /// Fills the responder's load bucket (burst 5 for `Mcu`) at `now`.
-fn exhaust(responder: &mut Responder<Mcu>, now: Instant, entropy: &mut TestEntropy) {
-    for _ in 0..5 {
+fn exhaust<C: Config>(responder: &mut Responder<C>, now: Instant, entropy: &mut TestEntropy) {
+    for _ in 0..C::LOAD_BURST {
         let (_, first) = dial(entropy, None);
-        let reply = answer(responder, &first, now, &mut Fixed::accept(), entropy).unwrap();
+        let reply = answer_from(
+            responder,
+            &first,
+            SOURCE,
+            now,
+            &mut Fixed::accept(),
+            entropy,
+        )
+        .unwrap();
         assert_eq!(reply.len(), RESPONSE_LEN);
     }
 }
 
 /// The cookie a responder would give `source`, obtained the honest way: a
 /// first contact without mac2 under load, and its cookie reply opened.
-fn cookie_for(
-    responder: &mut Responder<Mcu>,
+fn cookie_for<C: Config>(
+    responder: &mut Responder<C>,
     source: Source<'_>,
     now: Instant,
     entropy: &mut TestEntropy,
@@ -1526,8 +1707,8 @@ fn cookie_for(
 /// A fresh first contact with its mac2 computed under `cookie`.
 fn with_mac2(entropy: &mut TestEntropy, cookie: &crate::dos::Cookie) -> Vec<u8> {
     let (_, mut first) = dial(entropy, None);
-    let mac2 = crate::dos::mac2(cookie, &first[..122]);
-    first[122..].copy_from_slice(&mac2);
+    let mac2 = crate::dos::mac2(cookie, &first[..FIRST_CONTACT_LEN - 16]);
+    first[FIRST_CONTACT_LEN - 16..].copy_from_slice(&mac2);
     first
 }
 
@@ -1551,7 +1732,7 @@ fn beyond_the_rate_a_cookie_reply_and_no_diffie_hellman() {
 
     let (_, zeros) = dial(&mut entropy, None);
     let mut wrong = with_mac2(&mut entropy, &[0x42; 16]);
-    wrong[137] ^= 1;
+    wrong[FIRST_CONTACT_LEN - 1] ^= 1;
     for packet in [zeros, wrong] {
         let reply = answer(&mut responder, &packet, t(0), &mut admission, &mut entropy).unwrap();
         assert_eq!(reply.len(), 66);
@@ -1618,7 +1799,7 @@ fn under_load_each_source_has_its_rate() {
     let other_cookie = cookie_for(&mut responder, OTHER_SOURCE, t(0), &mut entropy);
 
     let mut outcomes = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..3 {
         let packet = with_mac2(&mut entropy, &cookie);
         outcomes.push(
             answer(
@@ -1631,8 +1812,9 @@ fn under_load_each_source_has_its_rate() {
             .is_some(),
         );
     }
-    assert_eq!(outcomes, [true, true, true, true, true, false]);
-    assert_eq!(responder.diffie_hellmans, 5 + 5);
+    // The microcontroller profile: a burst of 2 from one source.
+    assert_eq!(outcomes, [true, true, false]);
+    assert_eq!(responder.diffie_hellmans, 5 + 2);
 
     let packet = with_mac2(&mut entropy, &other_cookie);
     assert!(
@@ -1646,7 +1828,158 @@ fn under_load_each_source_has_its_rate() {
         )
         .is_some()
     );
-    assert_eq!(responder.diffie_hellmans, 5 + 5 + 1);
+    assert_eq!(responder.diffie_hellmans, 5 + 2 + 1);
+}
+
+/// Under load, a first contact with a valid `mac2` from `source`, answered or
+/// not.
+fn passes<C: Config>(
+    responder: &mut Responder<C>,
+    source: &[u8],
+    cookies: &mut std::collections::BTreeMap<Vec<u8>, crate::dos::Cookie>,
+    now: Instant,
+    entropy: &mut TestEntropy,
+) -> bool {
+    let cookie = match cookies.get(source) {
+        Some(cookie) => *cookie,
+        None => {
+            let cookie = cookie_for(responder, Source::Direct(source), now, entropy);
+            cookies.insert(source.to_vec(), cookie);
+            cookie
+        }
+    };
+    let packet = with_mac2(entropy, &cookie);
+    answer_from(
+        responder,
+        &packet,
+        Source::Direct(source),
+        now,
+        &mut Fixed::accept(),
+        entropy,
+    )
+    .is_some()
+}
+
+/// An IP source in the drivers' encoding.
+fn ip_source(text: &str) -> Vec<u8> {
+    let (bytes, len) = crate::dos::encode_ip(text.parse().unwrap());
+    bytes[..len].to_vec()
+}
+
+/// Scenario: a server's source rate under load. On the server profile, 21
+/// first contacts at once from one source with a valid `mac2`: 20 are
+/// answered, the burst; then 50 a second.
+#[cfg(feature = "alloc")]
+#[test]
+fn under_load_a_server_answers_a_sources_burst() {
+    let mut entropy = TestEntropy(2410);
+    let mut responder: Responder<Server> = Responder::new(identity(RESPONDER), &[CONTEXT]).unwrap();
+    responder.overload(t(0));
+    let mut cookies = std::collections::BTreeMap::new();
+    let source = ip_source("192.0.2.1:51820");
+    let answered = (0..21)
+        .filter(|_| passes(&mut responder, &source, &mut cookies, t(0), &mut entropy))
+        .count();
+    assert_eq!(answered, 20);
+    // 50 a second: one every 20 ms, the load bucket spent again first.
+    responder.overload(t(20));
+    assert!(passes(
+        &mut responder,
+        &source,
+        &mut cookies,
+        t(20),
+        &mut entropy
+    ));
+    assert!(!passes(
+        &mut responder,
+        &source,
+        &mut cookies,
+        t(20),
+        &mut entropy
+    ));
+}
+
+/// Scenario: ports and the addresses of one /64 are one source. Under load,
+/// 100 ports of one IPv4 address, and 100 addresses of one IPv6 /64, are each
+/// answered for one source's burst, and another address still is.
+#[test]
+fn under_load_ports_and_a_v6_prefix_are_one_source() {
+    let mut entropy = TestEntropy(2420);
+    let mut responder = responder();
+    exhaust(&mut responder, t(0), &mut entropy);
+    let mut cookies = std::collections::BTreeMap::new();
+    let mut count = |sources: &[Vec<u8>], entropy: &mut TestEntropy| {
+        sources
+            .iter()
+            .filter(|source| passes(&mut responder, source, &mut cookies, t(0), entropy))
+            .count()
+    };
+    let ports: Vec<_> = (0..100)
+        .map(|port| ip_source(&format!("192.0.2.1:{}", 1000 + port)))
+        .collect();
+    assert_eq!(count(&ports, &mut entropy), 2);
+    let hosts: Vec<_> = (0..100)
+        .map(|host| ip_source(&format!("[2001:db8:1:2::{:x}]:1000", host + 1)))
+        .collect();
+    assert_eq!(count(&hosts, &mut entropy), 2);
+    // Another address: its own burst, within what is left of the cap of 5.
+    assert_eq!(count(&[ip_source("198.51.100.7:1000")], &mut entropy), 1);
+}
+
+/// Scenario: rotating sources are held to the cap. Under load, on the
+/// microcontroller profile, 50 sources at once, then 50 others a second
+/// later: 5 are answered each time, the cap, never their bursts together.
+#[test]
+fn under_load_rotating_sources_are_held_to_the_cap() {
+    let mut entropy = TestEntropy(2430);
+    let mut responder = responder();
+    exhaust(&mut responder, t(0), &mut entropy);
+    let mut cookies = std::collections::BTreeMap::new();
+    for second in 0..2u64 {
+        if second == 1 {
+            // A second later the load bucket has refilled: spent again.
+            exhaust(&mut responder, t(1000), &mut entropy);
+        }
+        let answered = (0..50u32)
+            .filter(|n| {
+                let source = ip_source(&format!("10.{second}.0.{}:1000", n + 1));
+                passes(
+                    &mut responder,
+                    &source,
+                    &mut cookies,
+                    t(1000 * second),
+                    &mut entropy,
+                )
+            })
+            .count();
+        assert_eq!(answered, 5, "second {second}");
+    }
+    assert_eq!(responder.diffie_hellmans, 5 + 5 + 5 + 5);
+}
+
+/// Scenario: a server's cap under load. 1,000 sources sending 10 first
+/// contacts each at once, all with a valid `mac2`: within their bursts, no
+/// more than 4,000 are answered, the cap.
+#[cfg(feature = "alloc")]
+#[test]
+#[ignore = "4,000 Diffie-Hellmans: run with --ignored"]
+fn under_load_a_server_answers_no_more_than_its_cap() {
+    let mut entropy = TestEntropy(2440);
+    let mut responder: Responder<Server> = Responder::new(identity(RESPONDER), &[CONTEXT]).unwrap();
+    responder.overload(t(0));
+    let mut cookies = std::collections::BTreeMap::new();
+    let sources: Vec<_> = (0..1000u32)
+        .map(|n| ip_source(&format!("10.0.{}.{}:1000", n / 250, n % 250 + 1)))
+        .collect();
+    let mut answered = 0;
+    for _ in 0..10 {
+        for source in &sources {
+            if passes(&mut responder, source, &mut cookies, t(0), &mut entropy) {
+                answered += 1;
+            }
+        }
+    }
+    assert_eq!(answered, 4000);
 }
 
 /// A direct source longer than 32 bytes is a driver bug: the packet is dropped.
@@ -1680,7 +2013,11 @@ fn the_next_attempt_carries_mac2() {
     let initiator = identity(INITIATOR);
 
     let (mut dial, first) = dial(&mut entropy, None);
-    assert_eq!(&first[122..], &[0; 16], "no cookie yet: mac2 is zeros");
+    assert_eq!(
+        &first[FIRST_CONTACT_LEN - 16..],
+        &[0; 16],
+        "no cookie yet: mac2 is zeros"
+    );
     let reply = answer(
         &mut responder,
         &first,
@@ -1709,7 +2046,10 @@ fn the_next_attempt_carries_mac2() {
         panic!("the retry is due at 1 s");
     };
     let retry = &out[..len];
-    assert_eq!(&retry[122..], &crate::dos::mac2(&cookie, &retry[..122]));
+    assert_eq!(
+        &retry[FIRST_CONTACT_LEN - 16..],
+        &crate::dos::mac2(&cookie, &retry[..FIRST_CONTACT_LEN - 16])
+    );
 
     // Still under load at that instant, the retry goes through on its mac2.
     exhaust(&mut responder, t(1000), &mut entropy);
@@ -1767,7 +2107,7 @@ fn a_forged_cookie_reply_is_ignored() {
     let DialPoll::Send(len) = dial.poll(&initiator, t(1000), &mut entropy, &mut out) else {
         panic!("the retry is due at 1 s");
     };
-    assert_eq!(&out[122..len], &[0; 16]);
+    assert_eq!(&out[FIRST_CONTACT_LEN - 16..len], &[0; 16]);
 }
 
 /// Scenario: a cookie older than 120 seconds is no longer used.
@@ -2123,13 +2463,16 @@ fn an_empty_or_oversized_payload_is_dropped() {
     let mut responder = payload_responder();
     let mut admission = Fixed::accept();
 
-    // Type 0x05, 138 bytes: a valid 0x01 first contact relabelled.
+    // Type 0x05, 154 bytes: a valid 0x01 first contact relabelled.
     let (_, mut first) = dial_with(&mut entropy, RELAY_CONTEXT, &[]);
     assert_eq!(first[1], 0x01);
     first[1] = 0x05;
     assert!(matches!(
         messages::parse_payload_first_contact(&first),
-        Err(MessageError::WrongLength { actual: 138, .. })
+        Err(MessageError::WrongLength {
+            actual: FIRST_CONTACT_LEN,
+            ..
+        })
     ));
     assert_eq!(
         answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy),
@@ -2145,7 +2488,7 @@ fn an_empty_or_oversized_payload_is_dropped() {
         (None, None)
     );
 
-    // A payload first contact relabelled 0x01: not 138 bytes, dropped.
+    // A payload first contact relabelled 0x01: not 154 bytes, dropped.
     let (_, mut first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(10));
     first[1] = 0x01;
     assert_eq!(
@@ -2156,9 +2499,10 @@ fn an_empty_or_oversized_payload_is_dropped() {
     assert_eq!(admission.asked, 0);
 }
 
-/// Scenario: a replayed payload is delivered again, and never becomes a
-/// connection; within 5 seconds the replay is dropped before any
-/// Diffie-Hellman.
+/// Scenarios: a replayed payload is not delivered again: within 5 seconds the
+/// replay is dropped before any Diffie-Hellman, and later it is stale,
+/// answered `00 01 00` and handed over to no one. To a responder that
+/// restarted since, it is delivered again, and never becomes a connection.
 #[test]
 fn a_replayed_payload_is_delivered_again() {
     let mut entropy = TestEntropy(5500);
@@ -2181,17 +2525,30 @@ fn a_replayed_payload_is_delivered_again() {
         ),
         (None, None)
     );
-    let (_, again) = answer_payload(
+    let (response, again) = answer_payload(
         &mut responder,
         &first,
         t(6000),
         &mut admission,
         &mut entropy,
     );
-    assert_eq!(again.unwrap().0, payload);
+    assert!(response.is_some(), "a stale first contact is answered");
+    assert_eq!(again, None, "and its payload handed over to no one");
     assert_eq!(responder.diffie_hellmans, 2);
     responder.expire(t(11_000));
     assert_eq!(responder.pending_count(), 0);
+    // A responder that restarted remembers nothing: delivered again.
+    let mut restarted = payload_responder();
+    let (_, again) = answer_payload(
+        &mut restarted,
+        &first,
+        t(12_000),
+        &mut admission,
+        &mut entropy,
+    );
+    assert_eq!(again.unwrap().0, payload);
+    restarted.expire(t(18_000));
+    assert_eq!(restarted.pending_count(), 0);
 }
 
 /// Every retry carries the same payload, under a fresh ephemeral key and index.
@@ -2367,7 +2724,7 @@ fn only_served_contexts_can_be_bound() {
     served.serve(b"c", Access::Policy).unwrap();
 }
 
-/// A renewal is the 138 bytes of a first contact with byte 1 `0x06`: it
+/// A renewal is the 154 bytes of a first contact with byte 1 `0x06`: it
 /// parses as a renewal, refuses a payload and any other length, and `mac1`
 /// fails when byte 1 is changed in transit.
 #[test]
@@ -2585,4 +2942,357 @@ fn an_endpoint_recognises_the_indices_it_issued() {
         })
         .count();
     assert_eq!(recognised, 0, "a random index passes once in 2^32");
+}
+
+// --- freshness -----------------------------------------------------------------------
+
+/// A dial from `initiator` carrying `payload` in `context`, at `now`.
+fn dial_from(
+    initiator: &Identity,
+    context: &[u8],
+    payload: &[u8],
+    now: Instant,
+    entropy: &mut TestEntropy,
+) -> (Dial, Vec<u8>) {
+    let mut out = [0u8; MAX_FIRST_CONTACT_LEN];
+    let (dial, len) = Dial::start_with_payload(
+        initiator,
+        &responder_address(),
+        context,
+        None,
+        payload,
+        now,
+        entropy,
+        &mut out,
+    )
+    .unwrap();
+    (dial, out[..len].to_vec())
+}
+
+/// The pending handshake a response names, and whether it is fresh.
+fn pending_fresh(responder: &Responder<Mcu>, response: &[u8]) -> Option<bool> {
+    let index = messages::parse_response(response).ok()?.responder_index;
+    responder.pending(index).map(Pending::is_fresh)
+}
+
+/// Scenario: a stamp only grows. Two first contacts in the same millisecond,
+/// to the same peer in two contexts, carry growing stamps, and both are
+/// fresh there.
+#[test]
+fn a_stamp_only_grows() {
+    let mut entropy = TestEntropy(6100);
+    let initiator = identity(INITIATOR);
+    let first = initiator.freshness(t(5), &mut entropy);
+    let second = initiator.freshness(t(5), &mut entropy);
+    assert_eq!(first[..8], second[..8], "one boot");
+    let stamp = |f: &[u8]| u64::from_le_bytes(f[8..16].try_into().unwrap());
+    assert!(stamp(&second) > stamp(&first));
+    let mut responder = payload_responder();
+    let mut admission = Fixed::accept();
+    let (_, a) = dial_from(&initiator, CONTEXT, &[], t(5), &mut entropy);
+    let (_, b) = dial_from(
+        &initiator,
+        RELAY_CONTEXT,
+        &a_payload(10),
+        t(5),
+        &mut entropy,
+    );
+    let ra = answer(&mut responder, &a, t(5), &mut admission, &mut entropy).unwrap();
+    let (rb, handed) = answer_payload(&mut responder, &b, t(5), &mut admission, &mut entropy);
+    assert_eq!(pending_fresh(&responder, &ra), Some(true));
+    assert_eq!(pending_fresh(&responder, &rb.unwrap()), Some(true));
+    assert!(handed.is_some(), "the second one's payload is handed over");
+}
+
+/// Scenario: an exact replay later than 5 seconds is stale. It is answered,
+/// leaves a stale pending handshake that never becomes a session, and the
+/// initiator's genuine next first contact is fresh again.
+#[test]
+fn an_exact_replay_later_than_5_seconds_is_stale() {
+    let mut entropy = TestEntropy(6200);
+    let initiator = identity(INITIATOR);
+    let mut responder = responder();
+    let mut admission = Fixed::accept();
+    let (_, first) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let response = answer(&mut responder, &first, t(0), &mut admission, &mut entropy).unwrap();
+    assert_eq!(pending_fresh(&responder, &response), Some(true));
+    let again = answer(
+        &mut responder,
+        &first,
+        t(10_000),
+        &mut admission,
+        &mut entropy,
+    )
+    .expect("a stale first contact is answered");
+    assert_eq!(pending_fresh(&responder, &again), Some(false));
+    let (_, next) = dial_from(&initiator, CONTEXT, &[], t(11_000), &mut entropy);
+    let fresh = answer(
+        &mut responder,
+        &next,
+        t(11_000),
+        &mut admission,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(pending_fresh(&responder, &fresh), Some(true));
+}
+
+/// Scenario: a restarted initiator with a random boot is fresh at once. A new
+/// identity of the same key draws another boot id: its early payload is
+/// handed over, though the responder remembers newer stamps of the old boot.
+#[test]
+fn a_restarted_initiator_with_a_random_boot_is_fresh_at_once() {
+    let mut entropy = TestEntropy(6300);
+    let mut responder = payload_responder();
+    let mut admission = Fixed::accept();
+    let before = identity(INITIATOR);
+    let (_, old) = dial_from(
+        &before,
+        RELAY_CONTEXT,
+        &a_payload(10),
+        t(50_000),
+        &mut entropy,
+    );
+    assert!(
+        answer_payload(
+            &mut responder,
+            &old,
+            t(50_000),
+            &mut admission,
+            &mut entropy
+        )
+        .1
+        .is_some()
+    );
+    // The restart: a new identity, whose clock starts again at 0.
+    let after = identity(INITIATOR);
+    let (_, new) = dial_from(&after, RELAY_CONTEXT, &a_payload(10), t(100), &mut entropy);
+    assert!(
+        answer_payload(
+            &mut responder,
+            &new,
+            t(50_100),
+            &mut admission,
+            &mut entropy
+        )
+        .1
+        .is_some(),
+        "fresh: another boot"
+    );
+}
+
+/// Scenario: an epoch that goes back costs one round trip, never a
+/// connection. The responder answers `00 01 00`, hands nothing over, and the
+/// initiator completes, told its payload was not taken.
+#[test]
+fn an_epoch_that_goes_back_costs_a_round_trip_never_a_connection() {
+    let mut entropy = TestEntropy(6400);
+    let mut responder = payload_responder();
+    let mut admission = Fixed::accept();
+    let before = identity(INITIATOR);
+    before.set_boot_epoch(2_000).unwrap();
+    let (_, old) = dial_from(&before, RELAY_CONTEXT, &a_payload(10), t(0), &mut entropy);
+    assert!(
+        answer_payload(&mut responder, &old, t(0), &mut admission, &mut entropy)
+            .1
+            .is_some()
+    );
+    let after = identity(INITIATOR);
+    after.set_boot_epoch(1_000).unwrap();
+    let (mut dial, new) = dial_from(&after, RELAY_CONTEXT, &a_payload(10), t(0), &mut entropy);
+    let (response, handed) =
+        answer_payload(&mut responder, &new, t(1), &mut admission, &mut entropy);
+    assert!(handed.is_none(), "a stale payload is not handed over");
+    let response = response.expect("but the first contact is answered");
+    match dial.handle(&after, &response, t(2)) {
+        DialEvent::Established(established) => {
+            assert!(!established.payload_taken(), "told it was not taken");
+            assert!(established.opens());
+        }
+        _ => panic!("the handshake completes"),
+    }
+}
+
+/// `00 01 00` answers only a first contact that carried a payload: to one
+/// that carried none it is malformed, and the dial goes on.
+#[test]
+fn not_taken_answers_only_a_payload() {
+    let mut entropy = TestEntropy(6450);
+    let initiator = identity(INITIATOR);
+    let (mut dial, first) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let responder_identity = identity(RESPONDER);
+    let parsed = messages::parse_first_contact(&first).unwrap();
+    let (re, es) = noise::initiation_es(responder_identity.secret(), parsed.noise).unwrap();
+    let mut prologue = [0u8; PROLOGUE_MAX];
+    let prologue = Context::new(CONTEXT)
+        .unwrap()
+        .prologue(messages::TYPE_INITIATION, &mut prologue)
+        .to_vec();
+    let mut buffer = *parsed.noise;
+    let (read, _) = noise::read_initiation(
+        responder_identity.secret(),
+        &prologue,
+        &re,
+        &es,
+        &mut buffer,
+    )
+    .unwrap();
+    let mut noise_out = [0u8; messages::RESPONSE_NOISE_LEN];
+    noise::write_response(
+        read,
+        &StaticSecret::from([9u8; 32]),
+        &NO_PSK,
+        &[0x00, 0x01, 0x00],
+        &mut noise_out,
+    )
+    .unwrap();
+    let response = messages::write_response(7, parsed.initiator_index, &noise_out);
+    assert!(matches!(
+        dial.handle(&initiator, &response, t(1)),
+        DialEvent::Ignored
+    ));
+}
+
+/// Scenario: a responder that forgot the peer takes it as fresh. An `Mcu`
+/// responder remembers 16 peers; after 16 others, a first contact of the
+/// first one recorded earlier is fresh again, as after a restart.
+#[test]
+fn a_responder_that_forgot_the_peer_takes_it_as_fresh() {
+    let mut entropy = TestEntropy(6500);
+    let mut responder = payload_responder();
+    let mut admission = Fixed::accept();
+    let first_peer = identity(INITIATOR);
+    let (_, recorded) = dial_from(
+        &first_peer,
+        RELAY_CONTEXT,
+        &a_payload(10),
+        t(0),
+        &mut entropy,
+    );
+    assert!(
+        answer_payload(
+            &mut responder,
+            &recorded,
+            t(0),
+            &mut admission,
+            &mut entropy
+        )
+        .1
+        .is_some()
+    );
+    for i in 0..16u8 {
+        let now = t(6_000 * (u64::from(i) + 1));
+        responder.expire(now);
+        let other = Identity::from_ed25519_seed(&[i + 1; 32]).unwrap();
+        let (_, first) = dial_from(&other, CONTEXT, &[], now, &mut entropy);
+        assert!(answer(&mut responder, &first, now, &mut admission, &mut entropy).is_some());
+    }
+    let (_, handed) = answer_payload(
+        &mut responder,
+        &recorded,
+        t(200_000),
+        &mut admission,
+        &mut entropy,
+    );
+    assert!(handed.is_some(), "forgotten, so taken as fresh");
+}
+
+/// Scenario: replays cannot crowd out a fresh handshake. An `Mcu` responder
+/// holds 4 pending handshakes; filled with replays of two peers' recorded
+/// first contacts, it still takes a third peer's fresh one, which completes.
+#[test]
+fn replays_cannot_crowd_out_a_fresh_handshake() {
+    let mut entropy = TestEntropy(6600);
+    let mut responder = responder();
+    let mut admission = Fixed::accept();
+    let mut recorded = Vec::new();
+    for seed in [41u8, 42] {
+        let peer = Identity::from_ed25519_seed(&[seed; 32]).unwrap();
+        for attempt in 0..2u64 {
+            let (_, first) = dial_from(&peer, CONTEXT, &[], t(attempt * 10), &mut entropy);
+            assert!(
+                answer(
+                    &mut responder,
+                    &first,
+                    t(attempt * 10),
+                    &mut admission,
+                    &mut entropy
+                )
+                .is_some()
+            );
+            recorded.push(first);
+        }
+    }
+    responder.expire(t(10_000));
+    for first in &recorded {
+        let again = answer(
+            &mut responder,
+            first,
+            t(10_000),
+            &mut admission,
+            &mut entropy,
+        )
+        .unwrap();
+        assert_eq!(pending_fresh(&responder, &again), Some(false));
+    }
+    assert_eq!(responder.pending_count(), 4, "full of replays");
+    let honest = Identity::from_ed25519_seed(&[43; 32]).unwrap();
+    let (mut dial, first) = dial_from(&honest, CONTEXT, &[], t(10_000), &mut entropy);
+    let response = answer(
+        &mut responder,
+        &first,
+        t(10_000),
+        &mut admission,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(pending_fresh(&responder, &response), Some(true));
+    assert!(matches!(
+        dial.handle(&honest, &response, t(10_001)),
+        DialEvent::Established(_)
+    ));
+}
+
+/// Scenario: a late attempt never ends its own dial. Its attempts at 1 and 3
+/// seconds are pending, fresh; its attempt at 0 arrives after them, stale,
+/// and is dropped without a response: no refusal reaches the dial.
+#[test]
+fn a_late_attempt_never_ends_its_own_dial() {
+    let mut entropy = TestEntropy(6700);
+    let initiator = identity(INITIATOR);
+    let mut responder = responder();
+    let mut admission = Fixed::accept();
+    let (mut dial, at_0) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let mut out = [0u8; 256];
+    let mut attempts = Vec::new();
+    for now in [1_000, 3_000] {
+        let DialPoll::Send(len) = dial.poll(&initiator, t(now), &mut entropy, &mut out) else {
+            panic!("an attempt at {now} ms");
+        };
+        attempts.push(out[..len].to_vec());
+    }
+    for attempt in &attempts {
+        assert!(
+            answer(
+                &mut responder,
+                attempt,
+                t(3_100),
+                &mut admission,
+                &mut entropy
+            )
+            .is_some()
+        );
+    }
+    assert_eq!(
+        answer(
+            &mut responder,
+            &at_0,
+            t(3_200),
+            &mut admission,
+            &mut entropy
+        ),
+        None,
+        "the late attempt is dropped in silence"
+    );
+    assert_eq!(responder.pending_count(), 2);
 }
