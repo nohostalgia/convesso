@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use convesso_core::endpoint::{Output, To};
-use convesso_core::relay::framing::{PREAMBLE, frame};
+use convesso_core::relay::framing::frame;
 use convesso_core::relay::{self, Frame};
 
 use super::world::*;
@@ -424,17 +424,24 @@ fn a_recipient_is_shielded_from_a_handshake_flood() {
 }
 
 /// Scenario: a silent link is closed after 180 seconds; and links keep their
-/// preamble rule.
+/// preamble rule. The link is a client's, bound: one that never binds is
+/// closed sooner, by its deadline to bind.
 #[test]
 fn a_silent_link_is_closed() {
     let mut world = World::new(Open, Config::default(), 1);
+    // A client that sends no keep-alive for an hour: its link falls silent.
+    world.clients[0]
+        .endpoint
+        .set_relay_keepalive(std::time::Duration::from_secs(3_600))
+        .unwrap();
+    let link = world.open_link(0);
+    world.run_for(5_000);
+    assert!(world.relay.links[&link].bound.is_some(), "bound");
+    world.run_for(170_000);
+    assert!(world.relay.links.contains_key(&link), "kept while silent");
+    world.run_for(11_500);
+    assert!(!world.relay.links.contains_key(&link), "closed at 180 s");
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), 1234);
-    assert!(world.relay.link_opened(77, from, world.instant()));
-    world.relay.link_bytes(77, &PREAMBLE, world.instant());
-    world.run_for(179_000);
-    assert!(world.relay.links.contains_key(&77));
-    world.run_for(1_500);
-    assert!(!world.relay.links.contains_key(&77));
     assert!(world.relay.link_opened(78, from, world.instant()));
     world
         .relay

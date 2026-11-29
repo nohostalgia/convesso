@@ -524,3 +524,68 @@ fn a_link_that_stops_reading_is_closed_not_fed() {
     assert!(closed, "closed at its backlog");
     assert!(total <= 100, "held {total} bytes, the bound is 100");
 }
+
+/// Scenario: an anonymous link does not stay. It sends the preamble and a
+/// keep-alive every 5 seconds, and never a packet that opens under a key:
+/// the relay closes it 20 seconds after accepting it.
+#[test]
+fn an_anonymous_link_does_not_stay() {
+    let mut relay = bare_relay(Config::default());
+    let from = "198.51.100.1:40000".parse().unwrap();
+    assert!(relay.link_opened(1, from, t(0)));
+    relay.link_bytes(1, &PREAMBLE, t(0));
+    let mut closed_at = None;
+    for ms in (0..=22_000).step_by(500) {
+        if ms % 5_000 == 0 {
+            relay.link_bytes(1, &[0, 0], t(ms));
+        }
+        let _ = relay.poll(t(ms));
+        if written(&mut relay, 1).2 {
+            closed_at = Some(ms);
+            break;
+        }
+    }
+    assert_eq!(closed_at, Some(20_000));
+    assert_eq!(relay.table_sizes().1, 0, "and forgotten");
+}
+
+/// Scenario: a /64 holds a bounded number of anonymous links. 100 addresses
+/// of one IPv6 /64 each open a link that never binds: the relay holds at most
+/// 64 of them at once, closes the others, and holds none 20 seconds later.
+#[test]
+fn a_prefix_holds_a_bounded_number_of_anonymous_links() {
+    let config = Config {
+        new_links_burst: 1_000,
+        ..Config::default()
+    };
+    let mut relay = bare_relay(config);
+    let mut kept = 0;
+    for host in 1..=100u64 {
+        let from = format!("[2001:db8:0:7::{host:x}]:40000").parse().unwrap();
+        if relay.link_opened(host, from, t(0)) {
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 64);
+    assert_eq!(relay.table_sizes().1, 64);
+    let _ = relay.poll(t(20_000));
+    assert_eq!(relay.table_sizes().1, 0);
+    // The prefix is free again: a new link from it is accepted.
+    let from = "[2001:db8:0:7::1]:40001".parse().unwrap();
+    assert!(relay.link_opened(1_000, from, t(20_000)));
+}
+
+/// Scenario: a client binds well within the deadline. Its relay handshake on
+/// the link is late by 2.5 seconds, a cookie round trip and a retry: the link
+/// binds, stays open, and the client is registered.
+#[test]
+fn a_client_binds_well_within_the_deadline() {
+    let mut world = World::new(Open, Config::default(), 1);
+    world.clients[0].first_contacts_delayed = 2_500;
+    let link = world.open_link(0);
+    world.run_for(15_000);
+    assert_eq!(world.clients[0].link, Some(link), "the link stayed open");
+    assert_eq!(count(&world, &Ev::RelayAvailable), 1);
+    let bound = world.relay.clients[world.clients[0].peer_id().as_bytes()].link;
+    assert_eq!(bound, Some(link));
+}

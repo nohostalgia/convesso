@@ -15,6 +15,11 @@
 //! handshakes_per_ip = 20          # handshakes with the relay
 //! handshakes_burst = 20
 //! links_per_ip = 64               # TCP links at once
+//! links_per_v6_prefix = 1024      # TCP links at once from one IPv6 /64
+//! unbound_per_prefix = 64         # links of one prefix not yet bound to a key
+//! max_unbound_links = 4096        # links not yet bound, over all prefixes
+//! max_links = 65536               # TCP links at once, under the limit of open files
+//! bind_within_seconds = 20        # a link not bound to a key by then is closed
 //! new_links_per_second = 5        # new TCP links, over all addresses
 //! new_links_burst = 50
 //! queue_per_recipient = 262144    # bytes waiting on one link
@@ -103,6 +108,17 @@ pub struct LimitsFile {
     pub handshakes_burst: Option<u64>,
     /// TCP links at once from one IP address.
     pub links_per_ip: Option<usize>,
+    /// `links_per_v6_prefix`, at least 1.
+    pub links_per_v6_prefix: Option<usize>,
+    /// `unbound_per_prefix`, at least 1.
+    pub unbound_per_prefix: Option<usize>,
+    /// `max_unbound_links`, at least 1.
+    pub max_unbound_links: Option<usize>,
+    /// `max_links`, at least 1.
+    pub max_links: Option<usize>,
+    /// `bind_within`, in seconds, at least 16: a client's relay dial, 15
+    /// seconds, must give up before its link is closed.
+    pub bind_within_seconds: Option<u64>,
     /// New TCP links a second, over all addresses: what bounds how fast
     /// clients come back after a restart.
     pub new_links_per_second: Option<u64>,
@@ -264,6 +280,28 @@ impl FileConfig {
                 1,
             )?,
             links_per_ip,
+            links_per_v6_prefix: at_least_one(
+                "links_per_v6_prefix",
+                l.links_per_v6_prefix,
+                d.links_per_v6_prefix,
+            )?,
+            unbound_per_prefix: at_least_one(
+                "unbound_per_prefix",
+                l.unbound_per_prefix,
+                d.unbound_per_prefix,
+            )?,
+            max_unbound_links: at_least_one(
+                "max_unbound_links",
+                l.max_unbound_links,
+                d.max_unbound_links,
+            )?,
+            max_links: at_least_one("max_links", l.max_links, d.max_links)?,
+            bind_within: Duration::from_secs(at_least(
+                "bind_within_seconds",
+                l.bind_within_seconds,
+                d.bind_within.as_secs(),
+                16,
+            )?),
             new_links_per_second: at_least(
                 "new_links_per_second",
                 l.new_links_per_second,
