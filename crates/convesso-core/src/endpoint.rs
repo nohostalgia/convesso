@@ -927,14 +927,14 @@ impl<C: Config> Endpoint<C> {
             return Output::Nothing;
         };
         let (sessions, dials) = (&self.sessions, &self.dials);
-        let mut yields = None;
+        // The side that loses answers the winner's opening, and keeps its own
+        // dial until the winner's handshake is confirmed (`confirming_packet`),
+        // so that an opening that never confirms, a replayed one above all,
+        // stops nothing.
         let standing = |peer: &PeerId, context: &Context, renewal: bool| {
             let key = (*peer, *context);
-            if !renewal && dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
-                if me > *peer {
-                    return Standing::Ignore;
-                }
-                yields = Some(key);
+            if !renewal && me > *peer && dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
+                return Standing::Ignore;
             }
             let live = sessions
                 .get(&key)
@@ -968,16 +968,6 @@ impl<C: Config> Endpoint<C> {
         let answered =
             self.responder
                 .handle_with(packet, source, now, &mut policy, standing, entropy, out);
-        // This side's opening lost the crossing: its dial ends, and what it
-        // carried goes once the peer's handshake gives keys.
-        if let Some(key) = yields
-            && self.responder.pending_in(&key.0, &key.1)
-        {
-            self.remove_dial(key);
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.carried = false;
-            }
-        }
         match answered {
             ResponderOutput::Send(len) => Output::Transmit {
                 to: Hop::Source,
@@ -1403,6 +1393,15 @@ impl<C: Config> Endpoint<C> {
             self.track_remote(key, replaced, remote_index);
         }
         self.last_opened = Maybe::Some((key, true));
+        // The peer's handshake gave the session keys while this side's own
+        // opening was in flight, as the winner of a crossing does: the dial
+        // ends without an event, and what it carried goes under the keys.
+        if self.dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
+            self.remove_dial(key);
+            if let Some(session) = self.sessions.get_mut(&key) {
+                session.carried = false;
+            }
+        }
         if let Some(relay) = self.relay.as_mut().filter(|relay| relay.is(&key)) {
             relay.register_due |= relay.link_open();
         }

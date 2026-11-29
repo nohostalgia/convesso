@@ -4617,3 +4617,126 @@ fn an_address_of_another_identity_is_ignored() {
         Some(own)
     );
 }
+
+// --- a crossing's losing side keeps its dial -----------------------------------------
+
+impl Net {
+    /// The node with the greater `PeerId` (the winner of a crossing), and
+    /// whether it is A.
+    fn greater_is_a(&self) -> bool {
+        self.a.peer_id() > self.b.peer_id()
+    }
+
+    /// Node `a` (or B) sends `data` to the other by address, at the current
+    /// instant, without settling: the first packet it produced.
+    fn send_unsettled(&mut self, from_a: bool, data: &[u8]) -> Vec<u8> {
+        let now = self.t();
+        let (node, address) = if from_a {
+            (&mut self.a, self.b.address())
+        } else {
+            (&mut self.b, self.a.address())
+        };
+        let mut out = [0u8; 2048];
+        match node
+            .endpoint
+            .send(
+                Target::Address(&address),
+                b"session",
+                data,
+                PATH,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            )
+            .unwrap()
+        {
+            Output::Transmit { len, .. } => {
+                node.sent.push(out[..len].to_vec());
+                out[..len].to_vec()
+            }
+            other => panic!("a first contact, got {other:?}"),
+        }
+    }
+
+    fn node(&self, a: bool) -> &Node {
+        if a { &self.a } else { &self.b }
+    }
+}
+
+/// Scenario: a replayed opening does not cancel a dial. L, the lesser, dials
+/// G with a datagram queued; before G answers, a first contact of G recorded
+/// long before reaches L. L's dial goes on, G receives the datagram at once,
+/// and L is told of the connection.
+#[test]
+fn a_replayed_opening_does_not_cancel_a_dial() {
+    let mut net = Net::new();
+    let g_is_a = net.greater_is_a();
+    let recorded = net.send_unsettled(g_is_a, b"from g");
+    net.settle_with(VecDeque::from([(g_is_a, recorded.clone())]));
+    // Long after: both dormant. L dials G.
+    net.at(400);
+    let connected_before = Net::connections(net.node(!g_is_a));
+    let l_dial = net.send_unsettled(!g_is_a, b"from l");
+    // The replay reaches L first; L answers it.
+    let answer = net.deliver(g_is_a, &recorded);
+    let mut queue = VecDeque::from([(!g_is_a, l_dial)]);
+    if let Some(answer) = answer {
+        queue.push_back((!g_is_a, answer));
+    }
+    net.settle_with(queue);
+    let g = net.node(g_is_a);
+    assert!(
+        g.events
+            .iter()
+            .any(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"from l")),
+        "G got L's datagram at once: {:?}",
+        g.events
+    );
+    assert!(
+        Net::connections(net.node(!g_is_a)) > connected_before,
+        "L is told of the connection"
+    );
+}
+
+/// Scenario: a crossing whose winner never confirms leaves the loser dialling.
+/// G's opening reaches L while L dials it, and nothing L sends reaches G any
+/// more: L's dial goes on, and ends with an event at 15 seconds, never in
+/// silence.
+#[test]
+fn a_crossing_whose_winner_never_confirms_leaves_the_loser_dialling() {
+    let mut net = Net::new();
+    let g_is_a = net.greater_is_a();
+    net.at(1);
+    let l_dial = net.send_unsettled(!g_is_a, b"from l");
+    let g_opening = net.send_unsettled(g_is_a, b"from g");
+    // Nothing reaches G from here: neither L's dial nor its answer.
+    if g_is_a {
+        net.drop_to_a = true;
+    } else {
+        net.drop_to_b = true;
+    }
+    let _ = l_dial;
+    let answer = net.deliver(g_is_a, &g_opening);
+    let mut queue = VecDeque::new();
+    if let Some(answer) = answer {
+        queue.push_back((!g_is_a, answer));
+    }
+    net.settle_with(queue);
+    for second in 2..=17 {
+        net.at(second);
+    }
+    let l = net.node(!g_is_a);
+    assert!(
+        l.events
+            .iter()
+            .any(|e| matches!(e, Ev::ReopenFailed(_, DialError::NoResponse))),
+        "L's dial ended with an event: {:?}",
+        l.events
+    );
+    let attempts = l.first_contacts_sent();
+    assert!(
+        attempts >= 8,
+        "L's dial kept its schedule: {attempts} first contacts"
+    );
+}
