@@ -47,7 +47,7 @@ use convesso_core::relay::Link;
 use convesso_core::relay::framing::{self, Deframed, Deframer, KEEPALIVE, PREAMBLE};
 use convesso_core::storage::Server;
 use convesso_core::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -515,6 +515,12 @@ pub struct Stats {
     pub link_received_bytes: u64,
     /// Keep-alives written on the link.
     pub keepalives_sent: u64,
+    /// Frames for the link dropped because its backlog was full: what a
+    /// congested network would have lost (`DESIGN.md §5`).
+    pub link_frames_dropped: u64,
+    /// Bytes waiting for the link now, at most [`LINK_QUEUE`] plus
+    /// [`LINK_CONTROL_RESERVE`].
+    pub link_queued_bytes: u64,
     /// Keep-alives read from the link.
     pub keepalives_received: u64,
     /// Relay links opened.
@@ -1562,8 +1568,89 @@ impl Open {
 }
 
 struct LinkIo {
-    stream: Box<dyn LinkStream>,
+    reader: ReadHalf<Box<dyn LinkStream>>,
+    writer: WriteHalf<Box<dyn LinkStream>>,
     deframer: Box<Deframer>,
+    /// What waits for the link. It goes with the link: nothing written for
+    /// one link is ever written on another.
+    queue: LinkQueue,
+}
+
+/// The bytes a link may hold for data frames: enough to keep a few Mbit/s
+/// in flight at 100 ms when all traffic rides the link, as on a network that
+/// lets out only TLS. A stale backlog does not outlive a dead link, which the
+/// core closes within 20 seconds of the last frame from the relay.
+pub const LINK_QUEUE: usize = 64 * 1024;
+
+/// The room kept beyond [`LINK_QUEUE`] for control frames (a keep-alive, a
+/// register): a link that cannot take even these is stuck, and is closed.
+pub const LINK_CONTROL_RESERVE: usize = 256;
+
+/// The frames waiting for the link, whole and in order. The node never
+/// waits for the link: a frame that does not fit is dropped, as a congested
+/// network would drop it, and the bytes leave as the link takes them.
+#[derive(Default)]
+struct LinkQueue {
+    bytes: VecDeque<u8>,
+    /// The queue emptied since the last flush: what a TLS link buffered must
+    /// go out.
+    flush: bool,
+}
+
+/// What became of a frame offered to the link.
+#[derive(Debug, PartialEq, Eq)]
+enum Queued {
+    Taken,
+    /// A data frame that did not fit, dropped.
+    Dropped,
+    /// A control frame that did not fit even in the reserve: the link must
+    /// close.
+    NoRoom,
+}
+
+impl LinkQueue {
+    /// Takes `frame` whole, if it fits: within [`LINK_QUEUE`] for data,
+    /// within the reserve beyond it for `control`.
+    fn push(&mut self, frame: &[u8], control: bool) -> Queued {
+        let bound = if control {
+            LINK_QUEUE + LINK_CONTROL_RESERVE
+        } else {
+            LINK_QUEUE
+        };
+        if self.bytes.len() + frame.len() > bound {
+            return if control {
+                Queued::NoRoom
+            } else {
+                Queued::Dropped
+            };
+        }
+        self.bytes.extend(frame);
+        Queued::Taken
+    }
+
+    /// The bytes to write next, from the head: the rest of a frame begun is
+    /// always first.
+    fn head(&self) -> &[u8] {
+        let (front, back) = self.bytes.as_slices();
+        if front.is_empty() { back } else { front }
+    }
+
+    /// `written` bytes of the head went out.
+    fn advance(&mut self, written: usize) {
+        self.bytes.drain(..written.min(self.bytes.len()));
+        if self.bytes.is_empty() {
+            self.flush = true;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the write branch has work: bytes, or a flush owed.
+    fn wants_write(&self) -> bool {
+        !self.bytes.is_empty() || self.flush
+    }
 }
 
 /// A relay link's stream: TCP, or TLS over TCP.
@@ -1781,6 +1868,8 @@ struct Parked {
 enum Wake {
     Udp(std::io::Result<(usize, SocketAddr)>),
     Link(std::io::Result<usize>),
+    /// The link took bytes of its queue (`Some`), or flushed (`None`).
+    Wrote(std::io::Result<Option<usize>>),
     Connected(std::io::Result<Linked>),
     /// The relay's host resolved, or did not: the host asked, and the answer.
     Resolved(String, std::io::Result<RelayAddresses>),
@@ -1869,9 +1958,18 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             let wake = if waiting && self.room_now() {
                 Wake::Room
             } else {
+                // The link is read and written at once, through its halves:
+                // the node never waits for the link to take bytes.
+                let linked = self.link.is_some();
+                let writing = self.link.as_ref().is_some_and(|io| io.queue.wants_write());
+                let (reader, writer) = match self.link.as_mut() {
+                    Some(io) => (Some(&mut io.reader), Some((&mut io.writer, &io.queue))),
+                    None => (None, None),
+                };
                 tokio::select! {
                     r = self.udp.recv_from(&mut self.rx) => Wake::Udp(r),
-                    r = read_link(&mut self.link, &mut self.link_rx), if self.link.is_some() => Wake::Link(r),
+                    r = read_link(reader, &mut self.link_rx), if linked => Wake::Link(r),
+                    r = write_link(writer), if writing => Wake::Wrote(r),
                     r = poll_connecting(&mut self.connecting), if self.connecting.is_some() => Wake::Connected(r),
                     (host, r) = poll_resolving(&mut self.resolving), if self.resolving.is_some() => Wake::Resolved(host, r),
                     c = self.commands.recv() => Wake::Command(c),
@@ -1890,6 +1988,13 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                     self.endpoint.relay_link_closed(now);
                 }
                 Wake::Link(Ok(len)) => self.link_bytes(len).await,
+                Wake::Wrote(Ok(written)) => self.link_wrote(written),
+                Wake::Wrote(Err(_)) => {
+                    self.link = None;
+                    self.stats.link_queued_bytes = 0;
+                    let now = self.now();
+                    self.endpoint.relay_link_closed(now);
+                }
                 Wake::Connected(result) => self.connected(result).await,
                 Wake::Resolved(host, result) => self.resolved(&host, result),
                 Wake::Command(None) => {
@@ -2040,10 +2145,14 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                     self.relay_other = other;
                     self.endpoint
                         .set_relay_families(canonical(at).is_ipv6(), other.is_some());
+                    let (reader, writer) = tokio::io::split(stream);
                     self.link = Some(LinkIo {
-                        stream,
+                        reader,
+                        writer,
                         deframer: Box::default(),
+                        queue: LinkQueue::default(),
                     });
+                    self.stats.link_queued_bytes = 0;
                     true
                 } else {
                     false
@@ -3058,21 +3167,21 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                         ) {
                             self.stats.core_link_outputs += 1;
                             let mut framed = vec![0u8; packet.len() + 2];
-                            if let Some(n) = framing::frame(packet, &mut framed) {
-                                self.stats.frames_sent += 1;
-                                write_link(
-                                    &mut self.link,
-                                    &mut self.stats,
+                            if let Some(n) = framing::frame(packet, &mut framed)
+                                && self.queue_link(
                                     framed.get(..n).unwrap_or_default(),
+                                    path == RelayPath::TcpControl,
                                 )
-                                .await;
+                            {
+                                self.stats.frames_sent += 1;
                             }
                         }
                     }
                     To::RelayKeepAlive => {
                         self.stats.core_link_outputs += 1;
-                        self.stats.keepalives_sent += 1;
-                        write_link(&mut self.link, &mut self.stats, &KEEPALIVE).await;
+                        if self.queue_link(&KEEPALIVE, true) {
+                            self.stats.keepalives_sent += 1;
+                        }
                     }
                 }
                 if resolve {
@@ -3080,6 +3189,50 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 }
             }
         }
+    }
+}
+
+impl<E: SystemEntropy, C: Profile> Task<E, C> {
+    /// Offers `frame` to the link's queue, without waiting; whether it was
+    /// taken. A data frame that does not fit is dropped and counted; a
+    /// control frame that does not fit closes the link, reported to the core
+    /// at once, as the relay closes a link that cannot take its answers.
+    fn queue_link(&mut self, frame: &[u8], control: bool) -> bool {
+        let Some(io) = self.link.as_mut() else {
+            return false;
+        };
+        let queued = io.queue.push(frame, control);
+        self.stats.link_queued_bytes = io.queue.len() as u64;
+        match queued {
+            Queued::Taken => true,
+            Queued::Dropped => {
+                self.stats.link_frames_dropped += 1;
+                false
+            }
+            Queued::NoRoom => {
+                self.stats.link_frames_dropped += 1;
+                self.link = None;
+                self.stats.link_queued_bytes = 0;
+                let now = self.now();
+                self.endpoint.relay_link_closed(now);
+                false
+            }
+        }
+    }
+
+    /// The link took `written` bytes of its queue, or flushed.
+    fn link_wrote(&mut self, written: Option<usize>) {
+        let Some(io) = self.link.as_mut() else {
+            return;
+        };
+        match written {
+            Some(n) => {
+                io.queue.advance(n);
+                self.stats.link_sent_bytes += n as u64;
+            }
+            None => io.queue.flush = false,
+        }
+        self.stats.link_queued_bytes = io.queue.len() as u64;
     }
 }
 
@@ -3112,17 +3265,32 @@ async fn send_udp(
     }
 }
 
-async fn write_link(link: &mut Option<LinkIo>, stats: &mut Stats, bytes: &[u8]) {
-    if let Some(io) = link.as_mut()
-        && io.stream.write_all(bytes).await.is_ok()
-    {
-        stats.link_sent_bytes += bytes.len() as u64;
+/// Writes the head of the link's queue, or flushes once it emptied. Cancel
+/// safe: a `write` that does not return took nothing, so the `select!` may
+/// drop it for another branch. A link that takes nothing is closed.
+async fn write_link(
+    writer: Option<(&mut WriteHalf<Box<dyn LinkStream>>, &LinkQueue)>,
+) -> std::io::Result<Option<usize>> {
+    let Some((writer, queue)) = writer else {
+        return std::future::pending().await;
+    };
+    let head = queue.head();
+    if head.is_empty() {
+        writer.flush().await.map(|()| None)
+    } else {
+        match writer.write(head).await? {
+            0 => Err(std::io::ErrorKind::WriteZero.into()),
+            n => Ok(Some(n)),
+        }
     }
 }
 
-async fn read_link(link: &mut Option<LinkIo>, buf: &mut [u8]) -> std::io::Result<usize> {
-    match link {
-        Some(io) => io.stream.read(buf).await,
+async fn read_link(
+    reader: Option<&mut ReadHalf<Box<dyn LinkStream>>>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match reader {
+        Some(reader) => reader.read(buf).await,
         None => std::future::pending().await,
     }
 }
@@ -3170,7 +3338,52 @@ mod tests {
 
     use std::net::SocketAddr;
 
-    use super::{interface_addresses, pick};
+    use super::{LINK_CONTROL_RESERVE, LINK_QUEUE, LinkQueue, Queued, interface_addresses, pick};
+
+    /// Data frames fill the queue to its bound, whole; one that does not fit
+    /// is dropped, and the control reserve stays free for control frames.
+    #[test]
+    fn the_link_queue_takes_whole_frames_within_its_bound() {
+        let mut queue = LinkQueue::default();
+        let frame = [7u8; 1000];
+        let fits = LINK_QUEUE / frame.len();
+        for _ in 0..fits {
+            assert_eq!(queue.push(&frame, false), Queued::Taken);
+        }
+        assert_eq!(
+            queue.push(&frame, false),
+            Queued::Dropped,
+            "data beyond the bound"
+        );
+        assert_eq!(queue.len(), fits * frame.len(), "nothing of it taken");
+        // The reserve takes control frames until it is full.
+        let room = LINK_QUEUE + LINK_CONTROL_RESERVE - queue.len();
+        let control = vec![1u8; room];
+        assert_eq!(queue.push(&control, true), Queued::Taken);
+        assert_eq!(
+            queue.push(&[0, 0], true),
+            Queued::NoRoom,
+            "the reserve is full"
+        );
+    }
+
+    /// A frame begun is finished before any other: what leaves is the
+    /// frames in order, whatever the writes took.
+    #[test]
+    fn the_link_queue_keeps_frames_in_order_across_partial_writes() {
+        let mut queue = LinkQueue::default();
+        assert_eq!(queue.push(&[1, 2, 3, 4], false), Queued::Taken);
+        assert_eq!(queue.push(&[5, 6], true), Queued::Taken);
+        let mut out = Vec::new();
+        for take in [3, 1, 2] {
+            let head = queue.head();
+            out.extend_from_slice(head.get(..take.min(head.len())).unwrap());
+            queue.advance(take);
+        }
+        assert_eq!(out, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(queue.len(), 0);
+        assert!(queue.wants_write(), "a flush is owed once it empties");
+    }
 
     fn a(text: &str) -> SocketAddr {
         text.parse().unwrap()
