@@ -357,13 +357,21 @@ async fn nothing_of_a_closed_link_reaches_a_new_one() {
 async fn reliable_messages_lose_nothing_to_a_stuck_link() {
     let mut s = setup().await;
     s.proxy.frozen.store(true, Ordering::SeqCst);
-    for seq in 1..=200 {
+    // Until the backlog is full: how much the kernel takes first depends on
+    // the platform.
+    let mut dropped = 0;
+    for seq in 1..=10_000 {
         s.a_app
             .send(s.b.address(), numbered("fill", seq))
             .await
             .unwrap();
+        if seq % 50 == 0 {
+            dropped = s.a.stats().await.unwrap().link_frames_dropped;
+            if dropped > 0 {
+                break;
+            }
+        }
     }
-    let dropped = s.a.stats().await.unwrap().link_frames_dropped;
     assert!(dropped > 0, "the backlog is full");
     let (app, to) = (s.a_app.clone(), s.b.address());
     let sender = tokio::spawn(async move {
