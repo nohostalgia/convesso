@@ -439,9 +439,14 @@ Each keep-alive and its answer cost one TLS record: 22 bytes more each way.
   pending per peer, so the initiator never completes on keys the peer has dropped.
 - **Observed address.** The relay tells a client the address it sees it at, when that changes, and
   tells nobody else.
-- **Keep-alive.** A client keeping a TCP link sends one keep-alive when the link has been silent
-  for a minute. The relay answers with one keep-alive for all those it reads at once, at most one a
-  second per link, and starts none. An answer missing for 20 seconds means the link is dead.
+- **Keep-alive.** A client keeping a TCP link sends one keep-alive when it has sent nothing on the
+  link for a minute. While it sends on the link, it also sends one when nothing has arrived from
+  the relay on it for 10 seconds: the relay says nothing about what it carries, so only a frame
+  heard shows the link alive. The relay answers with one keep-alive for all those it reads at once,
+  at most one a second per link, and starts none. An answer missing for 20 seconds, or for 10 after
+  a keep-alive of a client that sends, means the link is dead: a link that dies at rest is noticed
+  within 80 seconds, and one that dies while the client sends within 20 seconds of the last frame
+  from the relay.
 - **A link binds or closes.** A TCP link that has not bound to a client's key within 20 seconds of
   being accepted is closed, and until it binds what arrives on it keeps nothing open. At most 64
   links of one prefix, and 4,096 in all, wait to bind at once; at that bound, a new link takes the

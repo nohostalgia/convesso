@@ -158,6 +158,100 @@ fn a_link_that_dies_silently_is_noticed_within_80_seconds() {
     assert_ne!(world.clients[0].link, Some(first));
 }
 
+/// Two clients through the relay, client 0 on its link alone (its UDP
+/// blocked, so its traffic rides the link), with a session to client 1.
+fn sending_on_the_link() -> World<Open> {
+    let mut world = World::new(Open, Config::default(), 2);
+    world.direct = false;
+    world.clients[0].udp_blocked = true;
+    world.open_link(1);
+    world.open_link(0);
+    world.run_for(2_000);
+    world.send(0, 1, b"opens the session").unwrap();
+    world.run_for(2_000);
+    assert!(
+        world.clients[1]
+            .datagrams()
+            .iter()
+            .any(|(data, _)| data.as_slice() == b"opens the session"),
+        "the session is open"
+    );
+    world
+}
+
+/// Scenario: a link that dies while the client sends is noticed within 20
+/// seconds of the last frame from the relay, and replaced at once.
+#[test]
+fn a_link_that_dies_while_the_client_sends_is_noticed_within_20_seconds() {
+    let mut world = sending_on_the_link();
+    let first = world.clients[0].link;
+    let died = world.now;
+    world.clients[0].link_blackhole = true;
+    for _ in 0..60 {
+        let _ = world.send(0, 1, b"every second");
+        world.run_for(1_000);
+    }
+    let closed = *world.clients[0].closes.first().expect("closed");
+    std::println!(
+        "a link dead while sending: noticed after {} ms",
+        closed - died
+    );
+    assert!(
+        closed - died <= 20_000,
+        "noticed after {} ms",
+        closed - died
+    );
+    let reopened = world.clients[0]
+        .opens
+        .iter()
+        .find(|&&at| at >= closed)
+        .unwrap();
+    assert_eq!(*reopened, closed, "a new link at once");
+    assert_ne!(world.clients[0].link, first);
+}
+
+/// Scenario: a client that sends one way keeps a live link. Its peer never
+/// answers; the relay answers each keep-alive, one about every 10 seconds.
+#[test]
+fn a_client_that_sends_one_way_keeps_a_live_link() {
+    let mut world = sending_on_the_link();
+    let answers = world.clients[0].keepalive_answers;
+    let start = world.now;
+    for _ in 0..3_600 {
+        let _ = world.send(0, 1, b"one way");
+        world.run_for(1_000);
+    }
+    let probes = world.clients[0].keepalive_answers - answers;
+    std::println!(
+        "one way for an hour: {probes} keep-alives in {} s, the link closed {} times",
+        (world.now - start) / 1000,
+        world.clients[0].closes.len()
+    );
+    assert!(world.clients[0].closes.is_empty(), "never taken for dead");
+    assert!(probes <= 360, "at most one every 10 seconds: {probes}");
+    assert!(probes >= 300, "about one every 10 seconds: {probes}");
+}
+
+/// Scenario: an active client that hears its relay sends no extra
+/// keep-alive. Client 0 sends every second, and client 1 answers every 5.
+#[test]
+fn an_active_client_that_hears_its_relay_sends_no_keepalive() {
+    let mut world = sending_on_the_link();
+    let answers = world.clients[0].keepalive_answers;
+    for second in 0..600 {
+        let _ = world.send(0, 1, b"every second");
+        if second % 5 == 0 {
+            let _ = world.send(1, 0, b"every five");
+        }
+        world.run_for(1_000);
+    }
+    assert!(world.clients[0].closes.is_empty());
+    assert_eq!(
+        world.clients[0].keepalive_answers, answers,
+        "no keep-alive while frames come back"
+    );
+}
+
 /// Scenario: a client that need not be reachable keeps no link, and one that
 /// stops being reachable closes its link and opens no other.
 #[test]
@@ -345,6 +439,34 @@ fn a_client_is_told_when_it_is_registered() {
     assert!(
         !events.iter().any(|e| matches!(e, Ev::RelayUnavailable(_))),
         "{events:?}"
+    );
+}
+
+/// Scenario: a link that cannot take the register is not a registration.
+/// The driver closes the first link rather than take the register: the
+/// application is never told the relay is available on it, and the next link
+/// registers.
+#[test]
+fn a_link_that_cannot_take_the_register_is_not_a_registration() {
+    let mut world = World::new(Open, Config::default(), 1);
+    world.clients[0].refuse_control = true;
+    let first = world.open_link(0);
+    world.run_for(500);
+    assert_ne!(world.clients[0].link, Some(first), "the first link closed");
+    let events = world.clients[0].events.clone();
+    let lost = events
+        .iter()
+        .position(|e| matches!(e, Ev::RelayUnavailable(_)))
+        .expect("told the link was lost");
+    assert!(
+        !events[..lost].contains(&Ev::RelayAvailable),
+        "never told available on the link that refused the register: {events:?}"
+    );
+    world.run_for(5_000);
+    assert!(world.clients[0].link.is_some(), "a new link");
+    assert!(
+        world.clients[0].events[lost..].contains(&Ev::RelayAvailable),
+        "registered on the next link"
     );
 }
 

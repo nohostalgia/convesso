@@ -185,6 +185,17 @@ acknowledgements, keep-alives and commands go on whatever the application reads.
 - **Reliable messages** wait in their channel while their context's stream is full: its window
   closes, and only their sender waits (§8).
 
+A driver **never waits on the relay link** either. A link whose far end stops reading, as when the
+network goes silent, takes no more bytes; a driver that waited on it would stop everything, its
+direct paths included, and the kernel would hold minutes of frames to pour out on whoever comes
+back. So each driver keeps a bounded backlog for the link, in whole frames: 64 KiB on tokio, one
+frame on the embedded driver. A frame that does not fit is dropped and counted, as a congested
+network would drop it: datagrams expect losses, and a reliable channel sends again what it lost.
+The frames the client needs to stay reachable, its keep-alive and its register, have room kept
+beyond the bound; a link that cannot take even these is closed, so that the client is never taken
+for registered on a link that did not take its register. What waited for a link goes with it, and
+never reaches the next one.
+
 Each driver gives the core a **boot** when it starts, which every first contact names (§3). The
 tokio driver uses the Unix time in milliseconds, or an epoch the application keeps; a clock set
 back costs early data a round trip, never a connection. The embedded driver uses an epoch its
@@ -261,6 +272,13 @@ Two devices behind NATs often cannot reach each other at first. A relay helps th
   a relay shedding load is asked at most once a minute, never hammered. A packet to send brings the
   next attempt forward, at most once a second. Only a link the client was registered on is
   replaced at once.
+- **A dead link is noticed even while the client sends.** The relay says nothing about what it
+  carries, so a frame sent shows nothing about the link: only a frame heard does. A client that
+  sends and hears nothing for 10 seconds asks with a keep-alive, which the relay answers at once,
+  and takes the link for dead without an answer within 10 more. A link that dies while the device
+  is busy is thus replaced within about 20 seconds, as WireGuard and QUIC notice a silent path,
+  and its backlog is dropped with it rather than delivered minutes late. At rest nothing changes:
+  one keep-alive a minute, answered within 20 seconds.
 - **The application knows whether its relay is available.** It is told when the client is
   registered, and each time an attempt ends or a registered link is lost, with the reason.
 - **One relay at a time, changed while running.** An application moving its devices from one relay

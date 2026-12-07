@@ -19,7 +19,10 @@
 //!                                                  keep-alive after 60 s with
 //!                                                  nothing sent on it, which the
 //!                                                  relay answers within 20 s or
-//!                                                  the link is dead
+//!                                                  the link is dead; while the
+//!                                                  client sends on it, one after
+//!                                                  10 s with nothing heard,
+//!                                                  answered within 10 s
 //! ```
 //!
 //! The link's lifecycle is the core's, so that every driver behaves alike:
@@ -69,6 +72,23 @@ pub const MIN_KEEPALIVE: Duration = Duration::from_secs(60);
 /// gave up, up to about 15 minutes.
 pub const LINK_ANSWER_WITHIN: Duration = Duration::from_secs(20);
 
+/// While the client is active on the link, having sent on it since the last
+/// frame from the relay, how long nothing from the relay may arrive before a
+/// keep-alive asks it to answer. The relay says nothing about the data it
+/// carries, so the last frame sent shows nothing: only a frame heard shows
+/// the link alive. Never at rest, since it needs a frame sent. Without it, a
+/// client that keeps sending would never take a dead link for dead, and its
+/// frames would pile up in the link until TCP gave up, minutes later.
+pub const LINK_PROBE_AFTER: Duration = Duration::from_secs(10);
+
+/// How long after that keep-alive a frame from the relay must arrive before
+/// the link is taken for dead. The relay answers a keep-alive at once; a link
+/// whose answer waits longer, behind the data queued for this client, is
+/// useless, and closing it drops a backlog this client could not take. With
+/// [`LINK_PROBE_AFTER`], a link that dies while the client sends is closed
+/// within 20 seconds of the last frame from the relay. Sends nothing.
+pub const LINK_PROBE_WITHIN: Duration = Duration::from_secs(10);
+
 /// When, after a peer session opens or an attempt finds nothing, this
 /// endpoint asks the relay for the public UDP address it lacks: a frame
 /// either way may be lost, and without that address no direct path through a
@@ -105,6 +125,12 @@ pub enum RelayPath {
     Udp,
     /// A frame on the TCP link.
     Tcp,
+    /// A frame on the TCP link that the client needs there to stay
+    /// reachable: its register. A driver keeps room for it beyond what it
+    /// holds for other frames, and closes the link rather than drop it
+    /// (`PROTOCOL.md §6`), so that the client is never taken for registered
+    /// on a link that did not take its register.
+    TcpControl,
     /// Both, as the same bytes: the relay keeps the first that arrives.
     Both,
     /// A UDP datagram to the relay's address in the family the endpoint does
@@ -200,7 +226,8 @@ pub(crate) enum LinkState {
     /// operating system would wait.
     Opening(Instant),
     /// Open. `established` once a frame from the relay arrived on it;
-    /// `awaiting`: since when a frame from the relay is expected.
+    /// `awaiting`: by when a frame from the relay must arrive, after a
+    /// keep-alive.
     Open {
         established: bool,
         awaiting: Option<Instant>,
@@ -233,6 +260,13 @@ pub(crate) struct RelayClient {
     udp_proven: Option<Instant>,
     last_probe: Option<Instant>,
     last_tcp_sent: Instant,
+    /// When a frame from the relay last arrived on the link, or the link
+    /// opened.
+    last_heard: Instant,
+    /// Whether a frame other than a keep-alive was sent on the link since:
+    /// the client is active, and its keep-alive comes after
+    /// [`LINK_PROBE_AFTER`] with nothing heard.
+    sent_since_heard: bool,
     keepalive: Duration,
     /// A keep-alive is due now, whatever was sent: the one that opens a link.
     keepalive_now: bool,
@@ -272,6 +306,8 @@ impl RelayClient {
             udp_proven: None,
             last_probe: None,
             last_tcp_sent: now,
+            last_heard: now,
+            sent_since_heard: false,
             keepalive: MIN_KEEPALIVE,
             keepalive_now: false,
             register_due: false,
@@ -318,25 +354,44 @@ impl RelayClient {
         matches!(self.link, LinkState::Open { .. })
     }
 
-    /// When the TCP keep-alive is due, while the link is open.
+    /// When the TCP keep-alive is due, while the link is open: after the
+    /// keep-alive interval with nothing sent, or sooner, while the client is
+    /// active, after [`LINK_PROBE_AFTER`] with nothing heard.
     fn keepalive_due(&self) -> Option<Instant> {
         self.link_open().then(|| {
             if self.keepalive_now {
                 Instant::from_millis(0)
             } else {
-                self.last_tcp_sent.saturating_add(self.keepalive)
+                let rest = self.last_tcp_sent.saturating_add(self.keepalive);
+                self.probe_due().map_or(rest, |probe| rest.min(probe))
             }
         })
+    }
+
+    /// When an active client's keep-alive is due: [`LINK_PROBE_AFTER`] after
+    /// the last frame heard, once a frame was sent since. `None` at rest, and
+    /// while an answer is awaited already: a keep-alive answered moves the
+    /// last frame heard, and one not answered takes the link for dead, so
+    /// they come at most one every [`LINK_PROBE_AFTER`].
+    fn probe_due(&self) -> Option<Instant> {
+        let awaiting = matches!(
+            self.link,
+            LinkState::Open {
+                awaiting: Some(_),
+                ..
+            }
+        );
+        (self.sent_since_heard && !awaiting)
+            .then(|| self.last_heard.saturating_add(LINK_PROBE_AFTER))
     }
 
     /// When the link is taken for dead, if a frame from the relay is awaited.
     fn answer_due(&self) -> Option<Instant> {
         match self.link {
             LinkState::Open {
-                awaiting: Some(since),
-                ..
-            }
-            | LinkState::Opening(since) => Some(since.saturating_add(LINK_ANSWER_WITHIN)),
+                awaiting: Some(by), ..
+            } => Some(by),
+            LinkState::Opening(since) => Some(since.saturating_add(LINK_ANSWER_WITHIN)),
             _ => None,
         }
     }
@@ -360,14 +415,17 @@ impl RelayClient {
         .min()
     }
 
-    /// A frame from the relay arrived on the link: it is established, and
-    /// nothing more is awaited. The backoff waits for registration.
-    pub(super) fn heard_on_link(&mut self) {
+    /// A frame from the relay arrived on the link at `now`: it is
+    /// established, and nothing more is awaited. The backoff waits for
+    /// registration.
+    pub(super) fn heard_on_link(&mut self, now: Instant) {
         if let LinkState::Open { .. } = self.link {
             self.link = LinkState::Open {
                 established: true,
                 awaiting: None,
             };
+            self.last_heard = now;
+            self.sent_since_heard = false;
         }
     }
 
@@ -927,9 +985,11 @@ impl<C: Config> Endpoint<C> {
         if matches!(relay.link, LinkState::Opening(_)) {
             relay.link = LinkState::Open {
                 established: false,
-                awaiting: Some(now),
+                awaiting: Some(now.saturating_add(LINK_ANSWER_WITHIN)),
             };
             relay.last_tcp_sent = now;
+            relay.last_heard = now;
+            relay.sent_since_heard = false;
             // A keep-alive at once: the relay's answer establishes the link,
             // even when everything else reaches this endpoint over UDP.
             relay.keepalive_now = true;
@@ -951,9 +1011,9 @@ impl<C: Config> Endpoint<C> {
     }
 
     /// A keep-alive from the relay arrived on the TCP link.
-    pub fn relay_keepalive_received(&mut self, _now: Instant) {
+    pub fn relay_keepalive_received(&mut self, now: Instant) {
         if let Some(relay) = self.relay.as_mut() {
-            relay.heard_on_link();
+            relay.heard_on_link(now);
         }
     }
 
@@ -1103,7 +1163,7 @@ impl<C: Config> Endpoint<C> {
         if link == Link::Tcp
             && let Some(relay) = self.relay.as_mut()
         {
-            relay.heard_on_link();
+            relay.heard_on_link(now);
         }
         let label = match link {
             Link::Udp => LABEL_UDP,
@@ -1622,15 +1682,18 @@ impl<C: Config> Endpoint<C> {
         }
     }
 
-    /// Records a send on the TCP link, for its keep-alive.
+    /// Records a send on the TCP link, for its keep-alive. A frame other
+    /// than a keep-alive makes the client active on the link.
     pub(super) fn note_sent(&mut self, to: To, now: Instant) {
-        if let Some(relay) = self.relay.as_mut()
-            && matches!(
-                to,
-                To::Relay(RelayPath::Tcp | RelayPath::Both) | To::RelayKeepAlive
-            )
-        {
-            relay.last_tcp_sent = now;
+        if let Some(relay) = self.relay.as_mut() {
+            match to {
+                To::Relay(RelayPath::Tcp | RelayPath::TcpControl | RelayPath::Both) => {
+                    relay.last_tcp_sent = now;
+                    relay.sent_since_heard = true;
+                }
+                To::RelayKeepAlive => relay.last_tcp_sent = now,
+                _ => {}
+            }
         }
     }
 
@@ -1993,6 +2056,13 @@ impl<C: Config> Endpoint<C> {
             return Some(Poll::OpenRelayLink);
         }
         if relay.keepalive_due().is_some_and(|due| now >= due) {
+            // An active client's keep-alive is answered sooner than one at
+            // rest: the relay is asked because nothing came back.
+            let within = if relay.probe_due().is_some_and(|due| now >= due) {
+                LINK_PROBE_WITHIN
+            } else {
+                LINK_ANSWER_WITHIN
+            };
             relay.last_tcp_sent = now;
             relay.keepalive_now = false;
             if let LinkState::Open {
@@ -2002,7 +2072,7 @@ impl<C: Config> Endpoint<C> {
             {
                 relay.link = LinkState::Open {
                     established,
-                    awaiting: Some(now),
+                    awaiting: Some(now.saturating_add(within)),
                 };
             }
             return Some(Poll::Transmit {
@@ -2027,11 +2097,14 @@ impl<C: Config> Endpoint<C> {
                 };
                 let len = relay::encode(&frame, out.get_mut(DATA_AT..)?).ok()?;
                 let (to, len) = self
-                    .send_relay_frame(len, Some(RelayPath::Tcp), now, policy, entropy, out)
+                    .send_relay_frame(len, Some(RelayPath::TcpControl), now, policy, entropy, out)
                     .ok()
                     .flatten()?;
                 self.note_sent(to, now);
-                // Registered: peers reach this endpoint through the relay.
+                // Registered: peers reach this endpoint through the relay. A
+                // driver that cannot take the register closes the link and
+                // reports it before polling again, which takes this back
+                // (`link_gone`), the application told the link was lost.
                 let mut tell = false;
                 if let Some(relay) = self.relay.as_mut() {
                     relay.registered = true;

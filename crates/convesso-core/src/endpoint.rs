@@ -45,8 +45,9 @@ use index::{Look, Sessions};
 use queues::Queues;
 pub use relayed::{
     ASK_ADDRESS_AT, BACKOFF_CAP, BACKOFF_FIRST, BRING_FORWARD_EVERY, HintError, HintTooLong,
-    KeepAliveTooShort, LINK_ANSWER_WITHIN, LINK_BACKOFF_CAP, LinkFailure, MAX_HINTS, MIN_KEEPALIVE,
-    RELAY_AFTER_HINTS, RelayError, RelayPath, UDP_PROBE_EVERY, UDP_PROVEN_FOR,
+    KeepAliveTooShort, LINK_ANSWER_WITHIN, LINK_BACKOFF_CAP, LINK_PROBE_AFTER, LINK_PROBE_WITHIN,
+    LinkFailure, MAX_HINTS, MIN_KEEPALIVE, RELAY_AFTER_HINTS, RelayError, RelayPath,
+    UDP_PROBE_EVERY, UDP_PROVEN_FOR,
 };
 use relayed::{Answer, RelayClient};
 

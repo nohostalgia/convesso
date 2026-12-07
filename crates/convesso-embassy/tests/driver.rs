@@ -305,6 +305,84 @@ async fn a_full_buffer_holds_back_no_other_context() {
     .await;
 }
 
+/// Scenarios: a stuck link does not stop the node, and an application's send
+/// does not wait for the link. A's link to the relay stops taking bytes (all of
+/// A rides it, its UDP lost): A's sends return at once, the frames beyond the
+/// one waiting are dropped and counted; frames the link takes again leave
+/// whole; and the runner goes on serving its deadlines, which close a link
+/// that takes nothing and open another.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stuck_link_stops_neither_the_runner_nor_a_send() {
+    local(async {
+        let (net, relay) = world();
+        net.no_direct(true);
+        let a_ip = ip("10.0.0.1");
+        let (a, _a_events) = node(&net, 1, &[a_ip], 7500, &relay, 8192).await;
+        let (b, mut b_events) = node(&net, 2, &[ip("10.0.1.1")], 7500, &relay, 8192).await;
+        net.fail_sends_from(a_ip, true);
+        a.set_reachable(true).await;
+        b.set_reachable(true).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let b_address = b.address().await;
+        a.send(&b_address, b"first").await.unwrap();
+        assert_eq!(datagram(&mut b_events, 5).await.0, b"first");
+        let connects = net.connects();
+
+        // Stuck for two seconds: every send returns, and what does not fit is
+        // dropped and counted.
+        net.stall_writes_from(a_ip, true);
+        for i in 0u8..20 {
+            tokio::time::timeout(Duration::from_millis(500), a.send(&b_address, &[i; 100]))
+                .await
+                .expect("a send returns while the link takes nothing")
+                .unwrap();
+        }
+        // The room is one frame's bytes, the largest a link carries: a few
+        // small frames fit, and the rest are dropped.
+        let dropped = a.stats().await.link_frames_dropped;
+        assert!((10..20).contains(&dropped), "{dropped} frames dropped");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The link takes bytes again: the frame that waited leaves whole, and
+        // the relay, which closes a link on a cut frame, carries it.
+        net.stall_writes_from(a_ip, false);
+        // The backlog leaves first; a send while it still waits is dropped.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        a.send(&b_address, b"after").await.unwrap();
+        let mut waited = Vec::new();
+        loop {
+            let (data, _) = datagram(&mut b_events, 5).await;
+            if data == b"after" {
+                break;
+            }
+            waited.push(data);
+        }
+        let sent = waited.len();
+        assert!(sent >= 1, "the frames that waited reach B");
+        assert_eq!(
+            waited,
+            (0u8..20)
+                .take(sent)
+                .map(|i| vec![i; 100])
+                .collect::<Vec<_>>(),
+            "the frames that waited, whole and in order"
+        );
+        assert_eq!(net.connects(), connects, "the same link");
+
+        // Stuck for good, while A sends: the runner's deadlines close the link
+        // within 20 s of the last frame from the relay, and open another.
+        net.stall_writes_from(a_ip, true);
+        for _ in 0..25 {
+            tokio::time::timeout(Duration::from_millis(500), a.send(&b_address, b"stuck"))
+                .await
+                .expect("a send returns")
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(net.connects() > connects, "the stuck link replaced");
+    })
+    .await;
+}
+
 /// Scenarios: a generator failure stops the start, and a chip without a
 /// generator does not start: no packet leaves.
 #[tokio::test(flavor = "current_thread")]

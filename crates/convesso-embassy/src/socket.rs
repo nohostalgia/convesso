@@ -71,6 +71,13 @@ pub trait Datagrams {
     async_fn_in_trait,
     reason = "the driver awaits these on one executor; no Send bound is wanted"
 )]
+///
+/// The driver never waits for the link to take bytes: its runner stops
+/// waiting on a `write` when anything else is due, and writes again later. A
+/// `write` whose future is dropped before it returns SHALL have taken
+/// nothing, or the frame it carried would be cut (`DESIGN.md §5`).
+/// embassy-net's `TcpSocket` is such a stream: its write takes bytes only in
+/// the poll that returns.
 pub trait Streams: embedded_io_async::Read + embedded_io_async::Write {
     /// Opens the connection to `to`, closing one that was open.
     ///

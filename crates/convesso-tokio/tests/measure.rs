@@ -148,6 +148,9 @@ fn delta(after: Stats, before: Stats) -> Stats {
         frames_received: after.frames_received - before.frames_received,
         link_received_bytes: after.link_received_bytes - before.link_received_bytes,
         keepalives_sent: after.keepalives_sent - before.keepalives_sent,
+        link_frames_dropped: after.link_frames_dropped - before.link_frames_dropped,
+        // A level, not a count: the one at the end.
+        link_queued_bytes: after.link_queued_bytes,
         keepalives_received: after.keepalives_received - before.keepalives_received,
         links_opened: after.links_opened - before.links_opened,
         core_udp_outputs: after.core_udp_outputs - before.core_udp_outputs,
