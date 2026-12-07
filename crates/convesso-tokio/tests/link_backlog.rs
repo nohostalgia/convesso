@@ -347,3 +347,54 @@ async fn nothing_of_a_closed_link_reaches_a_new_one() {
     );
     drop((s.c, s.c_events, s.a_events));
 }
+
+/// Reliable messages lose nothing to a stuck link: frames the link had no
+/// room for are dropped, and the channel sends them again. Datagrams fill A's
+/// backlog while its link takes nothing; messages sent then find no room;
+/// once the link takes bytes, every message reaches B, in order.
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn reliable_messages_lose_nothing_to_a_stuck_link() {
+    let mut s = setup().await;
+    s.proxy.frozen.store(true, Ordering::SeqCst);
+    for seq in 1..=200 {
+        s.a_app
+            .send(s.b.address(), numbered("fill", seq))
+            .await
+            .unwrap();
+    }
+    let dropped = s.a.stats().await.unwrap().link_frames_dropped;
+    assert!(dropped > 0, "the backlog is full");
+    let (app, to) = (s.a_app.clone(), s.b.address());
+    let sender = tokio::spawn(async move {
+        for i in 0u32..100 {
+            app.send_message(to, i.to_le_bytes().repeat(100))
+                .await
+                .unwrap();
+        }
+    });
+    sleep(Duration::from_secs(2)).await;
+    assert!(
+        s.a.stats().await.unwrap().link_frames_dropped > dropped,
+        "frames of the messages dropped too"
+    );
+    s.proxy.frozen.store(false, Ordering::SeqCst);
+    let mut got = Vec::new();
+    let end = Instant::now() + Duration::from_secs(60);
+    while got.len() < 100 {
+        match timeout_at(end, s.b_events.next()).await {
+            Ok(Some(ContextEvent::Message { data, .. })) => got.push(data),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    sender.await.unwrap();
+    assert_eq!(
+        got,
+        (0u32..100)
+            .map(|i| i.to_le_bytes().repeat(100))
+            .collect::<Vec<_>>(),
+        "every message, in order"
+    );
+    drop((s.c, s.c_events, s.a_events));
+}
