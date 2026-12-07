@@ -459,7 +459,7 @@ fn a_link_that_cannot_take_the_register_is_not_a_registration() {
         .position(|e| matches!(e, Ev::RelayUnavailable(_)))
         .expect("told the link was lost");
     assert!(
-        !events[..lost].iter().any(|e| *e == Ev::RelayAvailable),
+        !events[..lost].contains(&Ev::RelayAvailable),
         "never told available on the link that refused the register: {events:?}"
     );
     world.run_for(5_000);
