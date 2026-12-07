@@ -6,25 +6,25 @@
 # diff, so the growth is seen in review.
 
 ["thumbv7em-none-eabihf"]
-flash = 103828
-ram = 97000
+flash = 103940
+ram = 97040
 
 ["riscv32imc-unknown-none-elf"]
-flash = 133904
-ram = 97000
+flash = 134276
+ram = 97040
 
 ["reference-embassy/thumbv7em-none-eabihf"]
-flash = 135300
-ram = 51164
+flash = 135660
+ram = 52964
 
 ["reference-embassy/riscv32imc-unknown-none-elf"]
-flash = 175024
-ram = 51156
+flash = 175176
+ram = 52956
 
 ["reference-stream/thumbv7em-none-eabihf"]
-flash = 154704
-ram = 76956
+flash = 155316
+ram = 78756
 
 ["reference-stream/riscv32imc-unknown-none-elf"]
-flash = 200072
-ram = 76956
+flash = 200492
+ram = 78756

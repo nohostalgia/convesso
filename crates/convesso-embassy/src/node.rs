@@ -261,6 +261,9 @@ pub struct Stats {
     pub keepalives_sent: u32,
     /// Datagrams dropped for a context whose events had no room.
     pub datagrams_dropped: u32,
+    /// Frames for the relay link dropped because it had no room for them:
+    /// what a congested network would have lost (`DESIGN.md §5`).
+    pub link_frames_dropped: u32,
 }
 
 impl Stats {
@@ -271,6 +274,7 @@ impl Stats {
         link_frames_sent: 0,
         keepalives_sent: 0,
         datagrams_dropped: 0,
+        link_frames_dropped: 0,
     };
 
     fn count(&mut self, sent: Result<(), crate::socket::SocketError>) {
@@ -483,6 +487,10 @@ impl<'d, M: RawMutex, T: Tables> Inner<'d, M, T> {
 struct LinkOut {
     bytes: [u8; MAX_FRAME + 2],
     len: usize,
+    /// The runner could not take the frame: what waits for the link has no
+    /// room, the link taking no bytes. An application's send then drops its
+    /// frame rather than wait (`DESIGN.md §5`).
+    blocked: bool,
 }
 
 /// What the runner reads into, its own for its life: kept in the slot, so
@@ -491,6 +499,94 @@ struct RunnerBuffers {
     rx: [u8; OUT_LEN],
     link_rx: [u8; 512],
     deframer: Deframer,
+    /// What waits for the link: one frame, and control frames beyond it.
+    link_tx: LinkTx,
+}
+
+/// The room kept beyond one frame for control frames (a keep-alive, a
+/// register): a link that cannot take even these is stuck, and is closed.
+const LINK_CONTROL_RESERVE: usize = 256;
+
+/// The frames waiting for the link, whole and in order: at most one data
+/// frame, so that the runner never waits for the link and a board holds
+/// little for it (`DESIGN.md §5`). A frame that does not fit is dropped, as a
+/// congested network would drop it; a frame begun is finished first.
+struct LinkTx {
+    bytes: [u8; MAX_FRAME + 2 + LINK_CONTROL_RESERVE],
+    /// The bytes held, and how many of them the link took.
+    len: usize,
+    at: usize,
+}
+
+/// What became of a frame offered to the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    Taken,
+    /// A data frame with no room, dropped.
+    Dropped,
+    /// A control frame with no room even in the reserve: the link must close.
+    NoRoom,
+}
+
+impl LinkTx {
+    const EMPTY: Self = Self {
+        bytes: [0; MAX_FRAME + 2 + LINK_CONTROL_RESERVE],
+        len: 0,
+        at: 0,
+    };
+
+    /// Takes `head` then `tail` as one frame, whole, if it fits: within one
+    /// frame's bytes for data, within the reserve beyond it for `control`.
+    fn push(&mut self, head: &[u8], tail: &[u8], control: bool) -> Queued {
+        let need = head.len() + tail.len();
+        let bound = if control {
+            self.bytes.len()
+        } else {
+            MAX_FRAME + 2
+        };
+        if self.len + need > bound {
+            return if control {
+                Queued::NoRoom
+            } else {
+                Queued::Dropped
+            };
+        }
+        let start = self.len;
+        let Some(first) = self.bytes.get_mut(start..start + head.len()) else {
+            return Queued::Dropped;
+        };
+        first.copy_from_slice(head);
+        let Some(rest) = self.bytes.get_mut(start + head.len()..start + need) else {
+            return Queued::Dropped;
+        };
+        rest.copy_from_slice(tail);
+        self.len += need;
+        Queued::Taken
+    }
+
+    /// Whether bytes wait for the link.
+    const fn pending(&self) -> bool {
+        self.at < self.len
+    }
+
+    /// The bytes the link is to take next.
+    fn head(&self) -> &[u8] {
+        self.bytes.get(self.at..self.len).unwrap_or_default()
+    }
+
+    /// The link took `written` bytes.
+    fn advance(&mut self, written: usize) {
+        self.at = (self.at + written).min(self.len);
+        if self.at == self.len {
+            self.clear();
+        }
+    }
+
+    /// Nothing held: the link closed, or everything went.
+    fn clear(&mut self) {
+        self.len = 0;
+        self.at = 0;
+    }
 }
 
 /// The node's state, which the runner, the handles and the events share:
@@ -521,12 +617,14 @@ pub struct Slot<'d, M: RawMutex, T: Tables> {
     link_out: Mutex<M, LinkOut>,
     runner: Mutex<M, RunnerBuffers>,
     /// A handle asks the runner to look again.
+    /// The runner took the application's frame for the link, or found it
+    /// could not: a send waiting for `link_out` looks again.
+    link_room: Signal<M, ()>,
     wake: Signal<M, ()>,
     /// An event of the node's was queued.
     events_ready: Signal<M, ()>,
     /// The application read an event: room, perhaps, for a message.
     events_room: Signal<M, ()>,
-    link_room: Signal<M, ()>,
 }
 
 impl<M: RawMutex, T: Tables> Default for Slot<'_, M, T> {
@@ -566,16 +664,18 @@ impl<'d, M: RawMutex, T: Tables> Slot<'d, M, T> {
         link_out: Mutex::new(LinkOut {
             bytes: [0; MAX_FRAME + 2],
             len: 0,
+            blocked: false,
         }),
         runner: Mutex::new(RunnerBuffers {
             rx: [0; OUT_LEN],
             link_rx: [0; 512],
             deframer: Deframer::EMPTY,
+            link_tx: LinkTx::EMPTY,
         }),
+        link_room: Signal::new(),
         wake: Signal::new(),
         events_ready: Signal::new(),
         events_room: Signal::new(),
-        link_room: Signal::new(),
     };
 }
 
@@ -602,12 +702,26 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> core::ops::Deref for Shared<'d, M
 }
 
 /// How a packet the core output goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Plan {
     Udp(SocketAddr),
     Tcp,
+    /// A control frame on the link: the register (`RelayPath::TcpControl`).
+    TcpControl,
     UdpAndTcp(SocketAddr),
     KeepAlive,
     Nothing,
+}
+
+/// Frames `packet` in `link_out` for the runner, unless a frame waits there
+/// still: the application never waits for the link, and the packet is
+/// dropped and counted, as a congested network would drop it.
+fn frame_for_link(link_out: &mut LinkOut, packet: &[u8], stats: &mut Stats) {
+    if link_out.len != 0 {
+        stats.link_frames_dropped += 1;
+        return;
+    }
+    link_out.len = framing::frame(packet, &mut link_out.bytes).unwrap_or(0);
 }
 
 fn plan(relay: Option<&RelayLocation>, last_from: Option<SocketAddr>, to: To) -> Plan {
@@ -621,7 +735,8 @@ fn plan(relay: Option<&RelayLocation>, last_from: Option<SocketAddr>, to: To) ->
             (RelayPath::Udp, Some(relay)) => Plan::Udp(relay.primary),
             (RelayPath::UdpOther, Some(relay)) => relay.other.map_or(Plan::Nothing, Plan::Udp),
             (RelayPath::Both, Some(relay)) => Plan::UdpAndTcp(relay.primary),
-            (RelayPath::Tcp | RelayPath::TcpControl, _) => Plan::Tcp,
+            (RelayPath::Tcp, _) => Plan::Tcp,
+            (RelayPath::TcpControl, _) => Plan::TcpControl,
             (_, None) => Plan::Nothing,
         },
         To::RelayKeepAlive => Plan::KeepAlive,
@@ -1290,10 +1405,10 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
                         inner
                             .stats
                             .count(self.shared.datagrams.send_to(packet, at).await);
-                        link_out.len = framing::frame(packet, &mut link_out.bytes).unwrap_or(0);
+                        frame_for_link(&mut link_out, packet, &mut inner.stats);
                     }
-                    Plan::Tcp => {
-                        link_out.len = framing::frame(packet, &mut link_out.bytes).unwrap_or(0);
+                    Plan::Tcp | Plan::TcpControl => {
+                        frame_for_link(&mut link_out, packet, &mut inner.stats);
                     }
                     Plan::KeepAlive | Plan::Nothing => {}
                 }
@@ -1313,14 +1428,17 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
         Ok(())
     }
 
-    /// The link's outgoing slot, once it is free.
+    /// The link's outgoing slot: free, or holding a frame the runner could not
+    /// take, the link being stuck. It waits for the runner's turn, which
+    /// takes the frame without waiting for the link, never for the link.
     async fn link_out(&self) -> MutexGuard<'d, M, LinkOut> {
         loop {
             let link_out = self.shared.slot.link_out.lock().await;
-            if link_out.len == 0 {
+            if link_out.len == 0 || link_out.blocked {
                 return link_out;
             }
             drop(link_out);
+            self.shared.wake.signal(());
             self.shared.link_room.wait().await;
         }
     }
@@ -1344,8 +1462,8 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
                         .stats
                         .count(self.shared.datagrams.send_to(packet, at).await);
                 }
-                Plan::Tcp => {
-                    link_out.len = framing::frame(packet, &mut link_out.bytes).unwrap_or(0);
+                Plan::Tcp | Plan::TcpControl => {
+                    frame_for_link(&mut link_out, packet, &mut inner.stats);
                 }
                 Plan::KeepAlive | Plan::Nothing => {}
             }
@@ -1516,6 +1634,8 @@ pub struct Runner<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Inter
 /// What woke the runner.
 enum Woken {
     Datagram(Result<(usize, SocketAddr), crate::socket::SocketError>),
+    /// The link took bytes of what waited for it.
+    LinkWrote(usize),
     Connected(Result<(), crate::socket::SocketError>),
     LinkRead(usize),
     LinkFailed,
@@ -1543,6 +1663,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 Woken::Datagram(Err(_)) | Woken::Deadline | Woken::Signal => {}
                 Woken::Connected(result) => self.connected(result).await,
                 Woken::LinkRead(len) => self.link_pending = (0, len),
+                Woken::LinkWrote(written) => self.buffers.link_tx.advance(written),
                 Woken::LinkFailed => self.link_gone().await,
             }
         }
@@ -1568,7 +1689,12 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
             buffers,
             ..
         } = self;
-        let RunnerBuffers { rx, link_rx, .. } = &mut **buffers;
+        let RunnerBuffers {
+            rx,
+            link_rx,
+            link_tx,
+            ..
+        } = &mut **buffers;
         let datagrams = shared.datagrams;
         let recv = datagrams.recv_from(rx);
         let link_op = async {
@@ -1576,6 +1702,15 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 (LinkState::Connecting, Some(relay)) => {
                     Woken::Connected(link.connect(relay.primary).await)
                 }
+                // A frame waits: the link writes it, and reads once it is
+                // gone. A `Streams` reads and writes through one `&mut`, so
+                // only the link's reads pause; the socket, the deadlines and
+                // the signals go on, and a write dropped took nothing.
+                (LinkState::Open, _) if link_tx.pending() => match link.write(link_tx.head()).await
+                {
+                    Ok(0) | Err(_) => Woken::LinkFailed,
+                    Ok(written) => Woken::LinkWrote(written),
+                },
                 (LinkState::Open, _) if link_idle => match link.read(link_rx).await {
                     Ok(0) | Err(_) => Woken::LinkFailed,
                     Ok(len) => Woken::LinkRead(len),
@@ -1607,7 +1742,8 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         let is_relay = inner
             .relay
             .is_some_and(|relay| relay.primary == from || relay.other == Some(from));
-        let packet = self.buffers.rx.get_mut(..len).unwrap_or_default();
+        let RunnerBuffers { rx, link_tx, .. } = &mut *self.buffers;
+        let packet = rx.get_mut(..len).unwrap_or_default();
         let output = if is_relay {
             with_policies!(inner, handle_relay_packet(packet, Link::Udp, now()))
         } else {
@@ -1625,6 +1761,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
             self.shared,
             &mut self.link,
             &mut self.link_state,
+            link_tx,
             inner,
             output,
         )
@@ -1636,13 +1773,14 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         shared: Shared<'d, M, T, D>,
         link: &mut L,
         link_state: &mut LinkState,
+        link_tx: &mut LinkTx,
         inner: &mut Inner<'d, M, T>,
         output: Output<'_>,
     ) {
         match output {
             Output::Transmit { to, len } => {
                 let plan = plan(inner.relay.as_ref(), inner.last_from.get(), to);
-                Self::carry(shared, link, link_state, inner, plan, len).await;
+                Self::carry(shared, link, link_state, link_tx, inner, plan, len).await;
             }
             #[cfg(feature = "stream")]
             Output::Event(convesso_core::endpoint::Event::Frame {
@@ -1687,6 +1825,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         shared: Shared<'d, M, T, D>,
         link: &mut L,
         link_state: &mut LinkState,
+        link_tx: &mut LinkTx,
         inner: &mut Inner<'d, M, T>,
         plan: Plan,
         len: usize,
@@ -1701,29 +1840,37 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 .stats
                 .count(shared.datagrams.send_to(packet, at).await);
         }
-        let bytes_ok = match plan {
-            Plan::Tcp | Plan::UdpAndTcp(_) if *link_state == LinkState::Open => {
-                match framing::prefix(packet) {
-                    Some(prefix) => {
+        let queued = match plan {
+            Plan::Tcp | Plan::TcpControl | Plan::UdpAndTcp(_) if *link_state == LinkState::Open => {
+                framing::prefix(packet).map(|prefix| {
+                    let queued = link_tx.push(&prefix, packet, plan == Plan::TcpControl);
+                    if queued == Queued::Taken {
                         inner.stats.link_frames_sent += 1;
-                        // The frame's prefix, then the packet from where it
-                        // lies: one stream, and no copy of it on the stack.
-                        link.write_all(&prefix).await.is_ok()
-                            && link.write_all(packet).await.is_ok()
                     }
-                    None => true,
-                }
+                    queued
+                })
             }
             Plan::KeepAlive if *link_state == LinkState::Open => {
-                inner.stats.keepalives_sent += 1;
-                link.write_all(&KEEPALIVE).await.is_ok()
+                let queued = link_tx.push(&[], &KEEPALIVE, true);
+                if queued == Queued::Taken {
+                    inner.stats.keepalives_sent += 1;
+                }
+                Some(queued)
             }
-            _ => true,
+            _ => None,
         };
-        if !bytes_ok {
-            link.close();
-            *link_state = LinkState::Closed;
-            inner.endpoint.relay_link_closed(now());
+        match queued {
+            Some(Queued::Dropped) => inner.stats.link_frames_dropped += 1,
+            Some(Queued::NoRoom) => {
+                // A link that cannot take a control frame is stuck: closed,
+                // as the relay closes one that cannot take its answers.
+                inner.stats.link_frames_dropped += 1;
+                link.close();
+                link_tx.clear();
+                *link_state = LinkState::Closed;
+                inner.endpoint.relay_link_closed(now());
+            }
+            _ => {}
         }
     }
 
@@ -1834,6 +1981,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                     self.shared,
                     &mut self.link,
                     &mut self.link_state,
+                    &mut self.buffers.link_tx,
                     inner,
                     plan,
                     len,
@@ -1856,6 +2004,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                         self.shared,
                         &mut self.link,
                         &mut self.link_state,
+                        &mut self.buffers.link_tx,
                         inner,
                         plan,
                         len,
@@ -1890,6 +2039,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         if opened {
             self.link_state = LinkState::Open;
             self.buffers.deframer.reset();
+            self.buffers.link_tx.clear();
             self.link_pending = (0, 0);
             inner.endpoint.relay_link_opened(now());
         } else {
@@ -1904,6 +2054,12 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         self.link.close();
         self.link_state = LinkState::Closed;
         self.link_pending = (0, 0);
+        self.buffers.link_tx.clear();
+        let mut link_out = self.shared.link_out.lock().await;
+        link_out.len = 0;
+        link_out.blocked = false;
+        drop(link_out);
+        self.shared.link_room.signal(());
         self.shared
             .inner
             .lock()
@@ -1920,6 +2076,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 rx,
                 link_rx,
                 deframer,
+                link_tx,
             } = &mut *self.buffers;
             let (used, result) = deframer.feed(link_rx.get(start..end).unwrap_or_default());
             self.link_pending.0 = start + used;
@@ -1951,6 +2108,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                         self.shared,
                         &mut self.link,
                         &mut self.link_state,
+                        link_tx,
                         inner,
                         output,
                     )
@@ -1960,26 +2118,31 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         }
     }
 
-    /// Writes what the application framed for the link.
+    /// Moves what the application framed for the link to what waits for it,
+    /// when there is room; a frame for a link that is gone is dropped. The
+    /// lock is held for a copy, never across a write.
     async fn flush_link_out(&mut self) {
         let mut link_out = self.shared.link_out.lock().await;
         if link_out.len == 0 {
+            link_out.blocked = false;
             return;
         }
-        let ok = self.link_state == LinkState::Open
-            && self
-                .link
-                .write_all(link_out.bytes.get(..link_out.len).unwrap_or_default())
-                .await
-                .is_ok();
-        link_out.len = 0;
+        let taken = if self.link_state == LinkState::Open {
+            let frame = link_out.bytes.get(..link_out.len).unwrap_or_default();
+            self.buffers.link_tx.push(frame, &[], false) == Queued::Taken
+        } else {
+            // A frame for a link that is gone: dropped.
+            link_out.len = 0;
+            false
+        };
+        if taken {
+            link_out.len = 0;
+        }
+        link_out.blocked = link_out.len != 0;
         drop(link_out);
         self.shared.link_room.signal(());
-        if ok {
+        if taken {
             self.shared.inner.lock().await.stats.link_frames_sent += 1;
-        }
-        if !ok && self.link_state == LinkState::Open {
-            self.link_gone().await;
         }
     }
 

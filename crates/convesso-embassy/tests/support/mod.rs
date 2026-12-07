@@ -51,6 +51,10 @@ struct State {
     refused: HashSet<SocketAddr>,
     /// Stream connections attempted.
     connects: usize,
+    /// Sources whose stream writes take nothing, as a link whose peer stopped
+    /// reading, and the writers waiting.
+    stalled: HashSet<IpAddr>,
+    stalled_writers: Vec<Waker>,
     next_port: u16,
 }
 
@@ -112,6 +116,19 @@ impl Net {
     /// Stream connections attempted so far.
     pub fn connects(&self) -> usize {
         self.0.borrow().connects
+    }
+
+    /// Makes every stream write from `ip` wait, taking nothing, or go on.
+    pub fn stall_writes_from(&self, ip: IpAddr, stalled: bool) {
+        let mut state = self.0.borrow_mut();
+        if stalled {
+            state.stalled.insert(ip);
+        } else {
+            state.stalled.remove(&ip);
+            for waker in state.stalled_writers.drain(..) {
+                waker.wake();
+            }
+        }
     }
 
     /// Makes every send from `ip` fail, or stop failing.
@@ -314,6 +331,19 @@ impl embedded_io_async::Read for MemStream {
 
 impl embedded_io_async::Write for MemStream {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, MemError> {
+        // A stalled link takes nothing until it goes on: dropped meanwhile,
+        // the write took nothing, as the `Streams` contract asks.
+        let (net, ip) = (self.net.clone(), self.ip);
+        poll_fn(|cx| {
+            let mut state = net.0.borrow_mut();
+            if state.stalled.contains(&ip) {
+                state.stalled_writers.push(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
         let pipe = self.pipe.as_ref().ok_or(MemError)?;
         let mut pipe = pipe.borrow_mut();
         if pipe.closed {
