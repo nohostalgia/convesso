@@ -3020,7 +3020,7 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             Owned::Transmit { to, len } => {
                 // A packet for the relay over UDP, with no address for it: the
                 // relay's host is resolved again, once this one is gone.
-                let resolve = matches!(to, To::Relay(path) if !matches!(path, RelayPath::Tcp))
+                let resolve = matches!(to, To::Relay(path) if !matches!(path, RelayPath::Tcp | RelayPath::TcpControl))
                     && self.relay_udp.is_none();
                 let Some(packet) = self.out.get(..len) else {
                     return;
@@ -3045,14 +3045,17 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                             // Dropped without an address in the other family:
                             // it is a keep-alive, carrying nothing.
                             RelayPath::UdpOther => self.relay_other,
-                            RelayPath::Tcp => None,
+                            RelayPath::Tcp | RelayPath::TcpControl => None,
                         };
                         if let Some(relay) = udp {
                             self.stats.core_udp_outputs += 1;
                             send_udp(&self.udp, self.dual_stack, &mut self.stats, packet, relay)
                                 .await;
                         }
-                        if matches!(path, RelayPath::Tcp | RelayPath::Both) {
+                        if matches!(
+                            path,
+                            RelayPath::Tcp | RelayPath::TcpControl | RelayPath::Both
+                        ) {
                             self.stats.core_link_outputs += 1;
                             let mut framed = vec![0u8; packet.len() + 2];
                             if let Some(n) = framing::frame(packet, &mut framed) {

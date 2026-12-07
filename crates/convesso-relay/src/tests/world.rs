@@ -333,6 +333,9 @@ pub(crate) struct Client {
     /// This client's link silently drops everything, both ways, without a
     /// close reaching either end.
     pub(crate) link_blackhole: bool,
+    /// The driver cannot take the next control frame on the link: it closes
+    /// the link instead, and reports it closed, once.
+    pub(crate) refuse_control: bool,
     /// Every UDP datagram and direct packet to this client is lost, as on a
     /// radio out of reach; its TCP link, whose bytes stay in order, is not.
     pub(crate) deaf: bool,
@@ -557,6 +560,7 @@ impl<P: Policy> World<P> {
                 tcp_refused: false,
                 tcp_hangs: false,
                 link_blackhole: false,
+                refuse_control: false,
                 deaf: false,
                 handshakes_ignored: false,
                 first_contacts_delayed: 0,
@@ -1133,6 +1137,17 @@ impl<P: Policy> World<P> {
     }
 
     fn client_to_relay(&mut self, i: usize, path: RelayPath, packet: Vec<u8>) {
+        if path == RelayPath::TcpControl && self.clients[i].refuse_control {
+            // As a driver whose room for control frames is full: the link is
+            // closed, and reported closed, instead of the frame dropped.
+            self.clients[i].refuse_control = false;
+            if let Some(link) = self.clients[i].link.take() {
+                self.relay.link_closed(link);
+                let now = self.instant();
+                self.clients[i].endpoint.relay_link_closed(now);
+            }
+            return;
+        }
         let client = &mut self.clients[i];
         let first_contact = crate::is_first_contact(&packet);
         if client.handshakes_ignored && first_contact {
@@ -1179,7 +1194,10 @@ impl<P: Policy> World<P> {
             }
         }
         let client = &mut self.clients[i];
-        if matches!(path, RelayPath::Tcp | RelayPath::Both) {
+        if matches!(
+            path,
+            RelayPath::Tcp | RelayPath::TcpControl | RelayPath::Both
+        ) {
             client.sent.tcp += 1;
             client.sent.tcp_bytes += packet.len();
             client.tcp_log.push(packet.clone());

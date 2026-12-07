@@ -442,6 +442,34 @@ fn a_client_is_told_when_it_is_registered() {
     );
 }
 
+/// Scenario: a link that cannot take the register is not a registration.
+/// The driver closes the first link rather than take the register: the
+/// application is never told the relay is available on it, and the next link
+/// registers.
+#[test]
+fn a_link_that_cannot_take_the_register_is_not_a_registration() {
+    let mut world = World::new(Open, Config::default(), 1);
+    world.clients[0].refuse_control = true;
+    let first = world.open_link(0);
+    world.run_for(500);
+    assert_ne!(world.clients[0].link, Some(first), "the first link closed");
+    let events = world.clients[0].events.clone();
+    let lost = events
+        .iter()
+        .position(|e| matches!(e, Ev::RelayUnavailable(_)))
+        .expect("told the link was lost");
+    assert!(
+        !events[..lost].iter().any(|e| *e == Ev::RelayAvailable),
+        "never told available on the link that refused the register: {events:?}"
+    );
+    world.run_for(5_000);
+    assert!(world.clients[0].link.is_some(), "a new link");
+    assert!(
+        world.clients[0].events[lost..].contains(&Ev::RelayAvailable),
+        "registered on the next link"
+    );
+}
+
 /// Scenario: a refused client is told once per attempt, with the relay's
 /// code, and is never told the relay is available.
 #[test]

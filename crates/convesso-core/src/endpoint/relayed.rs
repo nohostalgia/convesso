@@ -125,6 +125,12 @@ pub enum RelayPath {
     Udp,
     /// A frame on the TCP link.
     Tcp,
+    /// A frame on the TCP link that the client needs there to stay
+    /// reachable: its register. A driver keeps room for it beyond what it
+    /// holds for other frames, and closes the link rather than drop it
+    /// (`PROTOCOL.md §6`), so that the client is never taken for registered
+    /// on a link that did not take its register.
+    TcpControl,
     /// Both, as the same bytes: the relay keeps the first that arrives.
     Both,
     /// A UDP datagram to the relay's address in the family the endpoint does
@@ -1681,7 +1687,7 @@ impl<C: Config> Endpoint<C> {
     pub(super) fn note_sent(&mut self, to: To, now: Instant) {
         if let Some(relay) = self.relay.as_mut() {
             match to {
-                To::Relay(RelayPath::Tcp | RelayPath::Both) => {
+                To::Relay(RelayPath::Tcp | RelayPath::TcpControl | RelayPath::Both) => {
                     relay.last_tcp_sent = now;
                     relay.sent_since_heard = true;
                 }
@@ -2091,11 +2097,14 @@ impl<C: Config> Endpoint<C> {
                 };
                 let len = relay::encode(&frame, out.get_mut(DATA_AT..)?).ok()?;
                 let (to, len) = self
-                    .send_relay_frame(len, Some(RelayPath::Tcp), now, policy, entropy, out)
+                    .send_relay_frame(len, Some(RelayPath::TcpControl), now, policy, entropy, out)
                     .ok()
                     .flatten()?;
                 self.note_sent(to, now);
-                // Registered: peers reach this endpoint through the relay.
+                // Registered: peers reach this endpoint through the relay. A
+                // driver that cannot take the register closes the link and
+                // reports it before polling again, which takes this back
+                // (`link_gone`), the application told the link was lost.
                 let mut tell = false;
                 if let Some(relay) = self.relay.as_mut() {
                     relay.registered = true;

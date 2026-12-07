@@ -621,7 +621,7 @@ fn plan(relay: Option<&RelayLocation>, last_from: Option<SocketAddr>, to: To) ->
             (RelayPath::Udp, Some(relay)) => Plan::Udp(relay.primary),
             (RelayPath::UdpOther, Some(relay)) => relay.other.map_or(Plan::Nothing, Plan::Udp),
             (RelayPath::Both, Some(relay)) => Plan::UdpAndTcp(relay.primary),
-            (RelayPath::Tcp, _) => Plan::Tcp,
+            (RelayPath::Tcp | RelayPath::TcpControl, _) => Plan::Tcp,
             (_, None) => Plan::Nothing,
         },
         To::RelayKeepAlive => Plan::KeepAlive,
