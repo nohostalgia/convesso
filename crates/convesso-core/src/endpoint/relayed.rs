@@ -47,6 +47,7 @@ use super::{
 use crate::dos::SourceKey;
 use crate::handshake::messages::is_first_contact_type;
 use crate::handshake::{Access, Decision, FIRST_CONTACT_LEN, Index, Psk, ResponderError};
+use crate::pq::BoundPq;
 use crate::relay::{self, Frame, Link, MAX_CARRIED, ROUTED_HEADER_LEN, frame_type};
 use crate::storage::{Config, Maybe, Table};
 use crate::transport::{self, DATA_AT, OVERHEAD, TAG_LEN, inner};
@@ -650,7 +651,12 @@ pub(super) struct RelayAware<'p, P> {
 impl<P: Admission> Admission for RelayAware<'_, P> {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
         if self.pinned && context == relay::CONTEXT {
-            Decision::Accept { psk: None }
+            // The pinned relay names no static KEM key yet: unauthenticated,
+            // explicitly.
+            Decision::Accept {
+                psk: None,
+                pq: BoundPq::EphemeralUnauthenticated,
+            }
         } else {
             self.inner.admit(peer, context)
         }
@@ -661,6 +667,16 @@ impl<P: Admission> Admission for RelayAware<'_, P> {
             None
         } else {
             self.inner.psk(peer, context)
+        }
+    }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
+        if self.pinned && context == relay::CONTEXT {
+            // The pinned relay names no static KEM key yet: unauthenticated,
+            // explicitly.
+            BoundPq::EphemeralUnauthenticated
+        } else {
+            self.inner.pq(peer, context)
         }
     }
 }
@@ -775,7 +791,10 @@ impl<C: Config> Endpoint<C> {
         // The relay context first: the one step that can be refused.
         match relay {
             Some(address) => {
-                let access = Access::Bound(address.peer_id());
+                let access = Access::Bound {
+                    peer: address.peer_id(),
+                    pq: BoundPq::EphemeralUnauthenticated,
+                };
                 if self.responder.serves(&context) {
                     self.responder.set_access(&context, access)?;
                 } else {
@@ -1174,14 +1193,12 @@ impl<C: Config> Endpoint<C> {
             entropy,
             out,
         ) {
-            Output::Event(
-                Event::Datagram {
-                    peer,
-                    context,
-                    data,
-                    ..
-                },
-            ) if (peer, context) == relay_key => Step::Frame {
+            Output::Event(Event::Datagram {
+                peer,
+                context,
+                data,
+                ..
+            }) if (peer, context) == relay_key => Step::Frame {
                 at: offset(base, data),
                 len: data.len(),
             },
@@ -1918,6 +1935,7 @@ impl<C: Config> Endpoint<C> {
                 }
                 Poll::OpenRelayLink => return Poll::OpenRelayLink,
                 Poll::CloseRelayLink => return Poll::CloseRelayLink,
+                Poll::Kem(request) => return Poll::Kem(request),
                 Poll::Wait(at) => return Poll::Wait(at),
                 Poll::Idle => return Poll::Idle,
             }
@@ -2172,14 +2190,12 @@ impl Event<'_> {
                 path,
             },
             // These borrow a packet; the caller handles them before.
-            Event::Datagram { .. } | Event::Frame { .. } => {
-                Event::RelayUnavailable {
-                    error: RelayError::Closed {
-                        code: 0,
-                        by_relay: false,
-                    },
-                }
-            }
+            Event::Datagram { .. } | Event::Frame { .. } => Event::RelayUnavailable {
+                error: RelayError::Closed {
+                    code: 0,
+                    by_relay: false,
+                },
+            },
         }
     }
 }

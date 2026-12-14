@@ -37,11 +37,12 @@ use convesso_core::handshake::{
     Admission, Decision, Entropy, RefusalCode, ResponderError, messages::is_first_contact_type,
 };
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::framing::{self, Deframed, Deframer, PREAMBLE};
 use convesso_core::relay::{self, Frame, Link};
-use convesso_core::wire::VERSION_BYTE;
 use convesso_core::storage::Server;
 use convesso_core::time::Instant;
+use convesso_core::wire::VERSION_BYTE;
 
 mod asked;
 use asked::Asked;
@@ -499,7 +500,12 @@ impl<P: Policy> Admission for Admitting<'_, P> {
                         client.seen = self.now;
                     })
                     .or_insert_with(|| Client::new(*peer, limits, self.config, self.now));
-                Decision::Accept { psk: None }
+                // Clients name no static KEM key to the relay yet:
+                // unauthenticated, explicitly.
+                Decision::Accept {
+                    psk: None,
+                    pq: BoundPq::EphemeralUnauthenticated,
+                }
             }
         }
     }

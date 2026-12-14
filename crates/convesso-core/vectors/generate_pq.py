@@ -518,14 +518,15 @@ def aead_seal_header(key, counter, header, plaintext):
 
 def transcript_hash(noise_hash, index_i, index_r, objects, static_hashes):
     """D3: the Noise handshake hash, which carries the prologue (version, kind, context); the
-    indices; the ephemeral key and the ciphertexts in canonical order of kind; and the
-    pq_key_hash of every static key encapsulated to, the responder's first. The static keys
-    themselves (0x02, 0x82) are only carried: whether a key came from a cache or in a packet
-    never changes T, and their hashes commit to them."""
+    indices; the ephemeral key and the ciphertexts in canonical order of kind, each as its kind
+    and its BLAKE2s-256, so that a side reduces each object to 32 bytes as it arrives, in any
+    order; and the pq_key_hash of every static key encapsulated to, the responder's first. The
+    static keys themselves (0x02, 0x82) are only carried: whether a key came from a cache or in
+    a packet never changes T, and their hashes commit to them."""
     data = TRANSCRIPT_LABEL + noise_hash + struct.pack("<QQ", index_i, index_r)
     for kind in TRANSCRIPT_KINDS:
         if kind in objects:
-            data += bytes([kind]) + objects[kind]
+            data += bytes([kind]) + blake2s(objects[kind])
     for hashed in static_hashes:
         data += hashed
     return blake2s(data)
@@ -640,6 +641,12 @@ def upgrade(case, ids):
         "channel_binding": blake2s(BINDING_LABEL + transcript).hex(),
         "first_session_packet": first.hex(),
         "static_hashes": [hh.hex() for hh in statics],
+        # What each KEM operation gives, for a test KEM that answers from the vector.
+        "shared_secrets": {
+            "ephemeral": ss_eph.hex(),
+            **({"to_responder_static": ss_r.hex()} if case["static_r"] else {}),
+            **({"to_initiator_static": ss_i.hex()} if case["static_i"] else {}),
+        },
     })
     if case.get("resumption"):
         vector["renewal_psk"] = psk.hex()

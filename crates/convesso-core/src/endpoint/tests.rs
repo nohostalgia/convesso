@@ -20,8 +20,10 @@ use serde_json::Value;
 
 use super::*;
 use crate::handshake::{Decision, Psk, RefusalCode};
+use crate::pq::BoundPq;
 use crate::storage::Mcu;
 use crate::transport::{self, inner};
+use crate::upgrade::toy::ToyKem;
 
 // --- the harness ------------------------------------------------------------------
 
@@ -59,6 +61,8 @@ struct Policy {
     asked: usize,
     /// Peers refused with `REFUSED` whatever `decision` says.
     refuse: Vec<PeerId>,
+    /// How it authenticates every peer's static key.
+    pq: BoundPq,
 }
 
 /// The code `Policy` refuses its `refuse` list with.
@@ -78,6 +82,21 @@ impl Admission for Policy {
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
     }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        self.pq
+    }
+}
+
+/// Polls `endpoint` as a driver does, running at once each KEM operation it
+/// asks for with the toy KEM; every node here has the same static key.
+fn poll_kem<C: Config>(
+    endpoint: &mut Endpoint<C>,
+    now: Instant,
+    policy: &mut impl Admission,
+    entropy: &mut impl Entropy,
+    out: &mut [u8],
+) -> Poll {
+    ToyKem::new([0; SEED_LEN]).poll(endpoint, now, policy, entropy, out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +174,11 @@ impl Node {
         Self {
             endpoint: Endpoint::new(identity(key), &[b"session", b"other"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -257,10 +280,13 @@ impl Net {
         let mut progressed = false;
         loop {
             let mut out = [0u8; 2048];
-            match node
-                .endpoint
-                .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut node.endpoint,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            ) {
                 Poll::Transmit { len, .. } => {
                     node.sent.push(out[..len].to_vec());
                     queue.push_back((a, out[..len].to_vec()));
@@ -273,7 +299,7 @@ impl Net {
                 Poll::OpenRelayLink | Poll::CloseRelayLink => {
                     panic!("no relay is pinned here")
                 }
-                Poll::Wait(_) | Poll::Idle => return progressed,
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => return progressed,
             }
         }
     }
@@ -477,10 +503,18 @@ fn a_receive_only_initiator_connects_with_a_keepalive() {
     net.connected();
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(net.b.events, vec![Ev::Connected(b"session".to_vec())]);
-    // A sent its first contact and its address, which confirms: 154 + 67
-    // bytes.
+    // A sent its first contact, its ephemeral key and its state under the
+    // classical keys, then its address, which confirms.
     let lens: Vec<usize> = net.a.sent.iter().map(Vec::len).collect();
-    assert_eq!(lens, vec![crate::handshake::FIRST_CONTACT_LEN, 67]);
+    assert_eq!(
+        lens,
+        vec![
+            crate::handshake::FIRST_CONTACT_LEN,
+            crate::upgrade::KEY_PACKET_LEN,
+            transport::OVERHEAD + crate::upgrade::STATE_LEN,
+            67
+        ]
+    );
     assert!(
         net.b
             .endpoint
@@ -504,8 +538,8 @@ fn the_address_confirms_and_the_first_datagram_follows() {
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(
         net.a.sent.len(),
-        3,
-        "first contact, the address, then the datagram"
+        5,
+        "first contact, the upgrade's key and state, the address, then the datagram"
     );
 }
 
@@ -748,7 +782,20 @@ fn receiving_never_starts_a_handshake() {
         net.a_sends(b"x").unwrap();
     }
     assert_eq!(net.b.first_contacts_sent(), 0);
-    assert_eq!(net.b.sent.iter().filter(|p| p[1] == 0x04).count(), 0);
+    // B's transport packets are its answers in each upgrade and its
+    // confirmation, a keepalive under the session keys: nothing else.
+    let upgrade = [
+        crate::upgrade::CIPHERTEXT_PACKET_LEN,
+        transport::OVERHEAD + crate::upgrade::STATE_LEN,
+        transport::OVERHEAD,
+    ];
+    assert!(
+        net.b
+            .sent
+            .iter()
+            .filter(|p| p[1] == transport::TYPE_TRANSPORT)
+            .all(|p| upgrade.contains(&p.len()))
+    );
 }
 
 /// Scenario: keys past 180 s are not used.
@@ -1482,10 +1529,13 @@ fn an_idle_month_sends_nothing() {
             let now = net.t();
             let node = if a { &mut net.a } else { &mut net.b };
             let mut out = [0u8; 2048];
-            match node
-                .endpoint
-                .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut node.endpoint,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            ) {
                 Poll::Wait(at) => next = Some(next.map_or(at, |n: Instant| n.min(at))),
                 Poll::Idle => {}
                 other => panic!("nothing is due at rest, got {other:?}"),
@@ -1510,7 +1560,8 @@ fn an_idle_month_sends_nothing() {
     for node in [&mut net.a, &mut net.b] {
         let mut out = [0u8; 2048];
         assert_eq!(
-            node.endpoint.poll(
+            poll_kem(
+                &mut node.endpoint,
                 Instant::from_millis(month),
                 &mut node.policy,
                 &mut node.entropy,
@@ -2258,7 +2309,13 @@ fn the_relay_context_and_a_duplicate_are_refused() {
         Err(ResponderError::RelayContext)
     );
     assert_eq!(
-        endpoint.serve(b"session", Access::Bound(identity(1).peer_id())),
+        endpoint.serve(
+            b"session",
+            Access::Bound {
+                peer: identity(1).peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated
+            }
+        ),
         Err(ResponderError::AlreadyServed)
     );
     assert_eq!(endpoint.contexts_served(), 1);
@@ -2323,7 +2380,11 @@ fn fifty_contexts_on_the_server_profile() {
         .set_hints(identity(0).peer_id(), &[&server_source], now)
         .unwrap();
     let mut policy = Policy {
-        decision: Decision::Accept { psk: None },
+        pq: BoundPq::EphemeralUnauthenticated,
+        decision: Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        },
         asked: 0,
         refuse: Vec::new(),
     };
@@ -2438,10 +2499,13 @@ impl Mesh {
                 loop {
                     let mut out = [0u8; 2048];
                     let node = &mut self.nodes[i];
-                    match node
-                        .endpoint
-                        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-                    {
+                    match poll_kem(
+                        &mut node.endpoint,
+                        now,
+                        &mut node.policy,
+                        &mut node.entropy,
+                        &mut out,
+                    ) {
                         Poll::Transmit {
                             to: To::Direct(to),
                             len,
@@ -2452,7 +2516,7 @@ impl Mesh {
                             queue.push_back((i, to, packet));
                         }
                         Poll::Event(event) => node.events.push(own(event)),
-                        Poll::Wait(_) | Poll::Idle => break,
+                        Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
                         other => panic!("unexpected {other:?}"),
                     }
                     moved = true;
@@ -2661,7 +2725,10 @@ fn only_a_session_the_peer_reopened_is_judged() {
             .endpoint
             .set_access(
                 b"session",
-                Some(Access::Bound(somebody)),
+                Some(Access::Bound {
+                    peer: somebody,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                }),
                 0x0202,
                 &mut net.b.policy,
             )
@@ -2808,7 +2875,11 @@ impl Dialler {
         Self {
             endpoint: Endpoint::new(identity(key), &[b"session"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -2841,7 +2912,8 @@ impl Dialler {
         let mut sent = Vec::new();
         loop {
             let mut out = [0u8; 2048];
-            match self.endpoint.poll(
+            match poll_kem(
+                &mut self.endpoint,
                 Instant::from_millis(now),
                 &mut self.policy,
                 &mut self.entropy,
@@ -3087,7 +3159,8 @@ fn polled(dialler: &mut Dialler, now: u64) -> Vec<&'static str> {
     let mut seen = Vec::new();
     for _ in 0..64 {
         let mut out = [0u8; 2048];
-        match dialler.endpoint.poll(
+        match poll_kem(
+            &mut dialler.endpoint,
             Instant::from_millis(now),
             &mut dialler.policy,
             &mut dialler.entropy,
@@ -3099,7 +3172,7 @@ fn polled(dialler: &mut Dialler, now: u64) -> Vec<&'static str> {
             Poll::Event(Event::RelayUnavailable { .. }) => seen.push("unavailable"),
             Poll::Event(Event::RelayAvailable) => seen.push("available"),
             Poll::Event(_) => seen.push("event"),
-            Poll::Wait(_) | Poll::Idle => return seen,
+            Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => return seen,
         }
     }
     seen
@@ -3315,11 +3388,13 @@ fn to_b_through_relay(net: &mut Net, packet: &[u8]) {
     // kept, its packets, which go to a relay not reached here, dropped.
     loop {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Event(event) => net.b.events.push(own(event)),
             Poll::Transmit { .. } => {}
             _ => break,
@@ -3348,11 +3423,13 @@ fn b_sends(net: &mut Net) -> (To, Vec<(To, Vec<u8>)>) {
     let mut after = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { to, len } => after.push((to, out[..len].to_vec())),
             Poll::Event(_) => {}
             _ => break,
@@ -3524,11 +3601,13 @@ fn b_polled(net: &mut Net) -> Vec<To> {
     let mut sent = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { to, .. } => sent.push(to),
             Poll::Event(_) => {}
             _ => break,
@@ -3579,7 +3658,11 @@ impl<C: Config> Waiting<C> {
         Self {
             endpoint,
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -3610,7 +3693,8 @@ impl<C: Config> Waiting<C> {
         for _ in 0..64 {
             let mut out = [0u8; 2048];
             if matches!(
-                self.endpoint.poll(
+                poll_kem(
+                    &mut self.endpoint,
                     Instant::from_millis(now),
                     &mut self.policy,
                     &mut self.entropy,
@@ -3754,7 +3838,11 @@ impl<C: Config> Peer<C> {
         Self {
             endpoint: Endpoint::new(identity, &[b"session"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -3773,14 +3861,17 @@ impl<C: Config> Peer<C> {
         let mut sent = Vec::new();
         for _ in 0..100_000 {
             let mut out = [0u8; 2048];
-            match self
-                .endpoint
-                .poll(now, &mut self.policy, &mut self.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut self.endpoint,
+                now,
+                &mut self.policy,
+                &mut self.entropy,
+                &mut out,
+            ) {
                 Poll::Transmit { len, .. } => sent.push(out[..len].to_vec()),
                 Poll::Event(event) => self.events.push(own(event)),
                 Poll::OpenRelayLink | Poll::CloseRelayLink => panic!("no relay here"),
-                Poll::Wait(_) | Poll::Idle => break,
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
             }
         }
         sent
@@ -4208,7 +4299,6 @@ fn a_contexts_default_applies_to_every_session() {
     let mut b: Peer<Mcu> = Peer::new(identity(0), b_source, 200);
     let on = Settings {
         passive_keepalive: true,
-        ..Settings::default()
     };
     b.endpoint.set_context_settings(b"session", on).unwrap();
     let start = Instant::from_millis(0);
@@ -4234,7 +4324,6 @@ fn an_override_lasts_for_its_session_only() {
     let mut net = Net::new();
     let on = Settings {
         passive_keepalive: true,
-        ..Settings::default()
     };
     net.b.endpoint.set_context_settings(b"session", on).unwrap();
     let a = net.a.peer_id();
@@ -4469,8 +4558,13 @@ fn an_endpoint_not_started_is_silent() {
     assert!(b.drain(now).is_empty());
     let mut out = [0u8; 2048];
     assert_eq!(
-        b.endpoint
-            .poll(now, &mut b.policy, &mut b.entropy, &mut out),
+        poll_kem(
+            &mut b.endpoint,
+            now,
+            &mut b.policy,
+            &mut b.entropy,
+            &mut out
+        ),
         Poll::Idle
     );
     let a_address = a.address();
@@ -4522,6 +4616,7 @@ fn a_start_refused_changes_nothing() {
 
 mod room;
 mod signal;
+mod upgrade;
 
 // --- the initiator's address -------------------------------------------------------------
 
@@ -4718,11 +4813,13 @@ fn first_contacts_of_a(net: &mut Net, queue: &mut VecDeque<(bool, Vec<u8>)>) -> 
     let mut caught = Vec::new();
     loop {
         let mut out = [0u8; 2048];
-        match net
-            .a
-            .endpoint
-            .poll(now, &mut net.a.policy, &mut net.a.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.a.endpoint,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { len, .. } => {
                 let packet = out[..len].to_vec();
                 net.a.sent.push(packet.clone());

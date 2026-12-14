@@ -228,9 +228,13 @@ impl Servers {
             ],
             entropy: [TestEntropy(1), TestEntropy(2)],
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
             },
             received: Vec::new(),
         };
@@ -252,8 +256,13 @@ impl Servers {
             for i in 0..2 {
                 loop {
                     let mut out = [0u8; 2048];
-                    match self.nodes[i].poll(now, &mut self.policy, &mut self.entropy[i], &mut out)
-                    {
+                    match poll_kem(
+                        &mut self.nodes[i],
+                        now,
+                        &mut self.policy,
+                        &mut self.entropy[i],
+                        &mut out,
+                    ) {
                         Poll::Transmit { len, .. } => queue.push_back((i, out[..len].to_vec())),
                         Poll::Event(Event::Datagram { data, .. }) => {
                             self.received.push(data.to_vec());
@@ -333,8 +342,13 @@ fn a_server_keeps_the_indices_of_four_attempts_per_dial() {
     for ms in (0..=15_000).step_by(100) {
         let now = Instant::from_millis(ms);
         loop {
-            match servers.nodes[0].poll(now, &mut servers.policy, &mut servers.entropy[0], &mut out)
-            {
+            match poll_kem(
+                &mut servers.nodes[0],
+                now,
+                &mut servers.policy,
+                &mut servers.entropy[0],
+                &mut out,
+            ) {
                 Poll::Wait(_) | Poll::Idle => break,
                 _ => {}
             }

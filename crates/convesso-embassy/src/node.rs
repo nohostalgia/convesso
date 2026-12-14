@@ -30,6 +30,7 @@ use convesso_core::handshake::Context as Name;
 use convesso_core::handshake::{self, Admission, ChannelBinding, Decision, Psk, ResponderError};
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::paths::{Candidate, PathInfo};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::Link;
 use convesso_core::relay::framing::{self, Deframed, Deframer, KEEPALIVE, MAX_FRAME, PREAMBLE};
 use convesso_core::storage::{Config as Tables, Maybe, Table};
@@ -332,7 +333,12 @@ impl<M: RawMutex, T: Tables> Admission for Policies<'_, '_, M, T> {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
         match self.of(context) {
             Some(policy) => policy.admit(peer, context),
-            None => Decision::Accept { psk: None },
+            // A context open to everyone names no `BoundPq` yet:
+            // unauthenticated, explicitly.
+            None => Decision::Accept {
+                psk: None,
+                pq: BoundPq::EphemeralUnauthenticated,
+            },
         }
     }
 
@@ -936,7 +942,15 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
         let (core, policy) = match access {
             Access::Everyone => (Some(handshake::Access::Policy), None),
             Access::Admit(policy) => (Some(handshake::Access::Policy), Some(policy)),
-            Access::Bound(peer) => (Some(handshake::Access::Bound(peer)), None),
+            // The driver's binding names no `BoundPq` yet: unauthenticated,
+            // explicitly.
+            Access::Bound(peer) => (
+                Some(handshake::Access::Bound {
+                    peer,
+                    pq: BoundPq::EphemeralUnauthenticated,
+                }),
+                None,
+            ),
             Access::DialOnly => (None, None),
         };
         let open = Open {
@@ -1263,7 +1277,15 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
         let (core, policy) = match access {
             Access::Everyone => (Some(handshake::Access::Policy), None),
             Access::Admit(policy) => (Some(handshake::Access::Policy), Some(policy)),
-            Access::Bound(peer) => (Some(handshake::Access::Bound(peer)), None),
+            // The driver's binding names no `BoundPq` yet: unauthenticated,
+            // explicitly.
+            Access::Bound(peer) => (
+                Some(handshake::Access::Bound {
+                    peer,
+                    pq: BoundPq::EphemeralUnauthenticated,
+                }),
+                None,
+            ),
             Access::DialOnly => (None, None),
         };
         let previous = inner

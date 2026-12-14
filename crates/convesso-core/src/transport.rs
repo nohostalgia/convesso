@@ -102,6 +102,10 @@ pub mod inner {
     /// The sender's 32-byte address, told by an initiator after each
     /// handshake it completes (`PROTOCOL.md §5`).
     pub const ADDRESS: u8 = 0x08;
+    /// An upgrade object, under the classical keys only (`PROTOCOL.md §3`).
+    pub const UPGRADE_OBJECT: u8 = 0x09;
+    /// An upgrade state, under the classical keys only (`PROTOCOL.md §3`).
+    pub const UPGRADE_STATE: u8 = 0x0A;
 }
 
 /// Why a transport packet could not be sealed or opened.
@@ -270,6 +274,17 @@ pub fn open<'a>(key: &[u8; 32], packet: &'a mut [u8]) -> Result<Opened<'a>, Tran
         inner_type: *inner,
         data,
     })
+}
+
+/// The inner type and data of a packet [`open`] decrypted in place.
+pub(crate) fn opened_in_place(packet: &[u8]) -> (u8, &[u8]) {
+    let body = packet
+        .get(HEADER_LEN..packet.len().saturating_sub(TAG_LEN))
+        .unwrap_or_default();
+    match body.split_first() {
+        Some((inner_type, data)) => (*inner_type, data),
+        None => (inner::KEEPALIVE, &[]),
+    }
 }
 
 /// A receiver's memory of the counters it accepted under one key pair.

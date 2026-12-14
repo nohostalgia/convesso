@@ -29,7 +29,10 @@ convesso_core::profile! {
 struct Open;
 impl Admission for Open {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
     }
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None

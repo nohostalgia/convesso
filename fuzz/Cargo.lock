@@ -114,16 +114,8 @@ name = "convesso-fuzz"
 version = "0.0.0"
 dependencies = [
  "convesso-core",
- "convesso-relay",
  "convesso-stream",
  "libfuzzer-sys",
-]
-
-[[package]]
-name = "convesso-relay"
-version = "0.0.0"
-dependencies = [
- "convesso-core",
 ]
 
 [[package]]

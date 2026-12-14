@@ -29,6 +29,7 @@ pub use responder::{
 };
 
 use crate::identity::PeerId;
+use crate::pq::BoundPq;
 
 /// A session index: 8 bytes chosen by the side that receives under it, and
 /// echoed by its peer (`PROTOCOL.md §3`).
@@ -163,10 +164,13 @@ impl RefusalCode {
 /// What an application decides about an initiator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Admit it, optionally under the PSK held for it.
+    /// Admit it, optionally under the PSK held for it, authenticated in the
+    /// upgrade as `pq` says. An acceptance always names how.
     Accept {
         /// The PSK held for this peer, if any.
         psk: Option<Psk>,
+        /// How the upgrade authenticates this peer's static ML-KEM key.
+        pq: BoundPq,
     },
     /// Refuse it with a code, optionally under the PSK held for it, so that an
     /// initiator configured with that PSK can read the refusal.
@@ -189,6 +193,12 @@ pub trait Admission {
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
     }
+
+    /// How the upgrade authenticates `peer` when this side dials it in
+    /// `context` (`PROTOCOL.md §3`). There is no default: every dial names
+    /// one, as every acceptance does. A context bound to `peer` is not asked:
+    /// its binding names it.
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq;
 }
 
 /// A context longer than [`MAX_CONTEXT_LEN`].

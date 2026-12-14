@@ -65,7 +65,13 @@ struct Count(usize);
 impl Admission for Count {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
         self.0 += 1;
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> convesso_core::pq::BoundPq {
+        convesso_core::pq::BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -118,14 +124,13 @@ fuzz_target!(|data: &[u8]| {
         Responder::new(identity(), &[b"session"]).expect("a context");
     let answer = run(&mut responder, &packet, &mut entropy);
     // Under load, take the cookie the responder gave and present it, if any.
-    if let (Some(reply), Some(mac1)) = (answer, wire::carried_mac1(&packet)) {
-        if let Ok(reply) = dos::parse_cookie_reply(&reply) {
-            if let Some(cookie) = dos::open_cookie_reply(&reply, &ADDRESS, &mac1) {
-                let at = packet.len() - 16;
-                let mac2 = dos::mac2(&cookie, &packet[..at]);
-                packet[at..].copy_from_slice(&mac2);
-                let _ = run(&mut responder, &packet, &mut entropy);
-            }
-        }
+    if let (Some(reply), Some(mac1)) = (answer, wire::carried_mac1(&packet))
+        && let Ok(reply) = dos::parse_cookie_reply(&reply)
+        && let Some(cookie) = dos::open_cookie_reply(&reply, &ADDRESS, &mac1)
+    {
+        let at = packet.len() - 16;
+        let mac2 = dos::mac2(&cookie, &packet[..at]);
+        packet[at..].copy_from_slice(&mac2);
+        let _ = run(&mut responder, &packet, &mut entropy);
     }
 });

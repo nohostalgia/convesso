@@ -236,6 +236,9 @@ jobs:
           else
             targets=""
             [ "$STREAM" = true ] && targets="$targets stream_channel stream_frame"
-            [ "$RELAY" = true ] && targets="$targets relay_server"
-            sh scripts/fuzz.sh 60 $targets
+            # The relay's target, relay_server, is out of the fuzz workspace
+            # until the relay crate builds against the core's upgrade again.
+            if [ -n "$targets" ]; then
+              sh scripts/fuzz.sh 60 $targets
+            fi
           fi

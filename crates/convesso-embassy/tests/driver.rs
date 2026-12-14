@@ -958,7 +958,7 @@ async fn contexts_opened<T: convesso_core::storage::Config + 'static>(
                     #[cfg(feature = "stream")]
                     max_message: None,
                     passive_keepalive: false,
-                        },
+                },
             )
             .await;
         opened.push(result.is_ok());

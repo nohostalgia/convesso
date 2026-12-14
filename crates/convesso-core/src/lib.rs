@@ -21,11 +21,13 @@ pub mod handshake;
 pub mod identity;
 mod noise;
 pub mod paths;
+pub mod pq;
 pub mod relay;
 pub mod session;
 pub mod storage;
 pub mod time;
 pub mod transport;
+pub mod upgrade;
 pub mod wire;
 
 // The cryptographic crates are loaded even before the handshake uses them, so

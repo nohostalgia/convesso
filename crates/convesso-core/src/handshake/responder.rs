@@ -28,13 +28,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::messages::{self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
-    Admission, ChannelBinding, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index,
-    NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN, RefusalCode,
+    Admission, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index, NO_PSK,
+    PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN, RefusalCode,
 };
 use crate::dos::{self, Bucket, CookieSecret, Source, SourceKey};
 use crate::identity::{Identity, PeerId};
 use crate::noise::{self, Completed};
-use crate::storage::{Config, Table};
+use crate::pq::BoundPq;
+use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
 use crate::wire::{self, Classified, Mac1Key, Version};
 
@@ -87,8 +88,14 @@ pub enum Access {
     /// contact.
     Policy,
     /// This peer alone: a first contact from any other is met with silence,
-    /// and admission is not asked.
-    Bound(PeerId),
+    /// and admission is not asked. The `PeerId` only names the peer to route
+    /// to; the upgrade authenticates it as `pq` says.
+    Bound {
+        /// The peer.
+        peer: PeerId,
+        /// How the upgrade authenticates the peer's static ML-KEM key.
+        pq: BoundPq,
+    },
 }
 
 /// A context served: who may reach it.
@@ -140,6 +147,9 @@ pub struct Pending {
     /// Whether its first contact was fresh: a stale one never displaces a
     /// fresh one, and is the first to give way (`PROTOCOL.md §3`).
     fresh: bool,
+    /// How the upgrade authenticates the initiator: as its context's binding
+    /// says, or the application's acceptance.
+    pq: Maybe<BoundPq>,
 }
 
 impl crate::storage::Empty for Pending {
@@ -154,6 +164,7 @@ impl crate::storage::Empty for Pending {
         completed: Completed::EMPTY,
         opens: false,
         fresh: false,
+        pq: Maybe::None,
     };
 }
 
@@ -242,10 +253,18 @@ impl Pending {
         self.expires_at
     }
 
-    /// The channel binding, equal to the initiator's.
+    /// The Noise handshake hash, equal to the initiator's. It is not the channel
+    /// binding: in version 2 the binding covers the upgrade too
+    /// (`PROTOCOL.md §3`).
     #[must_use]
-    pub const fn channel_binding(&self) -> &ChannelBinding {
+    pub const fn handshake_hash(&self) -> &[u8; 32] {
         &self.completed.handshake_hash
+    }
+
+    /// The Noise chaining key after the response, from which the upgrade
+    /// derives the session keys.
+    pub(crate) const fn chaining_key(&self) -> &[u8; 32] {
+        &self.completed.chaining_key
     }
 
     /// Whether the handshake opens a session, rather than renew one: as the
@@ -259,6 +278,14 @@ impl Pending {
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
+    }
+
+    /// How the upgrade authenticates the initiator.
+    pub(crate) fn pq(&self) -> Option<BoundPq> {
+        match self.pq {
+            Maybe::Some(pq) => Some(pq),
+            Maybe::None => None,
+        }
     }
 
     /// Whether its first contact was fresh.
@@ -574,7 +601,7 @@ impl<C: Config> Responder<C> {
         let Ok(peer) = PeerId::from_static(*read.remote_static()) else {
             return Silent;
         };
-        if let Access::Bound(bound) = access
+        if let Access::Bound { peer: bound, .. } = access
             && bound != peer
         {
             return Silent;
@@ -585,9 +612,15 @@ impl<C: Config> Responder<C> {
         }
 
         self.expire(now);
-        let (mut decision, psk) = match admission.admit(&peer, context.as_bytes()) {
-            Decision::Accept { psk } => (WireDecision::Accept, psk),
-            Decision::Refuse { code, psk } => (WireDecision::Refuse(code), psk),
+        let (mut decision, psk, accepted_pq) = match admission.admit(&peer, context.as_bytes()) {
+            Decision::Accept { psk, pq } => (WireDecision::Accept, psk, Some(pq)),
+            Decision::Refuse { code, psk } => (WireDecision::Refuse(code), psk, None),
+        };
+        // A context bound to the peer names how it is authenticated; any
+        // other, the acceptance.
+        let pq = match access {
+            Access::Bound { pq, .. } => Some(pq),
+            Access::Policy => accepted_pq,
         };
         let psk = psk.unwrap_or(NO_PSK);
 
@@ -603,7 +636,7 @@ impl<C: Config> Responder<C> {
         };
         let mut responder_index = draw_index(self.identity.as_ref(), entropy);
         if decision == WireDecision::Accept {
-            let bound = matches!(access, Access::Bound(_));
+            let bound = matches!(access, Access::Bound { .. });
             match self.make_room(&peer, &context, bound, fresh, entropy) {
                 Room::Index(index) => responder_index = index,
                 Room::Refuse => decision = WireDecision::Refuse(RefusalCode::CAPACITY_EXHAUSTED),
@@ -649,6 +682,7 @@ impl<C: Config> Responder<C> {
                 completed,
                 opens: !first.renewal || decision == WireDecision::AcceptAsNew,
                 fresh,
+                pq: pq.into(),
             };
             // Room was made above; an acceptance is never sent without its state.
             if self.pending.insert(responder_index, pending).is_err() {

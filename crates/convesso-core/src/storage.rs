@@ -737,6 +737,10 @@ pub trait Config {
     type Queues<K: Ord, V: Empty>: Table<K, V> + Default;
     /// Where an endpoint keeps the dials it is making.
     type Dials<K: Ord, V: Empty>: Table<K, V> + Default;
+    /// Where an endpoint keeps the post-quantum upgrades in flight, each with
+    /// the classical keys of its handshake (`PROTOCOL.md §3`). Bounded where
+    /// memory is: a handshake that finds no room is not upgraded.
+    type Upgrades<K: Ord, V: Empty>: Table<K, V> + Default;
     /// Where an endpoint maps the indices peers put in packets to their session
     /// or dial, when [`Self::INDEXED`]; otherwise a table of no entries, never
     /// used.
@@ -802,6 +806,8 @@ pub struct Sizes {
     pub queue_bytes: usize,
     /// Dials in progress.
     pub dials: usize,
+    /// Post-quantum upgrades in flight.
+    pub upgrades: usize,
     /// Sessions that may hold queued datagrams at once, each up to
     /// `queue_bytes`: a session holds one only while it reopens with
     /// datagrams waiting.
@@ -900,6 +906,8 @@ macro_rules! __fixed_config {
                 $crate::storage::FixedTable<K, V, { $name::SIZES.queues }>;
             type Dials<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::FixedTable<K, V, { $name::SIZES.dials }>;
+            type Upgrades<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::FixedTable<K, V, { $name::SIZES.upgrades }>;
             type Indices<K: Ord, V: $crate::storage::Empty> = $crate::storage::FixedTable<K, V, 0>;
             const INDEXED: bool = false;
             type Hints<K: Ord, V: $crate::storage::Empty> =
@@ -944,6 +952,8 @@ macro_rules! __growable_config {
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.queues }>;
             type Dials<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.dials }>;
+            type Upgrades<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::GrowableTable<K, V, { $name::SIZES.upgrades }>;
             type Indices<K: Ord, V: $crate::storage::Empty> = $crate::storage::GrowableTable<K, V>;
             const INDEXED: bool = true;
             type Hints<K: Ord, V: $crate::storage::Empty> =
@@ -987,6 +997,8 @@ impl Mcu {
         // 1 KB: a waking sensor's reading leaves with its first handshake.
         queue_bytes: 1024,
         dials: 2,
+        // 2: an opening and a renewal at once, each up to about 600 bytes.
+        upgrades: 2,
         // 2: the sessions reopening at once with datagrams waiting.
         queues: 2,
         // 4: a device that talks to a handful of peers.
@@ -1042,6 +1054,7 @@ impl Config for Boot {
     type Queue = crate::session::FixedQueue<{ Mcu::SIZES.queue_bytes }>;
     type Queues<K: Ord, V: Empty> = BootTable<K, V>;
     type Dials<K: Ord, V: Empty> = BootTable<K, V>;
+    type Upgrades<K: Ord, V: Empty> = BootTable<K, V>;
     type Indices<K: Ord, V: Empty> = FixedTable<K, V, 0>;
     const INDEXED: bool = false;
     type Hints<K: Ord, V: Empty> = BootTable<K, V>;
@@ -1081,6 +1094,7 @@ impl Server {
         // 64 KB, allocated only while a session reopens.
         queue_bytes: 65536,
         dials: 4096,
+        upgrades: 4096,
         queues: usize::MAX,
         hints: 4096,
         excluded: 16,

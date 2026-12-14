@@ -17,6 +17,7 @@ use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::relay::{self, Link};
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
 use libfuzzer_sys::fuzz_target;
 
 const RELAY_SCALAR: [u8; 32] =
@@ -63,7 +64,13 @@ impl Entropy for Counter {
 struct Accept;
 impl Admission for Accept {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> convesso_core::pq::BoundPq {
+        convesso_core::pq::BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -76,13 +83,13 @@ fn drain(endpoint: &mut Endpoint<Mcu>, now: Instant, entropy: &mut Counter) -> V
     let mut sent = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match endpoint.poll(now, &mut Accept, entropy, &mut out) {
+        match ToyKem::new([0; 64]).poll(endpoint, now, &mut Accept, entropy, &mut out) {
             Poll::Transmit { to, len } if !matches!(to, To::RelayKeepAlive) => {
                 sent.push(out[..len].to_vec());
             }
             Poll::Transmit { .. } | Poll::Event(_) | Poll::OpenRelayLink | Poll::CloseRelayLink => {
             }
-            Poll::Wait(_) | Poll::Idle => break,
+            Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
         }
     }
     sent

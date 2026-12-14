@@ -1,11 +1,19 @@
-//! An endpoint with a live session, fed arbitrary packets, never panics.
+//! An endpoint fed arbitrary packets, in the middle of an upgrade or with a
+//! live session, never panics.
 //!
-//! Each run completes a real handshake between two endpoints first. Half the
-//! inputs then get the live session's receiver index grafted in, so that the
-//! fuzzer reaches decryption and anti-replay rather than stopping at the index
-//! lookup. The first four bytes are changes to the contexts B serves (serving,
-//! a change of access, closing), two before the packet and two between it and
-//! its replay, so that the packet meets every state a context can be in.
+//! Each run first runs a real handshake between two endpoints, its upgrade's
+//! KEM operations answered by the core's test KEM. The first byte chooses
+//! how each side authenticates the other, and when the packet comes:
+//! - in the middle of the upgrade, B holding A's first object: the packet,
+//!   its first byte the inner type, is sealed under the upgrade's classical
+//!   keys as an attacker who broke X25519 could, so that every inner type
+//!   and every object and state reach the upgrade; then it comes as it is;
+//! - with the session live: half the inputs then get the live session's
+//!   receiver index grafted in, so that the fuzzer reaches decryption and
+//!   anti-replay rather than stopping at the index lookup. The next four
+//!   bytes are changes to the contexts B serves (serving, a change of
+//!   access, closing), two before the packet and two between it and its
+//!   replay, so that the packet meets every state a context can be in.
 
 #![no_main]
 
@@ -13,8 +21,10 @@ use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Output, Poll, Settings};
 use convesso_core::handshake::{Access, Admission, Decision, Entropy, RefusalCode};
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
 use libfuzzer_sys::fuzz_target;
 
 const B_SCALAR: [u8; 32] =
@@ -59,11 +69,23 @@ impl Entropy for Counter {
     }
 }
 
-struct Accept;
+/// Accepts everyone, authenticating each as it holds.
+struct Accept(BoundPq);
 impl Admission for Accept {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: self.0,
+        }
     }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        self.0
+    }
+}
+
+/// Accepts everyone, authenticating no one.
+const fn open() -> Accept {
+    Accept(BoundPq::EphemeralUnauthenticated)
 }
 
 /// Refuses everyone, with an application's code.
@@ -75,6 +97,9 @@ impl Admission for Refuse {
             psk: None,
         }
     }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::EphemeralUnauthenticated
+    }
 }
 
 const CONTEXTS: [&[u8]; 3] = [b"session", b"other", b"third"];
@@ -84,79 +109,186 @@ fn change(b: &mut Endpoint<Mcu>, op: u8, a: PeerId) {
     let context = CONTEXTS[usize::from(op / 8) % CONTEXTS.len()];
     let _ = match op % 8 {
         0 => b.serve(context, Access::Policy),
-        1 => b.serve(context, Access::Bound(a)),
-        2 => b.set_access(context, None, 0x0200, &mut Accept),
+        1 => b.serve(
+            context,
+            Access::Bound {
+                peer: a,
+                pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+            },
+        ),
+        2 => b.set_access(context, None, 0x0200, &mut open()),
         3 => b.set_access(context, Some(Access::Policy), 0x0200, &mut Refuse),
-        4 => b.set_access(context, Some(Access::Policy), 0x0200, &mut Accept),
-        5 => b.set_access(context, Some(Access::Bound(a)), 0x0200, &mut Accept),
+        4 => b.set_access(context, Some(Access::Policy), 0x0200, &mut open()),
+        5 => b.set_access(
+            context,
+            Some(Access::Bound {
+                peer: a,
+                pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+            }),
+            0x0200,
+            &mut open(),
+        ),
         6 => b.close_context(context, 0x0201),
         _ => b.set_context_settings(
             context,
             Settings {
                 passive_keepalive: true,
-                ..Settings::default()
             },
         ),
     };
     assert!(b.contexts_served() <= 4, "the profile's table holds 4");
 }
 
-fn endpoint(scalar: [u8; 32], address: [u8; 32]) -> Endpoint<Mcu> {
+fn endpoint(scalar: [u8; 32], address: [u8; 32], kem: &ToyKem) -> Endpoint<Mcu> {
     let identity =
         Identity::from_parts(scalar, Address::parse(address).expect("valid")).expect("matching");
-    Endpoint::new(identity, &[b"session"]).expect("a context")
+    let mut endpoint = Endpoint::new(identity, &[b"session"]).expect("a context");
+    endpoint.set_pq_key(Some(kem.key_hash()));
+    endpoint
+}
+
+/// One side: its endpoint, policy, entropy and driver's KEM.
+struct Side {
+    endpoint: Endpoint<Mcu>,
+    policy: Accept,
+    entropy: Counter,
+    kem: ToyKem,
+}
+
+impl Side {
+    fn new(scalar: [u8; 32], address: [u8; 32], seed: u8, pq: BoundPq) -> Self {
+        let kem = ToyKem::new([seed; 64]);
+        Self {
+            endpoint: endpoint(scalar, address, &kem),
+            policy: Accept(pq),
+            entropy: Counter(u64::from(seed)),
+            kem,
+        }
+    }
+
+    /// Hands it `packet` from `source`; returns its answer, if any.
+    fn take(&mut self, packet: &[u8], source: &[u8; 6]) -> Option<Vec<u8>> {
+        let mut packet = packet.to_vec();
+        let mut out = [0u8; 2048];
+        match self.endpoint.handle_packet(
+            &mut packet,
+            Source::Direct(source),
+            Instant::from_millis(0),
+            &mut self.policy,
+            &mut self.entropy,
+            &mut out,
+        ) {
+            Output::Transmit { len, .. } => Some(out[..len].to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Polls it until it waits, each KEM operation answered at once: the
+    /// packets it sends.
+    fn drain(&mut self) -> Vec<Vec<u8>> {
+        let mut sent = Vec::new();
+        for _ in 0..64 {
+            let mut out = [0u8; 2048];
+            match self.kem.poll(
+                &mut self.endpoint,
+                Instant::from_millis(0),
+                &mut self.policy,
+                &mut self.entropy,
+                &mut out,
+            ) {
+                Poll::Transmit { len, .. } => sent.push(out[..len].to_vec()),
+                Poll::Event(_) | Poll::OpenRelayLink | Poll::CloseRelayLink => {}
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
+            }
+        }
+        sent
+    }
+}
+
+/// Grafts the index of `live`, a packet to B, into `packet` when the fuzzer
+/// asks for it, so that the packet reaches B's keys.
+fn graft(packet: &mut [u8], live: &[u8]) {
+    if packet.len() >= 35 && packet[0] == 0x02 && packet[1] == 0x04 && packet[2] & 1 == 1 {
+        packet[2..10].copy_from_slice(&live[2..10]);
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
-    let now = Instant::from_millis(0);
-    let mut a = endpoint(A_SCALAR, A_ADDRESS);
-    let mut b = endpoint(B_SCALAR, B_ADDRESS);
-    let (mut ea, mut eb) = (Counter(1), Counter(2));
-    let b_address = Address::parse(B_ADDRESS).expect("valid");
-    a.set_hints(b_address.peer_id(), &[&B_SOURCE], now)
-        .expect("a direct source");
-
-    // A connects; B answers; A confirms with a keepalive.
-    let mut out = [0u8; 256];
-    let Ok(Output::Transmit { len, .. }) =
-        a.connect(&b_address, b"session", now, &mut Accept, &mut ea, &mut out)
-    else {
+    let Some((&mode, data)) = data.split_first() else {
         return;
     };
-    let mut first = out[..len].to_vec();
-    let mut answer = [0u8; 256];
-    let Output::Transmit { len, .. } = b.handle_packet(
-        &mut first,
-        Source::Direct(&A_SOURCE),
+    let authenticates = |bit: u8| {
+        if mode & bit != 0 {
+            BoundPq::VerifyUpperLayer
+        } else {
+            BoundPq::EphemeralUnauthenticated
+        }
+    };
+    let now = Instant::from_millis(0);
+    let mut a = Side::new(A_SCALAR, A_ADDRESS, 1, authenticates(2));
+    let mut b = Side::new(B_SCALAR, B_ADDRESS, 2, authenticates(4));
+    let b_address = Address::parse(B_ADDRESS).expect("valid");
+    let b_peer = b_address.peer_id();
+    a.endpoint
+        .set_hints(b_peer, &[&B_SOURCE], now)
+        .expect("a direct source");
+
+    // A connects; B answers; A begins its upgrade.
+    let mut out = [0u8; 2048];
+    let Ok(Output::Transmit { len, .. }) = a.endpoint.connect(
+        &b_address,
+        b"session",
         now,
-        &mut Accept,
-        &mut eb,
-        &mut answer,
+        &mut a.policy,
+        &mut a.entropy,
+        &mut out,
     ) else {
         return;
     };
-    let mut response = answer[..len].to_vec();
-    let _ = a.handle_packet(
-        &mut response,
-        Source::Direct(&B_SOURCE),
-        now,
-        &mut Accept,
-        &mut ea,
-        &mut out,
-    );
-    let Poll::Transmit { len, .. } = a.poll(now, &mut Accept, &mut ea, &mut out) else {
+    let Some(response) = b.take(&out[..len], &A_SOURCE) else {
         return;
     };
-    let keepalive = out[..len].to_vec();
-    let mut confirm = keepalive.clone();
-    let _ = b.handle_packet(
-        &mut confirm,
-        Source::Direct(&A_SOURCE),
-        now,
-        &mut Accept,
-        &mut eb,
-        &mut answer,
-    );
+    let _ = a.take(&response, &B_SOURCE);
+    let burst = a.drain();
+    let Some(first) = burst.first().cloned() else {
+        return;
+    };
+
+    if mode & 1 == 1 {
+        // B holds A's first object, its upgrade under way.
+        let _ = b.take(&first, &A_SOURCE);
+        let _ = b.drain();
+        if let Some((&inner_type, body)) = data.split_first()
+            && let Some(len) = a
+                .endpoint
+                .seal_under_upgrade(b_peer, b"session", inner_type, body, &mut out)
+        {
+            let _ = b.take(&out[..len], &A_SOURCE);
+            let _ = b.drain();
+        }
+        let mut packet = data.to_vec();
+        graft(&mut packet, &first);
+        let _ = b.take(&packet, &A_SOURCE);
+        let _ = b.drain();
+        return;
+    }
+
+    // The whole exchange, until neither side sends.
+    let mut to_b: Vec<Vec<u8>> = burst;
+    for _ in 0..16 {
+        let mut to_a = Vec::new();
+        for packet in core::mem::take(&mut to_b) {
+            to_a.extend(b.take(&packet, &A_SOURCE));
+            to_a.extend(b.drain());
+        }
+        for packet in to_a {
+            to_b.extend(a.take(&packet, &B_SOURCE));
+            to_b.extend(a.drain());
+        }
+        if to_b.is_empty() {
+            break;
+        }
+    }
 
     let a_peer = Address::parse(A_ADDRESS).expect("valid").peer_id();
     let (ops, data) = data.split_at(data.len().min(4));
@@ -164,31 +296,14 @@ fuzz_target!(|data: &[u8]| {
 
     // The fuzzed packet, with the live session's index grafted in half the time.
     let mut packet = data.to_vec();
-    if packet.len() >= 35 && packet[0] == 0x02 && packet[1] == 0x04 && packet[2] & 1 == 1 {
-        packet[2..10].copy_from_slice(&keepalive[2..10]);
-    }
+    graft(&mut packet, &first);
     for round in 0..2 {
         for i in [2 * round, 2 * round + 1] {
             if let Some(op) = op(i) {
-                change(&mut b, op, a_peer);
+                change(&mut b.endpoint, op, a_peer);
             }
         }
-        let mut copy = packet.clone();
-        let _ = b.handle_packet(
-            &mut copy,
-            Source::Direct(&A_SOURCE),
-            now,
-            &mut Accept,
-            &mut eb,
-            &mut answer,
-        );
-        for _ in 0..8 {
-            if !matches!(
-                b.poll(now, &mut Accept, &mut eb, &mut answer),
-                Poll::Transmit { .. } | Poll::Event(_)
-            ) {
-                break;
-            }
-        }
+        let _ = b.take(&packet, &A_SOURCE);
+        let _ = b.drain();
     }
 });

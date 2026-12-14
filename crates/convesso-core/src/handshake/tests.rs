@@ -78,7 +78,10 @@ struct Fixed {
 
 impl Fixed {
     fn accept() -> Self {
-        Self::with(Decision::Accept { psk: None })
+        Self::with(Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        })
     }
     fn with(decision: Decision) -> Self {
         Self {
@@ -94,6 +97,12 @@ impl Admission for Fixed {
         self.asked += 1;
         self.last = Some(*peer);
         self.decision
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> crate::pq::BoundPq {
+        match self.decision {
+            Decision::Accept { pq, .. } => pq,
+            Decision::Refuse { .. } => crate::pq::BoundPq::EphemeralUnauthenticated,
+        }
     }
 }
 
@@ -391,7 +400,7 @@ fn a_handshake_completes_with_matching_keys() {
     assert_eq!(pending.peer(), &identity(INITIATOR).peer_id());
     assert_eq!(pending.initiator_index(), established.local_index());
     assert_eq!(pending.expires_at(), t(5 + 5000));
-    assert_eq!(pending.channel_binding(), established.channel_binding());
+    assert_eq!(pending.handshake_hash(), established.handshake_hash());
 
     let ours = established.completed_mut();
     let theirs = pending.completed_mut();
@@ -642,7 +651,10 @@ fn a_psk_covers_acceptance_and_refusal() {
     let psk = [7; 32];
     let code = RefusalCode::application(0x0200).unwrap();
     for decision in [
-        Decision::Accept { psk: Some(psk) },
+        Decision::Accept {
+            psk: Some(psk),
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        },
         Decision::Refuse {
             code,
             psk: Some(psk),
@@ -1160,7 +1172,7 @@ fn two_handshakes_never_share_a_binding() {
         )
         .unwrap();
         bindings.push(
-            *established(dial.handle(&identity(INITIATOR), &response, t(1))).channel_binding(),
+            *established(dial.handle(&identity(INITIATOR), &response, t(1))).handshake_hash(),
         );
     }
     assert_ne!(bindings[0], bindings[1]);
@@ -1211,7 +1223,10 @@ fn transcripts() -> Vec<Transcript> {
             initiator_ephemeral: [0x11; 32],
             responder_index: 0x0a0b_0c0d,
             responder_ephemeral: [0x22; 32],
-            decision: Decision::Accept { psk: None },
+            decision: Decision::Accept {
+                psk: None,
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+            },
             renewal: None,
         },
         Transcript {
@@ -1226,6 +1241,7 @@ fn transcripts() -> Vec<Transcript> {
             responder_ephemeral: [0x44; 32],
             decision: Decision::Accept {
                 psk: Some([0x5a; 32]),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
             },
             renewal: None,
         },
@@ -1271,7 +1287,10 @@ fn transcripts() -> Vec<Transcript> {
             initiator_ephemeral: [0x56; 32],
             responder_index: 0x3132_3334,
             responder_ephemeral: [0x78; 32],
-            decision: Decision::Accept { psk: None },
+            decision: Decision::Accept {
+                psk: None,
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+            },
             renewal: Some(Standing::LiveKeys),
         },
         Transcript {
@@ -1286,6 +1305,7 @@ fn transcripts() -> Vec<Transcript> {
             responder_ephemeral: [0xbc; 32],
             decision: Decision::Accept {
                 psk: Some([0x3c; 32]),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
             },
             renewal: Some(Standing::NoKeys),
         },
@@ -1361,9 +1381,9 @@ fn run_transcript(transcript: &Transcript) -> Value {
 
     let (binding, decision_bytes) = match dial.handle(&initiator, &response, t(2)) {
         DialEvent::Established(e) if transcript.renewal.is_some() && e.opens() => {
-            (Some(*e.channel_binding()), [2u8, 0, 0])
+            (Some(*e.handshake_hash()), [2u8, 0, 0])
         }
-        DialEvent::Established(e) => (Some(*e.channel_binding()), [0u8, 0, 0]),
+        DialEvent::Established(e) => (Some(*e.handshake_hash()), [0u8, 0, 0]),
         DialEvent::Failed(DialError::Refused(code)) => {
             let [lo, hi] = code.get().to_le_bytes();
             (None, [1, lo, hi])
@@ -2261,7 +2281,10 @@ fn the_bound_peer_is_admitted() {
     responder
         .set_access(
             &Context::new(RELAY_CONTEXT).unwrap(),
-            Access::Bound(identity(INITIATOR).peer_id()),
+            Access::Bound {
+                peer: identity(INITIATOR).peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+            },
         )
         .unwrap();
     let (mut dial, first) = dial_from(&identity(INITIATOR), RELAY_CONTEXT, t(0), &mut entropy);
@@ -2280,12 +2303,18 @@ fn any_other_peer_meets_silence_in_a_bound_context() {
     responder
         .set_access(
             &Context::new(RELAY_CONTEXT).unwrap(),
-            Access::Bound(identity(2).peer_id()),
+            Access::Bound {
+                peer: identity(2).peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+            },
         )
         .unwrap();
     let code = RefusalCode::application(0x0100).unwrap();
     for decision in [
-        Decision::Accept { psk: None },
+        Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        },
         Decision::Refuse { code, psk: None },
     ] {
         let mut admission = Fixed::with(decision);
@@ -2317,7 +2346,13 @@ fn only_served_contexts_can_be_bound() {
     let mut served = responder();
     let relay = Context::new(RELAY_CONTEXT).unwrap();
     assert_eq!(
-        served.set_access(&relay, Access::Bound(identity(2).peer_id())),
+        served.set_access(
+            &relay,
+            Access::Bound {
+                peer: identity(2).peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated
+            }
+        ),
         Err(ResponderError::NotServed)
     );
     served.serve(RELAY_CONTEXT, Access::Policy).unwrap();
@@ -2473,7 +2508,13 @@ fn a_bound_context_is_never_refused_for_room() {
     let mut entropy = TestEntropy(1450);
     let mut responder = responder();
     responder
-        .serve(BOUND, Access::Bound(relay.peer_id()))
+        .serve(
+            BOUND,
+            Access::Bound {
+                peer: relay.peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+            },
+        )
         .unwrap();
     let mut admission = Fixed::accept();
     // Two initiators, two pending each: the four slots.
@@ -2749,7 +2790,14 @@ fn a_responder_that_forgot_the_peer_takes_it_as_fresh() {
     let mut admission = Fixed::accept();
     let first_peer = identity(INITIATOR);
     let (_, recorded) = dial_from(&first_peer, RELAY_CONTEXT, t(0), &mut entropy);
-    let response = answer(&mut responder, &recorded, t(0), &mut admission, &mut entropy).unwrap();
+    let response = answer(
+        &mut responder,
+        &recorded,
+        t(0),
+        &mut admission,
+        &mut entropy,
+    )
+    .unwrap();
     assert_eq!(pending_fresh(&responder, &response), Some(true));
     for i in 0..16u8 {
         let now = t(6_000 * (u64::from(i) + 1));

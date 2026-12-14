@@ -1,0 +1,5 @@
+error[E0063]: missing field `pq` in initializer of `Decision`
+ --> tests/ui/accept_without_bound_pq.rs:5:5
+  |
+5 |     Decision::Accept { psk: None }
+  |     ^^^^^^^^^^^^^^^^ missing `pq`

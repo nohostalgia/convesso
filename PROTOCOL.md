@@ -241,19 +241,28 @@ are always the same.
 - flags, where bit 0 asks the other side for its static key.
 
 In both kind bytes, bit 0 is the ephemeral object, bit 1 the static key and bit 2 the static
-ciphertext. A side sends its state after each burst it sends or receives, and alone when a
-timer runs out. Only the kinds the other side lacks are sent again.
+ciphertext. Each side's first burst ends with its state, which says what it sends; an object it
+sends later, as the initiator's `0x03` to a key given late, goes without one. A side sends its
+state alone when a timer runs out. Only the kinds the other side lacks are sent again.
 
 **The exchange.**
 1. The initiator sends `0x01`, then `0x03` if it authenticates the responder and holds its static
    key, or the flag asking for it, then its state.
-2. The responder sends `0x81`; `0x82` if asked; `0x83` if it authenticates the initiator, holding
-   its static key or asking for it; then its state.
+2. The responder sends `0x81` once `0x01` arrives; then, once the initiator's state is in, `0x82`
+   if asked, `0x83` if it authenticates the initiator, holding its static key or asking for it,
+   and its state. It sends where the upgrade's packets come from, as it answered the first
+   contact.
 3. Asked for nothing more, the initiator then holds every object. Given the responder's static key
    late, it sends `0x03` half a round trip later.
+4. The responder, once it holds every object, derives the session keys and sends a keepalive
+   under them: its confirmation.
 
-The initiator uses the session keys once it has every object; the responder uses them from the
-first packet that opens under them.
+**Confirmation.** The initiator derives the session keys once it holds every object, but uses them
+only once a packet opens under them, the responder's confirmation: keys that do not agree carry
+nothing. It then sends its address under them, which confirms them to the responder. An upgrade
+that fails closes the session with code `0x0003` under the classical keys, unless it failed on
+the other side's close. An initiator not confirmed within the dial's 15 seconds from the first
+contact fails, and its application is told the dial failed.
 
 **Authentication.** A side *authenticates* the other by its static key under either policy that
 names one: `ExpectedHash`, where the key's hash must equal the one the local policy holds, and
@@ -270,7 +279,9 @@ response:
 - `T = BLAKE2s-256("convesso v2 transcript" ‖ h ‖ initiator index ‖ responder index ‖ objects ‖ hashes)`.
   `h` carries the prologue, so the version, the kind of first contact and the context. The
   indices are 8 bytes each, little-endian. The objects are the ephemeral key and the ciphertexts
-  (`0x01`, `0x03`, `0x81`, `0x83`) present, each written as its kind and its bytes, in that order.
+  (`0x01`, `0x03`, `0x81`, `0x83`) present, each written as its kind and the BLAKE2s-256 of
+  its bytes, in that order: a side reduces each object to those 32 bytes as it arrives, in any
+  order, and keeps no object whole.
   The static keys (`0x02`, `0x82`) are only carried: whether a key came from a cache or in a
   packet never changes `T`. The hashes are the `pq_key_hash` of each static key encapsulated to,
   the responder's first, each side writing the hash of the key it holds;
@@ -384,6 +395,8 @@ data.
 | `0x06` | stream data (§8) |
 | `0x07` | a stream acknowledgement (§8) |
 | `0x08` | the sender's 32-byte address |
+| `0x09` | an upgrade object, under the classical keys only (§3) |
+| `0x0A` | an upgrade state, under the classical keys only (§3) |
 
 Other values are reserved: such a packet is counted against replay, and its content ignored.
 
@@ -391,10 +404,10 @@ Other values are reserved: such a packet is counted against replay, and its cont
 - **Each packet is accepted once.** A receiver keeps the highest counter seen and a window below
   it (256 counters on a microcontroller, 8,192 on a server). A packet that is older, or already
   seen, is dropped.
-- **Confirmation, and the initiator's address.** The responder starts using a handshake's keys
-  when the initiator's first packet opens under them. After every handshake it completes, the
-  initiator sends its own address (inner type `0x08`) at once, before anything queued: it
-  confirms the handshake, and tells a responder that knows it only by peer id the address it
+- **Confirmation, and the initiator's address.** The session keys of an upgrade are used once a
+  packet opens under them: the responder's confirmation for the initiator, the initiator's first
+  packet for the responder (§3). After every upgrade it completes, the initiator sends its own
+  address (inner type `0x08`) at once, before anything queued: it confirms the upgrade, and tells a responder that knows it only by peer id the address it
   needs to renew and to reopen (§1, `mac1`). A responder keeps it only when it is the address of
   the identity the handshake authenticated. It costs 32 bytes a handshake, and nothing at rest.
 - **Renewal, only while sending.** Sending under keys older than 120 seconds, when this side
@@ -443,15 +456,16 @@ Other values are reserved: such a packet is counted against replay, and its cont
   `0x00FF` are the library's, `0x0100` to `0xFFFF` the application's, as for refusals; `0x0000` is
   not sent. `0x0001` is a close without a code: one asked with `0x0000`, or a context closed by
   dropping its handle (`DESIGN.md §10`). `0x0002` (`02 00`) closes a session to make room for
-  another.
+  another. `0x0003` (`03 00`) closes an upgrade that failed (§3).
 - **Room.** An endpoint with a bounded session table that needs a slot for a new session closes
   the session least recently active, whatever its age, never the pinned relay's, one the
   application holds, nor one dialling, with queued datagrams or closing, with code `0x0002`. A
   peer whose close is lost learns of it from its next packet, answered with the unknown index.
   Several sessions may be closed between two polls, up to a bound (4 on a microcontroller); their
   closes and events follow in order. When none can be closed, it refuses the first contact with
-  `0x0001`, rather than accept a handshake whose session it could not keep; and a confirmation
-  that finds no room after all is answered with a close `0x0002`, under the keys it confirms. The
+  `0x0001`, rather than accept a handshake whose session it could not keep; and an upgrade whose
+  first packet finds no room after all is answered with a close `0x0002`, under the classical
+  keys, which fails the initiator's dial. The
   pinned relay's session, a pending handshake in the relay context and, while the relay session
   has no live keys, a dial are kept from the peers (§6).
 - **Holding a session.** The application may hold a session, for its life: it is never closed to

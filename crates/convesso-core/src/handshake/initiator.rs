@@ -25,12 +25,13 @@ use zeroize::Zeroize;
 
 use super::messages::{self, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
-    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, ChannelBinding, Context, ContextTooLong, Entropy,
-    GIVE_UP_AFTER, Index, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
+    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, Context, ContextTooLong, Entropy, GIVE_UP_AFTER, Index, NO_PSK,
+    PROLOGUE_MAX, Psk, RefusalCode,
 };
 use crate::dos::{self, COOKIE_LIFETIME, Cookie};
 use crate::identity::{Address, Identity, PeerId};
 use crate::noise::{self, Completed, InitiatorAwaiting};
+use crate::pq::BoundPq;
 use crate::storage::Maybe;
 use crate::time::Instant;
 use crate::wire::{
@@ -52,6 +53,9 @@ pub enum DialError {
     BufferTooSmall,
     /// The responder does not speak version 2; it names what it speaks.
     UnsupportedVersion(UnsupportedVersion),
+    /// The handshake completed and its post-quantum upgrade failed: no
+    /// session results (`PROTOCOL.md §3`).
+    Upgrade(crate::upgrade::UpgradeError),
 }
 
 impl core::fmt::Display for DialError {
@@ -66,6 +70,7 @@ impl core::fmt::Display for DialError {
                 super::FIRST_CONTACT_LEN
             ),
             Self::UnsupportedVersion(error) => error.fmt(f),
+            Self::Upgrade(error) => write!(f, "the upgrade failed: {error}"),
         }
     }
 }
@@ -84,6 +89,10 @@ pub enum DialPoll {
 }
 
 /// What a received packet did to a dial.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the core allocates nothing to box into; the event is moved once a packet"
+)]
 pub enum DialEvent {
     /// Nothing: not for this dial, forged, or too late.
     Ignored,
@@ -128,10 +137,18 @@ impl Established {
         &self.context
     }
 
-    /// The channel binding, equal to the responder's.
+    /// The Noise handshake hash, equal to the responder's. It is not the channel
+    /// binding: in version 2 the binding covers the upgrade too
+    /// (`PROTOCOL.md §3`).
     #[must_use]
-    pub const fn channel_binding(&self) -> &ChannelBinding {
+    pub const fn handshake_hash(&self) -> &[u8; 32] {
         &self.completed.handshake_hash
+    }
+
+    /// The Noise chaining key after the response, from which the upgrade
+    /// derives the session keys.
+    pub(crate) const fn chaining_key(&self) -> &[u8; 32] {
+        &self.completed.chaining_key
     }
 
     /// Whether the handshake opens a session, rather than renew it: always
@@ -186,6 +203,9 @@ pub struct Dial {
     /// reports if it gives up without a response (`PROTOCOL.md §2`). Anyone
     /// who saw a first contact can send one, so it ends nothing by itself.
     unsupported: Maybe<UnsupportedVersion>,
+    /// How the upgrade that follows authenticates the peer, as the endpoint
+    /// chose when it dialled.
+    pq: Maybe<BoundPq>,
 }
 
 impl crate::storage::Empty for Dial {
@@ -205,6 +225,7 @@ impl crate::storage::Empty for Dial {
         hurry: None,
         renewal: false,
         unsupported: Maybe::None,
+        pq: Maybe::None,
     };
 }
 
@@ -307,6 +328,20 @@ impl Dial {
         self.hurry = None;
         self.renewal = renewal;
         self.unsupported = Maybe::None;
+        self.pq = Maybe::None;
+    }
+
+    /// Names how the upgrade after this dial authenticates the peer.
+    pub(crate) fn set_pq(&mut self, pq: BoundPq) {
+        self.pq = Maybe::Some(pq);
+    }
+
+    /// How the upgrade after this dial authenticates the peer, once named.
+    pub(crate) fn pq(&self) -> Option<BoundPq> {
+        match self.pq {
+            Maybe::Some(pq) => Some(pq),
+            Maybe::None => None,
+        }
     }
 
     /// Writes the first contact of a dial made by [`Self::open`] in

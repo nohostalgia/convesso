@@ -27,6 +27,7 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 proptest = "1.11.0"
 serde_json = "1.0.151"
 snow = "0.10.0"
+trybuild = "1.0.127"
 
 [workspace.lints.rust]
 missing_docs = "warn"

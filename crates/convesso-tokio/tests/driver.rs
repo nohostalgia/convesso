@@ -470,7 +470,10 @@ struct Only(Vec<PeerId>);
 impl Admission for Only {
     fn admit(&mut self, peer: &PeerId, _context: &[u8]) -> Decision {
         if self.0.contains(peer) {
-            Decision::Accept { psk: None }
+            Decision::Accept {
+                psk: None,
+                pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+            }
         } else {
             Decision::Refuse {
                 code: RefusalCode::application(0x0123).unwrap(),

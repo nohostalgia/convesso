@@ -72,7 +72,7 @@ fn hmac(key: &[u8; HASHLEN], parts: &[&[u8]]) -> [u8; HASHLEN] {
 
 /// `HKDF(chaining_key, input_key_material, 3)` (§4.3); callers take the
 /// outputs they need.
-fn hkdf3(chaining_key: &[u8; HASHLEN], ikm: &[u8]) -> [[u8; HASHLEN]; 3] {
+pub(crate) fn hkdf3(chaining_key: &[u8; HASHLEN], ikm: &[u8]) -> [[u8; HASHLEN]; 3] {
     let mut temp = hmac(chaining_key, &[ikm]);
     let out1 = hmac(&temp, &[&[0x01]]);
     let out2 = hmac(&temp, &[&out1, &[0x02]]);
@@ -280,8 +280,9 @@ pub(crate) struct Transport {
     pub(crate) recv: CipherState,
 }
 
-/// What a completed handshake leaves: the transport ciphers and the handshake
-/// hash, which is the channel binding.
+/// What a completed handshake leaves: the transport ciphers (the classical
+/// keys), the handshake hash and the chaining key, from which the upgrade
+/// derives the session keys (`PROTOCOL.md §3`).
 #[allow(
     dead_code,
     reason = "the transport ciphers are consumed by the sessions"
@@ -289,6 +290,13 @@ pub(crate) struct Transport {
 pub(crate) struct Completed {
     pub(crate) transport: Transport,
     pub(crate) handshake_hash: [u8; HASHLEN],
+    pub(crate) chaining_key: [u8; HASHLEN],
+}
+
+impl Drop for Completed {
+    fn drop(&mut self) {
+        self.chaining_key.zeroize();
+    }
 }
 
 impl Completed {
@@ -299,6 +307,7 @@ impl Completed {
             recv: CipherState::EMPTY,
         },
         handshake_hash: [0; HASHLEN],
+        chaining_key: [0; HASHLEN],
     };
 }
 
@@ -491,6 +500,7 @@ pub(crate) fn write_response(
                 recv: initiator_to_responder,
             },
             handshake_hash: state.h,
+            chaining_key: state.ck,
         },
         DHLEN + payload_len,
     ))
@@ -536,6 +546,7 @@ pub(crate) fn read_response(
                 recv: responder_to_initiator,
             },
             handshake_hash: state.h,
+            chaining_key: state.ck,
         },
         payload_len,
     ))

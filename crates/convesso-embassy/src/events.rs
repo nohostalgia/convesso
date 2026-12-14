@@ -291,10 +291,7 @@ impl<'d, const E: usize, const H: usize> EventQueue<'d, E, H> {
     /// not fit, or would overtake what waits aside, is dropped. Returns
     /// whether it was dropped.
     pub(crate) fn push_or_hold(&mut self, event: Event<'_>) -> bool {
-        let data = matches!(
-            event,
-            Event::Context(ContextEvent::Datagram { .. })
-        );
+        let data = matches!(event, Event::Context(ContextEvent::Datagram { .. }));
         #[cfg(feature = "stream")]
         let data = data || matches!(event, Event::Context(ContextEvent::Message { .. }));
         if data {

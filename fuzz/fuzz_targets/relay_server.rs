@@ -17,6 +17,7 @@ use convesso_core::relay::Link;
 use convesso_core::relay::framing::PREAMBLE;
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
 use convesso_relay::{Action, Config, Open, Relay};
 use libfuzzer_sys::fuzz_target;
 
@@ -63,7 +64,13 @@ impl Entropy for Counter {
 struct Accept;
 impl Admission for Accept {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> convesso_core::pq::BoundPq {
+        convesso_core::pq::BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -112,10 +119,10 @@ fn exchange(
         }
         loop {
             let mut out = [0u8; 2048];
-            match client.poll(now, &mut Accept, entropy, &mut out) {
+            match ToyKem::new([0; 64]).poll(client, now, &mut Accept, entropy, &mut out) {
                 Poll::Transmit { len, .. } => to_relay.push(out[..len].to_vec()),
                 Poll::Event(_) | Poll::OpenRelayLink | Poll::CloseRelayLink => {}
-                Poll::Wait(_) | Poll::Idle => break,
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
             }
         }
         if to_relay.is_empty() {
@@ -173,8 +180,8 @@ fuzz_target!(|data: &[u8]| {
                 let packet = if bytes.is_empty() { &[1u8][..] } else { bytes };
                 let mut out = [0u8; 2048];
                 out[..packet.len()].copy_from_slice(packet);
-                let peer =
-                    Address::parse(recipient).map_or(client.identity().unwrap().peer_id(), |a| a.peer_id());
+                let peer = Address::parse(recipient)
+                    .map_or(client.identity().unwrap().peer_id(), |a| a.peer_id());
                 if let Ok(Output::Transmit { len, .. }) = client.through_relay(
                     peer,
                     packet.len(),

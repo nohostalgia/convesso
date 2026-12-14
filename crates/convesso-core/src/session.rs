@@ -379,6 +379,10 @@ pub(crate) struct Session<W> {
     pub(crate) current: Maybe<KeyPair<W>>,
     pub(crate) previous: Maybe<KeyPair<W>>,
     pub(crate) last_source: Option<SourceKey>,
+    /// Where the peer's last packet of an upgrade in flight came from: the
+    /// responder answers there, as it answered the first contact, whatever
+    /// the session's paths.
+    pub(crate) upgrade_source: Option<SourceKey>,
     /// Set when this side completed a handshake as initiator and owes the
     /// responder its confirming packet.
     pub(crate) confirm: bool,
@@ -411,9 +415,12 @@ pub(crate) struct Session<W> {
     /// The peer's candidates, and what it was told of ours
     /// (`PROTOCOL.md §7`). Forgotten with the keys.
     pub(crate) paths: PeerPaths,
-    /// The channel binding of the handshake that gave the session keys when
-    /// it had none (`PROTOCOL.md §5`). Forgotten with the keys.
+    /// The channel binding of the upgrade that gave the session keys when
+    /// it had none (`PROTOCOL.md §3`, §5). Forgotten with the keys.
     pub(crate) binding: Option<ChannelBinding>,
+    /// The `pq_key_hash` of the peer's static KEM key, when the upgrade that
+    /// opened the session authenticated it. Forgotten with the keys.
+    pub(crate) peer_pq_hash: Option<[u8; 32]>,
     /// Its entry in the endpoint's index of deadlines.
     pub(crate) deadline: Option<Instant>,
 }
@@ -426,6 +433,7 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         current: Maybe::None,
         previous: Maybe::None,
         last_source: None,
+        upgrade_source: None,
         confirm: false,
         rekey: false,
         signalled: false,
@@ -440,6 +448,7 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         accepted: false,
         paths: PeerPaths::new(),
         binding: None,
+        peer_pq_hash: None,
         deadline: None,
     };
 }
@@ -486,6 +495,7 @@ impl<W: ReplayWindow> Session<W> {
         }
         self.paths = PeerPaths::new();
         self.binding = None;
+        self.peer_pq_hash = None;
         self.connected = false;
     }
 

@@ -2,7 +2,7 @@
 //! once (`DESIGN.md §2`). A counting allocator checks that a day of sessions
 //! opening and going idle allocates nothing after the start.
 
-#![cfg(all(feature = "alloc", feature = "ed25519-seed"))]
+#![cfg(all(feature = "alloc", feature = "ed25519-seed", feature = "toy-kem"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,6 +20,7 @@ use convesso_core::handshake::{Admission, Decision, Entropy};
 use convesso_core::identity::{Identity, PeerId};
 use convesso_core::storage::{Boot, Sizes};
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
 
 /// Counts the allocations each thread makes, so that the tests running beside
 /// the one measured count nothing in it.
@@ -54,7 +55,13 @@ struct Accept;
 
 impl Admission for Accept {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> convesso_core::pq::BoundPq {
+        convesso_core::pq::BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -134,7 +141,13 @@ impl Pair {
             let mut moved = false;
             for i in 0..2 {
                 let mut out = [0u8; 2048];
-                match self.nodes[i].poll(now, &mut Accept, &mut self.entropy[i], &mut out) {
+                match ToyKem::new([0; 64]).poll(
+                    &mut self.nodes[i],
+                    now,
+                    &mut Accept,
+                    &mut self.entropy[i],
+                    &mut out,
+                ) {
                     Poll::Transmit {
                         to: To::Direct(_) | To::Source,
                         len,
@@ -147,7 +160,11 @@ impl Pair {
                         self.received += 1;
                     }
                     Poll::Event(_) | Poll::Transmit { .. } => moved = true,
-                    Poll::Wait(_) | Poll::Idle | Poll::OpenRelayLink | Poll::CloseRelayLink => {}
+                    Poll::Wait(_)
+                    | Poll::Idle
+                    | Poll::OpenRelayLink
+                    | Poll::CloseRelayLink
+                    | Poll::Kem(_) => {}
                 }
             }
             if !moved {

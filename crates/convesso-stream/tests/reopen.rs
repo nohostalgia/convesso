@@ -41,7 +41,10 @@ fn identity(i: usize) -> Identity {
 struct Open;
 impl Admission for Open {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
     }
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
@@ -175,8 +178,7 @@ impl Net {
     }
 
     fn launch(&mut self, from_a: bool, packet: &[u8]) {
-        if packet.first() == Some(&0x01) && packet.get(1).is_some_and(|t| *t == 0x01 || *t == 0x05)
-        {
+        if packet.first() == Some(&0x02) && packet.get(1) == Some(&0x01) {
             self.node(from_a).first_contacts += 1;
         }
         if !self.cut {

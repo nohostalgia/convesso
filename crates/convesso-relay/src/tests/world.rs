@@ -72,7 +72,10 @@ pub(crate) struct AcceptAll;
 
 impl Admission for AcceptAll {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+        }
     }
 }
 

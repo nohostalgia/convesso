@@ -18,8 +18,8 @@ use crate::dos::{Source, SourceKey};
 use crate::handshake::messages::{TYPE_RESPONSE, is_first_contact_type};
 use crate::handshake::{
     Access, Admission, ChannelBinding, Context, ContextTooLong, Decision, Dial, DialError,
-    DialEvent, DialPoll, Entropy, Established, INDEX_LEN, Index, Responder,
-    ResponderError, ResponderOutput, Standing,
+    DialEvent, DialPoll, Entropy, Established, INDEX_LEN, Index, Responder, ResponderError,
+    ResponderOutput, Standing,
 };
 use crate::identity::{Address, Identity, PeerId};
 use crate::paths::PathKind;
@@ -28,6 +28,10 @@ use crate::session::{KeyPair, QueueFull, Session};
 use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
 use crate::transport::{self, OVERHEAD, ReplayWindow, TYPE_TRANSPORT, inner};
+use crate::upgrade::{
+    COINS_LEN, Finished, KemHandle, KemRequest, KemResult, Next, Received, SEED_LEN, Start,
+    Upgrade, UpgradeError,
+};
 use crate::wire::{self, Classified, Version, VersionNotSupported};
 
 mod direct;
@@ -48,6 +52,7 @@ use relayed::{Answer, RelayClient};
 
 type Key = (PeerId, Context);
 type SessionOf<C> = Session<<C as Config>::ReplayWindow>;
+type UpgradeOf<C> = Maybe<Upgrade<<C as Config>::ReplayWindow>>;
 
 /// What an index names: a dial's attempt, or a session's key pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,10 @@ impl crate::storage::Empty for Owner {
 /// The library's close code for a session closed to make room for another
 /// (`PROTOCOL.md §5`), sent as `02 00`.
 pub const CLOSE_TO_MAKE_ROOM: u16 = 0x0002;
+
+/// The library's close code for an upgrade that failed (`PROTOCOL.md §3`),
+/// sent under the classical keys as `03 00`.
+pub const CLOSE_UPGRADE_FAILED: u16 = 0x0003;
 
 /// A close with its inner type and code: what an eviction sends.
 const FAREWELL_LEN: usize = OVERHEAD + 2;
@@ -94,6 +103,19 @@ impl crate::storage::Empty for Farewell {
     };
 }
 
+/// Which of the pairs that may hold an index opened a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Under {
+    /// The session's current pair.
+    Current,
+    /// The session's previous pair.
+    Previous,
+    /// An upgrade's session keys, before their first packet.
+    Derived,
+    /// An upgrade's classical keys.
+    Classical,
+}
+
 /// Where a new session would go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -119,6 +141,7 @@ enum Room {
 fn room<C: Config>(
     sessions: &Sessions<C>,
     dials: &C::Dials<Key, Dial>,
+    upgrades: &C::Upgrades<Key, UpgradeOf<C>>,
     queues: &Queues<C>,
     relay: Option<Key>,
     farewell_free: bool,
@@ -145,6 +168,7 @@ fn room<C: Config>(
         let spared = Some(*held) == relay
             || session.held
             || dials.get(held).is_some()
+            || upgrades.get(held).is_some()
             || !queues.is_empty(held)
             || session.closing.is_some();
         let active = session.last_active().unwrap_or(Instant::from_millis(0));
@@ -177,6 +201,10 @@ impl<P: Admission, H: FnMut(&PeerId, &[u8]) -> bool> Admission for Roomy<'_, P, 
 
     fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<crate::handshake::Psk> {
         self.inner.psk(peer, context)
+    }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> crate::pq::BoundPq {
+        self.inner.pq(peer, context)
     }
 }
 
@@ -405,6 +433,9 @@ pub enum Poll<D = To> {
     OpenRelayLink,
     /// Close the TCP link to the pinned relay. Nothing is reported back.
     CloseRelayLink,
+    /// Run this KEM operation, between the endpoint's calls, and answer with
+    /// [`Endpoint::kem_done`] (`PROTOCOL.md §3`).
+    Kem(KemRequest),
     /// Nothing until this instant, or a packet.
     Wait(Instant),
     /// Nothing until a packet or a send: no deadline at all.
@@ -544,6 +575,11 @@ pub struct Endpoint<C: Config> {
     excluded: C::Excluded<(IpAddr, u8), ()>,
     /// The settings of the contexts that have any, served or dialled in.
     settings: C::Contexts<Context, Settings>,
+    /// The post-quantum upgrades in flight, by session (`PROTOCOL.md §3`).
+    upgrades: C::Upgrades<Key, UpgradeOf<C>>,
+    /// The `pq_key_hash` of this node's static KEM key, which its driver
+    /// keeps.
+    pq_key: Maybe<[u8; 32]>,
     /// Whether each poll checks the index against a walk of every session.
     #[cfg(any(test, feature = "testing"))]
     check_index: bool,
@@ -587,6 +623,8 @@ impl<C: Config> Endpoint<C> {
         own: direct::Own::new(),
         excluded: <C::Excluded<(IpAddr, u8), ()> as Table<(IpAddr, u8), ()>>::EMPTY,
         settings: <C::Contexts<Context, Settings> as Table<Context, Settings>>::EMPTY,
+        upgrades: <C::Upgrades<Key, UpgradeOf<C>> as Table<Key, UpgradeOf<C>>>::EMPTY,
+        pq_key: Maybe::None,
         #[cfg(any(test, feature = "testing"))]
         check_index: true,
     };
@@ -602,6 +640,7 @@ impl<C: Config> Endpoint<C> {
         }
         self.responder.reserve(sizes);
         self.dials.reserve(sizes.dials);
+        self.upgrades.reserve(sizes.upgrades);
         self.fans.reserve(sizes.dials);
         self.sessions.reserve(sizes.sessions);
         self.queues.reserve(sizes.queues);
@@ -647,6 +686,26 @@ impl<C: Config> Endpoint<C> {
     #[cfg(any(test, feature = "testing"))]
     pub fn set_index_check(&mut self, on: bool) {
         self.check_index = on;
+    }
+
+    /// Seals `data` as an `inner_type` packet under the classical keys of
+    /// the upgrade with `peer` in `context`, as this side would send it: as
+    /// an attacker who broke X25519 could, for fuzzing what the peer does
+    /// with any packet under them. `None` without such an upgrade.
+    #[cfg(feature = "testing")]
+    pub fn seal_under_upgrade(
+        &mut self,
+        peer: PeerId,
+        context: &[u8],
+        inner_type: u8,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let context = Context::new(context).ok()?;
+        match self.upgrades.get_mut(&(peer, context)) {
+            Some(Maybe::Some(upgrade)) => upgrade.seal(inner_type, data, out),
+            _ => None,
+        }
     }
 
     /// Serves `context`, reached under `access`, while the endpoint runs. A
@@ -857,14 +916,20 @@ impl<C: Config> Endpoint<C> {
                 Some(kind) if is_first_contact_type(kind) => {
                     self.first_contact(packet, source, now, policy, entropy, out)
                 }
-                Some(TYPE_RESPONSE) => self.route_to_dial(packet, 2 + INDEX_LEN, source, now),
-                Some(crate::dos::TYPE_COOKIE_REPLY) => self.route_to_dial(packet, 2, source, now),
-                Some(TYPE_TRANSPORT) => self.transport(packet, source, now, out),
+                Some(TYPE_RESPONSE) => {
+                    self.route_to_dial(packet, 2 + INDEX_LEN, source, now, entropy)
+                }
+                Some(crate::dos::TYPE_COOKIE_REPLY) => {
+                    self.route_to_dial(packet, 2, source, now, entropy)
+                }
+                Some(TYPE_TRANSPORT) => self.transport(packet, source, now, entropy, out),
                 Some(transport::TYPE_UNKNOWN_INDEX) => self.index_unknown_there(packet, now),
                 _ => Output::Nothing,
             },
             Classified::Version(_) => self.first_contact(packet, source, now, policy, entropy, out),
-            Classified::VersionNotSupported => self.version_not_supported(packet, source, now),
+            Classified::VersionNotSupported => {
+                self.version_not_supported(packet, source, now, entropy)
+            }
             Classified::Drop => Output::Nothing,
         }
     }
@@ -883,14 +948,19 @@ impl<C: Config> Endpoint<C> {
         let Some(me) = self.responder.identity().map(Identity::peer_id) else {
             return Output::Nothing;
         };
-        let (sessions, dials) = (&self.sessions, &self.dials);
+        let (sessions, dials, upgrades) = (&self.sessions, &self.dials, &self.upgrades);
         // The side that loses answers the winner's opening, and keeps its own
         // dial until the winner's handshake is confirmed (`confirming_packet`),
         // so that an opening that never confirms, a replayed one above all,
         // stops nothing.
         let standing = |peer: &PeerId, context: &Context, renewal: bool| {
             let key = (*peer, *context);
-            if !renewal && me > *peer && dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
+            // The winner's opening is still its own once its dial completed,
+            // for as long as its upgrade runs.
+            let opening = dials.get(&key).is_some_and(|dial| !dial.is_renewal())
+                || matches!(upgrades.get(&key), Some(Maybe::Some(upgrade))
+                    if !upgrade.is_responder() && upgrade.opens && !upgrade.is_done());
+            if !renewal && me > *peer && opening {
                 return Standing::Ignore;
             }
             let live = sessions
@@ -914,6 +984,7 @@ impl<C: Config> Endpoint<C> {
                     room::<C>(
                         sessions,
                         dials,
+                        upgrades,
                         queues,
                         relay,
                         farewell_free,
@@ -941,6 +1012,7 @@ impl<C: Config> Endpoint<C> {
         at: usize,
         source: Source<'_>,
         now: Instant,
+        entropy: &mut impl Entropy,
     ) -> Output<'a, Hop> {
         let Some(index) = crate::handshake::messages::index_at(packet, at) else {
             return Output::Nothing;
@@ -948,7 +1020,7 @@ impl<C: Config> Endpoint<C> {
         let Some(Owner::Dial(peer, context)) = self.owner(index) else {
             return Output::Nothing;
         };
-        self.dial_event((peer, context), packet, source, now)
+        self.dial_event((peer, context), packet, source, now, entropy)
     }
 
     fn version_not_supported<'a>(
@@ -956,6 +1028,7 @@ impl<C: Config> Endpoint<C> {
         packet: &[u8],
         source: Source<'_>,
         now: Instant,
+        entropy: &mut impl Entropy,
     ) -> Output<'a, Hop> {
         let Ok(answer) = VersionNotSupported::decode(packet) else {
             return Output::Nothing;
@@ -967,7 +1040,7 @@ impl<C: Config> Endpoint<C> {
             }
         });
         match found {
-            Some(key) => self.dial_event(key, packet, source, now),
+            Some(key) => self.dial_event(key, packet, source, now, entropy),
             None => Output::Nothing,
         }
     }
@@ -978,6 +1051,7 @@ impl<C: Config> Endpoint<C> {
         packet: &[u8],
         source: Source<'_>,
         now: Instant,
+        entropy: &mut impl Entropy,
     ) -> Output<'a, Hop> {
         let Some(identity) = self.responder.identity() else {
             return Output::Nothing;
@@ -988,38 +1062,39 @@ impl<C: Config> Endpoint<C> {
         match dial.handle(identity, packet, now) {
             DialEvent::Ignored => Output::Nothing,
             DialEvent::Established(established) => {
-                self.establish(key, &established, source.key(), now)
+                self.establish(key, &established, source.key(), now, entropy)
             }
             DialEvent::Failed(error) => Output::Event(self.dial_failed(key, error)),
         }
     }
 
-    /// An initiator's handshake completed: its keys become the session's current
-    /// pair, and the responder is owed a confirming packet.
+    /// An initiator's handshake completed: its keys, the classical keys,
+    /// carry the post-quantum upgrade, and the session takes the keys the
+    /// upgrade derives once it completes (`PROTOCOL.md §3`).
     fn establish<'a>(
         &mut self,
         key: Key,
         established: &Established,
         source: Option<SourceKey>,
         now: Instant,
+        entropy: &mut impl Entropy,
     ) -> Output<'a, Hop> {
-        let address = self.dials.get(&key).map(|dial| *dial.remote());
+        let (address, pq, started) = match self.dials.get(&key) {
+            Some(dial) => (Some(*dial.remote()), dial.pq(), dial.started()),
+            None => (None, None, now),
+        };
         let source = source.filter(|source| self.may_be_path(Some(*source)));
         self.remove_dial(key);
-        let Some(keys) = established.keys() else {
+        let (Some(keys), Some(pq)) = (established.keys(), pq) else {
             return Output::Nothing;
         };
-        let pair = KeyPair::new(
+        let classical = KeyPair::new(
             keys,
             established.local_index(),
             established.remote_index(),
             now,
             true,
         );
-        let local_index = pair.local_index;
-        if let Some(relay) = self.relay.as_mut().filter(|relay| relay.is(&key)) {
-            relay.register_due |= relay.link_open();
-        }
         // Held since the dial started, and spared by evictions while it ran.
         let Some(session) = self.session_for(key, now) else {
             return Output::Nothing;
@@ -1032,22 +1107,180 @@ impl<C: Config> Endpoint<C> {
         if source.is_some() {
             session.last_source = source;
         }
-        session.accepted = false;
-        // A handshake both ends agreed opens the session starts its life: a
-        // connection, whether it had no keys or keys the new ones replace.
-        let first = established.opens();
+        let start = Start {
+            classical,
+            responder: false,
+            peer: key.0,
+            opens: established.opens(),
+            pq,
+            own_key: self.pq_key.into(),
+            chaining_key: *established.chaining_key(),
+            handshake_hash: *established.handshake_hash(),
+            // The dial's time, from its first contact, covers its upgrade.
+            deadline: started.saturating_add(crate::handshake::GIVE_UP_AFTER),
+        };
+        // One ephemeral key pair per dial, from its seed.
+        let mut seed = [0u8; SEED_LEN];
+        entropy.fill(&mut seed);
+        let mut coins = [0u8; COINS_LEN];
+        entropy.fill(&mut coins);
+        let upgrade = Upgrade::new(start, seed, coins);
+        zeroize::Zeroize::zeroize(&mut seed);
+        zeroize::Zeroize::zeroize(&mut coins);
+        if !self.begin_upgrade(key, upgrade) {
+            return self
+                .upgrade_failed(key, UpgradeError::Busy, false)
+                .map_or(Output::Nothing, Output::Event);
+        }
+        Output::Nothing
+    }
+
+    /// Keeps `upgrade` for `key`'s session, in place of one in flight:
+    /// false when no room is left for it.
+    fn begin_upgrade(&mut self, key: Key, upgrade: Upgrade<C::ReplayWindow>) -> bool {
+        self.remove_upgrade(key);
+        let index = upgrade.index();
+        let Ok(slot) = self.upgrades.insert_empty(key) else {
+            return false;
+        };
+        *slot = Maybe::Some(upgrade);
+        if C::INDEXED {
+            // Unbounded: an index always finds room.
+            let _ = self.indices.insert(index, Owner::Session(key.0, key.1));
+        }
+        self.sessions.touch(&key);
+        true
+    }
+
+    /// Drops `key`'s upgrade, and with it its classical keys and what waits
+    /// for its KEM operation.
+    fn remove_upgrade(&mut self, key: Key) {
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get(&key) else {
+            return;
+        };
+        let index = upgrade.index();
+        // The initiator's session keys keep the classical keys' index.
+        let kept = self.sessions.get(&key).is_some_and(|session| {
+            [session.current.as_ref(), session.previous.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|pair| pair.local_index == index)
+        });
+        if C::INDEXED && !kept {
+            self.indices.remove(&index);
+        }
+        self.upgrades.discard(&key);
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.upgrade_source = None;
+        }
+        self.sessions.touch(&key);
+    }
+
+    /// `key`'s upgrade failed, its close sent when it was owed: it is
+    /// dropped, and the initiator's application told its dial failed
+    /// (`PROTOCOL.md §3`). The responder's application never heard of it.
+    fn upgrade_failed(
+        &mut self,
+        key: Key,
+        error: UpgradeError,
+        responder: bool,
+    ) -> Option<Event<'static>> {
+        self.remove_upgrade(key);
+        if responder {
+            return None;
+        }
+        if let Some(relay) = self.relay.as_mut()
+            && relay.is(&key)
+        {
+            relay.session_failed();
+        }
+        self.queues.clear(&key);
+        Some(Event::ReopenFailed {
+            peer: key.0,
+            context: key.1,
+            error: DialError::Upgrade(error),
+        })
+    }
+
+    /// `key`'s upgrade has every object: its session keys are derived, and
+    /// kept apart until the first packet under them. The responder sends
+    /// one at once, its confirmation; the initiator uses them only once it
+    /// opens a packet under them, so that keys that do not agree carry
+    /// nothing (`PROTOCOL.md §3`).
+    fn complete_upgrade(&mut self, key: Key, now: Instant, out: &mut [u8]) -> Option<Poll<Hop>> {
+        let to = self.upgrade_hop(key, now);
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
+            return None;
+        };
+        let Finished {
+            keys,
+            binding,
+            mut resumption,
+            peer_pq_hash,
+        } = upgrade.finish(now);
+        zeroize::Zeroize::zeroize(&mut resumption);
+        upgrade.derived = Some(keys);
+        upgrade.result = Some((binding, peer_pq_hash));
+        if upgrade.is_responder() {
+            let len = upgrade.seal_confirmation(out)?;
+            return Some(Poll::Transmit { to, len });
+        }
+        // The responder's confirmation may have come first.
+        let (len, mut early) = upgrade.take_early()?;
+        let pair = upgrade.derived.as_mut()?;
+        let packet = early.get_mut(..len)?;
+        let header = transport::parse_header(packet).ok()?;
+        if !pair.window.may_accept(header.counter) || transport::open(&pair.recv, packet).is_err() {
+            return None;
+        }
+        pair.window.accept(header.counter);
+        pair.received += 1;
+        let opens = self.upgrade_confirmed(key)?;
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.last_heard = Some(now);
+        }
+        opens.then_some(Poll::Event(Event::Connected {
+            peer: key.0,
+            context: key.1,
+        }))
+    }
+
+    /// The first packet under `key`'s session keys came: the session takes
+    /// them, and the classical keys are erased. The initiator owes its
+    /// address under them, which confirms them to the responder. Returns
+    /// whether the upgrade opened the session.
+    fn upgrade_confirmed(&mut self, key: Key) -> Option<bool> {
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
+            return None;
+        };
+        let (Some(pair), Some((binding, peer_pq_hash))) =
+            (upgrade.derived.take(), upgrade.result.take())
+        else {
+            return None;
+        };
+        let (opens, responder) = (upgrade.opens, upgrade.is_responder());
+        let queued = !self.queues.is_empty(&key);
+        let session = self.sessions.get_mut(&key)?;
+        session.accepted = responder;
+        let local_index = pair.local_index;
         let replaced = session.current.as_ref().map(|pair| pair.remote_index);
         let remote_index = pair.remote_index;
-        let freed = session.promote(pair, established.channel_binding(), first);
-        session.connected |= first;
-        // The first datagram in the queue confirms as well as a keepalive would.
-        let queued = !self.queues.is_empty(&key);
-        if let Some(session) = self.sessions.get_mut(&key) {
+        // A handshake both ends agreed opens the session starts its life: a
+        // connection, whether it had no keys or keys the new ones replace.
+        let freed = session.promote(pair, &binding, opens);
+        session.connected |= opens;
+        if opens {
+            session.peer_pq_hash = peer_pq_hash;
+        }
+        if !responder {
+            // The first datagram in the queue confirms as well as a
+            // keepalive would.
             session.confirm = !queued;
-            // Its address goes first, and confirms the handshake: the
-            // responder may know this side by `PeerId` only.
+            // Its address goes first: the responder may know this side by
+            // `PeerId` only.
             session.owes_address = true;
         }
+        self.remove_upgrade(key);
         if C::INDEXED {
             if let Some(index) = freed {
                 self.indices.remove(&index);
@@ -1058,13 +1291,63 @@ impl<C: Config> Endpoint<C> {
                 .insert(local_index, Owner::Session(key.0, key.1));
             self.track_remote(key, replaced, remote_index);
         }
-        if first {
-            Output::Event(Event::Connected {
-                peer: key.0,
-                context: key.1,
-            })
-        } else {
-            Output::Nothing
+        // The peer's opening gave the session keys while this side's own
+        // was in flight, as the winner of a crossing does: the dial ends
+        // without an event, and what it queued goes under the keys.
+        if responder && self.dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
+            self.remove_dial(key);
+        }
+        if let Some(relay) = self.relay.as_mut().filter(|relay| relay.is(&key)) {
+            relay.register_due |= relay.link_open();
+        }
+        self.sessions.touch(&key);
+        Some(opens)
+    }
+
+    /// Where `key`'s upgrade sends at `now`: the session's route, but the
+    /// responder answers where the upgrade comes from, as it answered the
+    /// first contact.
+    fn upgrade_hop(&self, key: Key, now: Instant) -> Hop {
+        let relayed = self.relay.is_some();
+        let responder = matches!(
+            self.upgrades.get(&key),
+            Some(Maybe::Some(upgrade)) if upgrade.is_responder()
+        );
+        let last_source = self.sessions.get(&key).and_then(|session| {
+            session
+                .upgrade_source
+                .filter(|_| responder)
+                .or_else(|| direct::route_source(key.0, session, now, relayed))
+        });
+        Hop::Peer {
+            peer: key.0,
+            last_source,
+            attempt: None,
+        }
+    }
+
+    /// What `key`'s upgrade does next at `now`, if anything.
+    fn upgrade_step(&mut self, key: Key, now: Instant, out: &mut [u8]) -> Option<Poll<Hop>> {
+        let to = self.upgrade_hop(key, now);
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
+            return None;
+        };
+        let responder = upgrade.is_responder();
+        match upgrade.next(now, out) {
+            Next::Kem(request) => Some(Poll::Kem(request)),
+            Next::Send(len) => Some(Poll::Transmit { to, len }),
+            Next::Complete => self.complete_upgrade(key, now, out),
+            Next::Failed(error, tell) => {
+                if tell && let Some(len) = upgrade.seal_close(CLOSE_UPGRADE_FAILED, out) {
+                    return Some(Poll::Transmit { to, len });
+                }
+                self.upgrade_failed(key, error, responder).map(Poll::Event)
+            }
+            Next::Expired => {
+                self.remove_upgrade(key);
+                None
+            }
+            Next::Wait => None,
         }
     }
 
@@ -1095,6 +1378,7 @@ impl<C: Config> Endpoint<C> {
         packet: &'a mut [u8],
         source: Source<'_>,
         now: Instant,
+        entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Output<'a, Hop> {
         let Ok(header) = transport::parse_header(packet) else {
@@ -1105,7 +1389,7 @@ impl<C: Config> Endpoint<C> {
                 self.session_packet((peer, context), packet, header, source, now, out)
             }
             Some(Owner::Dial(..)) => Output::Nothing,
-            None => self.confirming_packet(packet, header, source, now, out),
+            None => self.confirming_packet(packet, header, source, now, entropy, out),
         }
     }
 
@@ -1190,7 +1474,11 @@ impl<C: Config> Endpoint<C> {
         Output::Nothing
     }
 
-    /// A packet under one of a session's key pairs.
+    /// A packet under one of a session's key pairs, or an upgrade's: the
+    /// session keys of an upgrade, which its first packet confirms, or the
+    /// classical keys, which carry nothing but the upgrade
+    /// (`PROTOCOL.md §3`). The pairs of one handshake share its index, so each
+    /// is tried in turn; a packet opens in place only under its own.
     fn session_packet<'a>(
         &mut self,
         key: Key,
@@ -1201,39 +1489,75 @@ impl<C: Config> Endpoint<C> {
         out: &mut [u8],
     ) -> Output<'a, Hop> {
         let path = self.may_be_path(source.key());
+        let index = header.receiver_index;
         let Some(session) = self.sessions.get_mut(&key) else {
             return Output::Nothing;
         };
-        let current = session
-            .current
-            .as_ref()
-            .is_some_and(|pair| pair.local_index == header.receiver_index);
-        let pair = [session.current.as_mut(), session.previous.as_mut()]
-            .into_iter()
-            .flatten()
-            .find(|pair| pair.local_index == header.receiver_index);
-        let Some(pair) = pair.filter(|pair| pair.live(now)) else {
-            return self.index_unknown_here(header.receiver_index, now, out);
+        let upgrade = match self.upgrades.get_mut(&key) {
+            Some(Maybe::Some(upgrade)) => Some(upgrade),
+            _ => None,
         };
-        if !pair.window.may_accept(header.counter) {
-            return Output::Nothing;
+        let (derived, classical) = match upgrade {
+            Some(upgrade) => (upgrade.derived.as_mut(), Some(&mut upgrade.classical)),
+            None => (None, None),
+        };
+        let mut held = false;
+        let mut opened = None;
+        for (under, pair) in [
+            (Under::Current, session.current.as_mut()),
+            (Under::Previous, session.previous.as_mut()),
+            (Under::Derived, derived),
+            (Under::Classical, classical),
+        ] {
+            let Some(pair) = pair.filter(|pair| pair.local_index == index && pair.live(now)) else {
+                continue;
+            };
+            held = true;
+            if !pair.window.may_accept(header.counter) {
+                continue;
+            }
+            let newest = pair
+                .window
+                .highest()
+                .is_none_or(|highest| header.counter > highest);
+            if transport::open(&pair.recv, packet).is_ok() {
+                pair.window.accept(header.counter);
+                pair.received += 1;
+                opened = Some((under, newest));
+                break;
+            }
         }
-        let newest = pair
-            .window
-            .highest()
-            .is_none_or(|highest| header.counter > highest);
-        let Ok(opened) = transport::open(&pair.recv, packet) else {
+        let Some((under, newest)) = opened else {
+            if !held {
+                return self.index_unknown_here(index, now, out);
+            }
+            // Perhaps the responder's confirmation, ahead of the keys.
+            if let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key)
+                && upgrade.index() == index
+            {
+                upgrade.keep_early(packet);
+            }
             return Output::Nothing;
         };
-        pair.window.accept(header.counter);
-        pair.received += 1;
+        let (inner_type, data) = transport::opened_in_place(packet);
         session.last_heard = Some(now);
+        match under {
+            Under::Classical => {
+                session.upgrade_source = source.key();
+                self.upgrade_packet(key, inner_type, data);
+                return Output::Nothing;
+            }
+            Under::Derived => {
+                return self.confirm_upgrade(key, inner_type, data, source, path, now, out);
+            }
+            Under::Current | Under::Previous => {}
+        }
         heard(
             session,
-            opened.inner_type,
+            inner_type,
             source,
             path,
-            newest && current,
+            newest && under == Under::Current,
             newest,
             now,
         );
@@ -1245,27 +1569,93 @@ impl<C: Config> Endpoint<C> {
             source,
             now,
         };
-        self.deliver(key, opened.inner_type, opened.data, arrival, out)
+        self.deliver(key, inner_type, data, arrival, out)
     }
 
-    /// A packet under a pending handshake's keys: the initiator confirms it.
+    /// A packet under an upgrade's classical keys: an object or a state goes
+    /// to the upgrade, a close ends it, and anything else is dropped
+    /// (`PROTOCOL.md §3`). None of it moves a path.
+    fn upgrade_packet(&mut self, key: Key, inner_type: u8, data: &[u8]) {
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
+            return;
+        };
+        match (inner_type, data) {
+            (inner::UPGRADE_OBJECT | inner::UPGRADE_STATE, data) => {
+                if let Received::Failed(error) = upgrade.receive(inner_type, data) {
+                    upgrade.fail(error, true);
+                }
+            }
+            (inner::CLOSE, &[lo, hi]) if u16::from_le_bytes([lo, hi]) != 0 => {
+                upgrade.fail(UpgradeError::Closed(u16::from_le_bytes([lo, hi])), false);
+            }
+            _ => {}
+        }
+        self.sessions.touch(&key);
+    }
+
+    /// The peer's first packet under the session keys of `key`'s upgrade:
+    /// the session takes them, the classical keys are erased, and the packet
+    /// is handled as the session's (`PROTOCOL.md §3`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the packet, where it came from, and the session's state"
+    )]
+    fn confirm_upgrade<'a>(
+        &mut self,
+        key: Key,
+        inner_type: u8,
+        data: &'a [u8],
+        source: Source<'_>,
+        path: bool,
+        now: Instant,
+        out: &mut [u8],
+    ) -> Output<'a, Hop> {
+        let Some(opens) = self.upgrade_confirmed(key) else {
+            return Output::Nothing;
+        };
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return Output::Nothing;
+        };
+        // The first packet of the pair: the newest it has, and the pair is the
+        // session's current one from here.
+        heard(session, inner_type, source, path, true, true, now);
+        self.last_opened = Maybe::Some((key, true));
+        let relayed = matches!(source, Source::Relayed(_));
+        if relayed {
+            self.peer_session_opening(&key, now);
+        }
+        let arrival = Arrival {
+            connected: opens,
+            relayed,
+            source,
+            now,
+        };
+        self.deliver(key, inner_type, data, arrival, out)
+    }
+
+    /// A packet under a pending handshake's keys, the classical keys: the
+    /// initiator's first upgrade packet, which starts the responder's
+    /// upgrade (`PROTOCOL.md §3`). Anything else is dropped, the handshake
+    /// still pending.
     fn confirming_packet<'a>(
         &mut self,
         packet: &'a mut [u8],
         header: transport::Header,
         source: Source<'_>,
         now: Instant,
+        entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Output<'a, Hop> {
         let Some(pending) = self.responder.pending(header.receiver_index) else {
             return self.index_unknown_here(header.receiver_index, now, out);
         };
-        let Some(keys) = pending.keys() else {
+        let (Some(keys), Some(pq)) = (pending.keys(), pending.pq()) else {
             return Output::Nothing;
         };
         let (peer, context) = (*pending.peer(), *pending.context());
-        let binding = *pending.channel_binding();
         let opens = pending.opens();
+        let chaining_key = *pending.chaining_key();
+        let handshake_hash = *pending.handshake_hash();
         let mut pair: KeyPair<C::ReplayWindow> = KeyPair::new(
             keys,
             pending.responder_index(),
@@ -1279,12 +1669,20 @@ impl<C: Config> Endpoint<C> {
         let Ok(opened) = transport::open(&pair.recv, packet) else {
             return Output::Nothing;
         };
+        if !matches!(
+            opened.inner_type,
+            inner::UPGRADE_OBJECT | inner::UPGRADE_STATE
+        ) {
+            return Output::Nothing;
+        }
+        let (inner_type, data) = (opened.inner_type, opened.data);
         pair.window.accept(header.counter);
         pair.received = 1;
         let _ = self.responder.take_pending(header.receiver_index);
 
         let key = (peer, context);
         let path = self.may_be_path(source.key());
+        let own_key = self.pq_key.into();
         let Some(session) = self.session_for(key, now) else {
             // The room went while the handshake was pending: the initiator,
             // which holds these keys, is told rather than left sending into
@@ -1297,47 +1695,37 @@ impl<C: Config> Endpoint<C> {
                 None => Output::Nothing,
             };
         };
-        session.accepted = true;
-        // The first packet of a pending pair: the newest it has, and the
-        // pair is the session's current one from here.
-        heard(session, opened.inner_type, source, path, true, true, now);
-        let local_index = pair.local_index;
-        let first = opens;
-        let replaced = session.current.as_ref().map(|pair| pair.remote_index);
-        let remote_index = pair.remote_index;
-        let freed = session.promote(pair, &binding, opens);
-        session.connected |= first;
-        if C::INDEXED {
-            if let Some(index) = freed {
-                self.indices.remove(&index);
-            }
-            // Unbounded: an index always finds room.
-            let _ = self
-                .indices
-                .insert(local_index, Owner::Session(peer, context));
-            self.track_remote(key, replaced, remote_index);
+        // An opening answers where its upgrade comes from. A session with a
+        // path keeps it: the classical keys move none.
+        if session.last_source.is_none() && path {
+            session.last_source = source.key();
         }
-        self.last_opened = Maybe::Some((key, true));
-        // The peer's handshake gave the session keys while this side's own
-        // opening was in flight, as the winner of a crossing does: the dial
-        // ends without an event, and what it queued goes under the keys.
-        if self.dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
-            self.remove_dial(key);
-        }
-        if let Some(relay) = self.relay.as_mut().filter(|relay| relay.is(&key)) {
-            relay.register_due |= relay.link_open();
-        }
-        if matches!(source, Source::Relayed(_)) {
-            self.peer_session_opening(&key, now);
-        }
-        let relayed = matches!(source, Source::Relayed(_));
-        let arrival = Arrival {
-            connected: first,
-            relayed,
-            source,
-            now,
+        session.upgrade_source = source.key();
+        let deadline = pair.created.saturating_add(crate::handshake::GIVE_UP_AFTER);
+        let start = Start {
+            classical: pair,
+            responder: true,
+            peer,
+            opens,
+            pq,
+            own_key,
+            chaining_key,
+            handshake_hash,
+            deadline,
         };
-        self.deliver(key, opened.inner_type, opened.data, arrival, out)
+        // The coins to the ephemeral key, then to the initiator's static key.
+        let mut seed = [0u8; SEED_LEN];
+        entropy.fill(seed.get_mut(..COINS_LEN).unwrap_or_default());
+        let mut coins = [0u8; COINS_LEN];
+        entropy.fill(&mut coins);
+        let upgrade = Upgrade::new(start, seed, coins);
+        zeroize::Zeroize::zeroize(&mut seed);
+        zeroize::Zeroize::zeroize(&mut coins);
+        if !self.begin_upgrade(key, upgrade) {
+            return Output::Nothing;
+        }
+        self.upgrade_packet(key, inner_type, data);
+        Output::Nothing
     }
 
     /// What an opened packet means to its session.
@@ -1605,17 +1993,17 @@ impl<C: Config> Endpoint<C> {
             return Ok(Output::Nothing);
         }
         self.start_dial(key, &address, false, now, policy, entropy, out)
-        .map(|len| Output::Transmit {
-            to: Hop::Peer {
-                peer,
-                last_source: self
-                    .sessions
-                    .get(&key)
-                    .and_then(|s| direct::route_source(peer, s, now, self.relay.is_some())),
-                attempt: Some(0),
-            },
-            len,
-        })
+            .map(|len| Output::Transmit {
+                to: Hop::Peer {
+                    peer,
+                    last_source: self
+                        .sessions
+                        .get(&key)
+                        .and_then(|s| direct::route_source(peer, s, now, self.relay.is_some())),
+                    attempt: Some(0),
+                },
+                len,
+            })
     }
 
     /// Seals `data` as `inner_type` under the live keys of `key`'s session,
@@ -1802,6 +2190,12 @@ impl<C: Config> Endpoint<C> {
         // A dial made again replaces the one before, its indices freed.
         self.remove_dial(key);
         let psk = policy.psk(&key.0, key.1.as_bytes());
+        // A context bound to the peer names how the upgrade authenticates it;
+        // otherwise the application does, for every dial.
+        let pq = match self.responder.access(&key.1) {
+            Some(Access::Bound { peer, pq }) if peer == key.0 => pq,
+            _ => policy.pq(&key.0, key.1.as_bytes()),
+        };
         if !Dial::fits(out.len()) {
             return Err(SendError::Capacity);
         }
@@ -1830,6 +2224,7 @@ impl<C: Config> Endpoint<C> {
             .insert_empty(key)
             .map_err(|_| SendError::Capacity)?;
         dial.open(address, key.1, psk, renewal, now);
+        dial.set_pq(pq);
         let len = dial.first_attempt(identity, now, entropy, out);
         if C::INDEXED {
             for index in dial.attempt_indices() {
@@ -2013,12 +2408,13 @@ impl<C: Config> Endpoint<C> {
         // the session is forgotten if nothing is in progress.
         // A renewal in flight holds it back: completed, the session goes on.
         let mut idle = None;
-        let (dials, responder) = (&self.dials, &self.responder);
+        let (dials, responder, upgrades) = (&self.dials, &self.responder, &self.upgrades);
         let idles = |key: &Key, session: &SessionOf<C>| {
             session.connected
                 && session.dormant()
                 && !dials.get(key).is_some_and(Dial::is_renewal)
                 && !responder.renewal_pending(&key.0, &key.1)
+                && upgrades.get(key).is_none()
         };
         self.sessions.for_each_ready(|key, session| {
             if idle.is_none() && idles(key, session) {
@@ -2088,56 +2484,91 @@ impl<C: Config> Endpoint<C> {
         });
         if let Some(key) = due_dial
             && let Some(identity) = self.responder.identity()
+            && let Some(dial) = self.dials.get_mut(&key)
         {
-            if let Some(dial) = self.dials.get_mut(&key) {
-                let replaced = dial.index_replaced_next();
-                match dial.poll(identity, now, entropy, out) {
-                    DialPoll::Send(len) => {
-                        // The attempt took the place of the oldest one kept,
-                        // whose index no response can name any more.
-                        if C::INDEXED
-                            && let Some(index) = replaced
-                        {
-                            self.indices.remove(&index);
-                        }
-                        let mut indices = [0 as Index; crate::handshake::ATTEMPTS_KEPT];
-                        let mut count = 0;
-                        for (slot, index) in indices.iter_mut().zip(dial.attempt_indices()) {
-                            *slot = index;
-                            count += 1;
-                        }
-                        if C::INDEXED {
-                            for index in indices.iter().take(count) {
-                                // Unbounded: an index always finds room.
-                                let _ = self.indices.insert(*index, Owner::Dial(key.0, key.1));
-                            }
-                        }
-                        let last_source = self.sessions.get(&key).and_then(|s| {
-                            direct::route_source(key.0, s, now, self.relay.is_some())
-                        });
-                        return Poll::Transmit {
-                            to: Hop::Peer {
-                                peer: key.0,
-                                last_source,
-                                attempt: Some(count.saturating_sub(1)),
-                            },
-                            len,
-                        };
+            let replaced = dial.index_replaced_next();
+            match dial.poll(identity, now, entropy, out) {
+                DialPoll::Send(len) => {
+                    // The attempt took the place of the oldest one kept,
+                    // whose index no response can name any more.
+                    if C::INDEXED
+                        && let Some(index) = replaced
+                    {
+                        self.indices.remove(&index);
                     }
-                    DialPoll::Failed(error) => return Poll::Event(self.dial_failed(key, error)),
-                    DialPoll::Wait(_) => {}
+                    let mut indices = [0 as Index; crate::handshake::ATTEMPTS_KEPT];
+                    let mut count = 0;
+                    for (slot, index) in indices.iter_mut().zip(dial.attempt_indices()) {
+                        *slot = index;
+                        count += 1;
+                    }
+                    if C::INDEXED {
+                        for index in indices.iter().take(count) {
+                            // Unbounded: an index always finds room.
+                            let _ = self.indices.insert(*index, Owner::Dial(key.0, key.1));
+                        }
+                    }
+                    let last_source = self
+                        .sessions
+                        .get(&key)
+                        .and_then(|s| direct::route_source(key.0, s, now, self.relay.is_some()));
+                    return Poll::Transmit {
+                        to: Hop::Peer {
+                            peer: key.0,
+                            last_source,
+                            attempt: Some(count.saturating_sub(1)),
+                        },
+                        len,
+                    };
                 }
+                DialPoll::Failed(error) => return Poll::Event(self.dial_failed(key, error)),
+                DialPoll::Wait(_) => {}
             }
+        }
+
+        // Upgrades with something to do: each step changes the upgrade, so
+        // the loop ends. A step that ends an upgrade touches its session,
+        // looked at again before the sessions below.
+        let mut stepped = false;
+        loop {
+            let mut due_upgrade = None;
+            self.upgrades.for_each(|key, upgrade| {
+                if due_upgrade.is_none()
+                    && matches!(upgrade, Maybe::Some(upgrade)
+                        if upgrade.step(now) != crate::upgrade::Step::Wait)
+                {
+                    due_upgrade = Some(*key);
+                }
+            });
+            let Some(key) = due_upgrade else {
+                break;
+            };
+            stepped = true;
+            if let Some(poll) = self.upgrade_step(key, now, out) {
+                return poll;
+            }
+        }
+        if stepped {
+            self.expire(now);
         }
 
         // Sessions with something to send now.
         let mut due_session = None;
-        let (dials, queues) = (&self.dials, &self.queues);
+        let (dials, queues, upgrades) = (&self.dials, &self.queues, &self.upgrades);
         let generation = self.own.owed_generation();
         // The ready sessions with nothing to do leave the set; one whose
         // renewal holds back its idle stays until the renewal ends.
         self.sessions.retain_ready(|key, session| {
-            let wants = wants(key, session, now, generation, dials, !queues.is_empty(key));
+            let upgrading = upgrades.get(key).is_some();
+            let wants = wants(
+                key,
+                session,
+                now,
+                generation,
+                dials,
+                !queues.is_empty(key),
+                upgrading,
+            );
             if wants && due_session.is_none() {
                 due_session = Some(*key);
             }
@@ -2147,7 +2578,16 @@ impl<C: Config> Endpoint<C> {
         if self.check_index {
             let mut walk = false;
             self.sessions.for_each(|key, session| {
-                walk |= wants(key, session, now, generation, dials, !queues.is_empty(key));
+                let upgrading = upgrades.get(key).is_some();
+                walk |= wants(
+                    key,
+                    session,
+                    now,
+                    generation,
+                    dials,
+                    !queues.is_empty(key),
+                    upgrading,
+                );
             });
             assert_eq!(
                 due_session.is_some(),
@@ -2211,7 +2651,8 @@ impl<C: Config> Endpoint<C> {
             });
         }
 
-        if session.rekey {
+        // A renewal waits for the upgrade in flight to end.
+        if session.rekey && self.upgrades.get(&key).is_none() {
             session.rekey = false;
             if let (true, Some(address)) = (self.dials.get(&key).is_none(), session.address) {
                 let to = Hop::Peer {
@@ -2326,6 +2767,11 @@ impl<C: Config> Endpoint<C> {
         if let Some(due) = self.sessions.next_deadline() {
             consider(due);
         }
+        self.upgrades.for_each(|_, upgrade| {
+            if let Maybe::Some(upgrade) = upgrade {
+                consider(upgrade.wakes_at());
+            }
+        });
         if let Some(due) = self.relay.as_ref().and_then(RelayClient::next_due) {
             consider(due);
         }
@@ -2357,7 +2803,7 @@ impl<C: Config> Endpoint<C> {
     /// endpoint thus holds the sessions in use, whatever the peers it met.
     fn expire(&mut self, now: Instant) {
         let (indices, remotes) = (&mut self.indices, &mut self.remotes);
-        let (dials, queues) = (&self.dials, &self.queues);
+        let (dials, queues, upgrades) = (&self.dials, &self.queues, &self.upgrades);
         let generation = self.own.owed_generation();
         self.sessions.refresh(now, |key, session| {
             let remote = session.current.as_ref().map(|pair| pair.remote_index);
@@ -2372,12 +2818,30 @@ impl<C: Config> Endpoint<C> {
             {
                 remotes.remove(&remote);
             }
-            look(key, session, now, generation, dials, !queues.is_empty(key))
+            let upgrading = upgrades.get(key).is_some();
+            look(
+                key,
+                session,
+                now,
+                generation,
+                dials,
+                !queues.is_empty(key),
+                upgrading,
+            )
         });
         #[cfg(any(test, feature = "testing"))]
         if self.check_index {
             self.sessions.check(now, |key, session| {
-                look(key, session, now, generation, dials, !queues.is_empty(key))
+                let upgrading = upgrades.get(key).is_some();
+                look(
+                    key,
+                    session,
+                    now,
+                    generation,
+                    dials,
+                    !queues.is_empty(key),
+                    upgrading,
+                )
             });
         }
     }
@@ -2387,6 +2851,7 @@ impl<C: Config> Endpoint<C> {
         room::<C>(
             &self.sessions,
             &self.dials,
+            &self.upgrades,
             &self.queues,
             self.relay.as_ref().map(RelayClient::key),
             self.farewell_free(),
@@ -2460,6 +2925,7 @@ impl<C: Config> Endpoint<C> {
     }
 
     fn remove_session(&mut self, key: Key) {
+        self.remove_upgrade(key);
         if let Some(session) = self.sessions.get(&key) {
             for pair in [session.current.as_ref(), session.previous.as_ref()]
                 .into_iter()
@@ -2554,6 +3020,15 @@ impl<C: Config> Endpoint<C> {
                 found = Some(Owner::Session(key.0, key.1));
             }
         });
+        if found.is_none() {
+            self.upgrades.for_each(|key, upgrade| {
+                if found.is_none()
+                    && matches!(upgrade, Maybe::Some(upgrade) if upgrade.index() == index)
+                {
+                    found = Some(Owner::Session(key.0, key.1));
+                }
+            });
+        }
         found.or_else(|| {
             dial_owning::<C>(&self.indices, &self.dials, index)
                 .map(|(peer, context)| Owner::Dial(peer, context))
@@ -2583,13 +3058,107 @@ impl<C: Config> Endpoint<C> {
     }
 
     /// The channel binding of the session with `peer` in `context`: the hash
-    /// of the handshake that opened it, kept across key renewals
-    /// (`PROTOCOL.md §5`). `None` without such a session, or while it
-    /// has no keys.
+    /// of the upgrade that opened it, which covers its handshake, kept across
+    /// key renewals (`PROTOCOL.md §3`, §5). `None` without such a session,
+    /// or while it has no keys.
     #[must_use]
     pub fn channel_binding(&self, peer: &PeerId, context: &[u8]) -> Option<ChannelBinding> {
         let context = Context::new(context).ok()?;
         self.sessions.get(&(*peer, context))?.binding
+    }
+
+    /// The `pq_key_hash` of the static KEM key the peer of the session with
+    /// `peer` in `context` proved it holds, when this side authenticated it
+    /// ([`BoundPq::ExpectedHash`](crate::pq::BoundPq::ExpectedHash) or
+    /// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer)). Under
+    /// `VerifyUpperLayer` the application checks it before it acts on any
+    /// data from the session. `None` otherwise, or without such a session.
+    #[must_use]
+    pub fn peer_pq_hash(&self, peer: &PeerId, context: &[u8]) -> Option<[u8; 32]> {
+        let context = Context::new(context).ok()?;
+        self.sessions.get(&(*peer, context))?.peer_pq_hash
+    }
+
+    /// Names this node's static KEM key by its `pq_key_hash`: the driver
+    /// keeps the key and its secret, and answers the operations that use them
+    /// ([`KemSecret::Static`](crate::upgrade::KemSecret::Static),
+    /// [`KemOp::OwnKey`](crate::upgrade::KemOp::OwnKey)). Without one, an
+    /// upgrade in which the peer authenticates this node fails.
+    pub fn set_pq_key(&mut self, hash: Option<[u8; 32]>) {
+        self.pq_key = hash.into();
+    }
+
+    /// The input of the KEM operation `handle` names, when it has one beyond
+    /// the request: the key to encapsulate to, or the ciphertext to
+    /// decapsulate. Held until the operation is answered.
+    #[must_use]
+    pub fn kem_input(&self, handle: KemHandle) -> Option<&[u8]> {
+        let key = self.upgrade_of(handle.index)?;
+        match self.upgrades.get(&key) {
+            Some(Maybe::Some(upgrade)) => upgrade.kem_input(handle.op),
+            _ => None,
+        }
+    }
+
+    /// The answer to the KEM operation `handle` names (`PROTOCOL.md §3`). An
+    /// object the driver wrote into `frame`, at
+    /// [`OBJECT_AT`](crate::upgrade::OBJECT_AT), is sealed there, and the
+    /// output says where to send it. An answer that names no operation in
+    /// flight, or comes after its upgrade ended, changes nothing.
+    pub fn kem_done(
+        &mut self,
+        handle: KemHandle,
+        result: &KemResult,
+        now: Instant,
+        policy: &mut impl Admission,
+        entropy: &mut impl Entropy,
+        frame: &mut [u8],
+    ) -> Output<'static> {
+        if self.responder.identity().is_none() {
+            return Output::Nothing;
+        }
+        let output = self.kem_done_inner(handle, result, now, frame);
+        let mut policy = self.aware(policy);
+        self.finish(output, Answer::Direct, now, &mut policy, entropy, frame)
+    }
+
+    /// The session whose upgrade's classical keys have the local `index`.
+    fn upgrade_of(&self, index: Index) -> Option<Key> {
+        let mut found = None;
+        self.upgrades.for_each(|key, upgrade| {
+            if found.is_none()
+                && matches!(upgrade, Maybe::Some(upgrade) if upgrade.index() == index)
+            {
+                found = Some(*key);
+            }
+        });
+        found
+    }
+
+    fn kem_done_inner(
+        &mut self,
+        handle: KemHandle,
+        result: &KemResult,
+        now: Instant,
+        frame: &mut [u8],
+    ) -> Output<'static, Hop> {
+        let Some(key) = self.upgrade_of(handle.index) else {
+            return Output::Nothing;
+        };
+        let to = self.upgrade_hop(key, now);
+        let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
+            return Output::Nothing;
+        };
+        let output = match upgrade.kem_done(handle.op, result, frame) {
+            Ok(Some(len)) => Output::Transmit { to, len },
+            Ok(None) => Output::Nothing,
+            Err(error) => {
+                upgrade.fail(error, true);
+                Output::Nothing
+            }
+        };
+        self.sessions.touch(&key);
+        output
     }
 }
 
@@ -2707,19 +3276,21 @@ fn look<W: ReplayWindow>(
     generation: Option<u16>,
     dials: &impl Table<Key, Dial>,
     queued: bool,
+    upgrading: bool,
 ) -> Look {
     if session.dormant()
         && !session.connected
         && !queued
         && session.closing.is_none()
         && dials.get(key).is_none()
+        && !upgrading
     {
         return Look::Forget;
     }
     Look::Keep {
         deadline: session_deadline(session),
         ready: (session.connected && session.dormant())
-            || wants(key, session, now, generation, dials, queued),
+            || wants(key, session, now, generation, dials, queued, upgrading),
     }
 }
 
@@ -2731,13 +3302,14 @@ fn wants<W: ReplayWindow>(
     generation: Option<u16>,
     dials: &impl Table<Key, Dial>,
     queued: bool,
+    upgrading: bool,
 ) -> bool {
     let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
     session.closing.is_some()
         || (live && (session.confirm || session.owes_address))
         || (live && queued)
         || (live && candidates_owed(key, session, generation))
-        || (session.rekey && session.address.is_some() && dials.get(key).is_none())
+        || (session.rekey && session.address.is_some() && dials.get(key).is_none() && !upgrading)
         || session
             .passive_keepalive_due()
             .is_some_and(|due| due <= now)
@@ -2776,7 +3348,7 @@ fn refused(
 ) -> Option<u16> {
     match access {
         None => Some(code),
-        Some(Access::Bound(bound)) => (bound != *peer).then_some(code),
+        Some(Access::Bound { peer: bound, .. }) => (bound != *peer).then_some(code),
         Some(Access::Policy) => match policy.admit(peer, context) {
             Decision::Accept { .. } => None,
             Decision::Refuse { code, .. } => Some(code.get()),

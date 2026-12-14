@@ -43,6 +43,7 @@ use convesso_core::handshake::{self, ChannelBinding, Context as Name};
 use convesso_core::handshake::{Admission, Decision, DialError, ResponderError};
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::paths::{Candidate, PathInfo, PathKind};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::Link;
 use convesso_core::relay::framing::{self, Deframed, Deframer, KEEPALIVE, PREAMBLE};
 use convesso_core::storage::Server;
@@ -1468,7 +1469,12 @@ impl Admission for Policies {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
         match self.of(context) {
             Some(policy) => policy.admit(peer, context),
-            None => Decision::Accept { psk: None },
+            // A context open to everyone names no `BoundPq` yet:
+            // unauthenticated, explicitly.
+            None => Decision::Accept {
+                psk: None,
+                pq: BoundPq::EphemeralUnauthenticated,
+            },
         }
     }
 
@@ -3211,7 +3217,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
 const fn core_access(access: &Access) -> Option<handshake::Access> {
     match access {
         Access::Everyone | Access::Admit(_) => Some(handshake::Access::Policy),
-        Access::Bound(peer) => Some(handshake::Access::Bound(*peer)),
+        // The driver's binding names no `BoundPq` yet: unauthenticated,
+        // explicitly.
+        Access::Bound(peer) => Some(handshake::Access::Bound {
+            peer: *peer,
+            pq: BoundPq::EphemeralUnauthenticated,
+        }),
         Access::DialOnly => None,
     }
 }

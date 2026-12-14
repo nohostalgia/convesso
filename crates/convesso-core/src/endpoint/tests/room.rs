@@ -48,9 +48,13 @@ impl<C: Config> Mesh<C> {
                     endpoint: Endpoint::new(identity(i), &[b"session", b"other", b"third"])
                         .unwrap(),
                     policy: Policy {
-                        decision: Decision::Accept { psk: None },
+                        decision: Decision::Accept {
+                            psk: None,
+                            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                        },
                         asked: 0,
                         refuse: Vec::new(),
+                        pq: crate::pq::BoundPq::EphemeralUnauthenticated,
                     },
                     entropy: TestEntropy(1000 + i as u64),
                     source: [10, 0, 0, host, 0, host],
@@ -107,10 +111,13 @@ impl<C: Config> Mesh<C> {
                 let node = &mut self.nodes[i];
                 loop {
                     let mut out = [0u8; 2048];
-                    match node
-                        .endpoint
-                        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-                    {
+                    match poll_kem(
+                        &mut node.endpoint,
+                        now,
+                        &mut node.policy,
+                        &mut node.entropy,
+                        &mut out,
+                    ) {
                         Poll::Transmit { to, len } => {
                             queue.push_back((i, to, out[..len].to_vec()));
                             moved = true;
@@ -120,7 +127,7 @@ impl<C: Config> Mesh<C> {
                             moved = true;
                         }
                         Poll::OpenRelayLink | Poll::CloseRelayLink => {}
-                        Poll::Wait(_) | Poll::Idle => break,
+                        Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
                     }
                 }
             }
@@ -276,7 +283,10 @@ fn completed_refused_and_unanswered_dials_leave_no_index() {
     };
     mesh.send(0, 2, b"refused").unwrap();
     // Unanswered: every attempt dropped, then given up.
-    mesh.nodes[2].policy.decision = Decision::Accept { psk: None };
+    mesh.nodes[2].policy.decision = Decision::Accept {
+        psk: None,
+        pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+    };
     mesh.dropped.push(2);
     mesh.send_in(0, 2, b"other", b"unanswered").unwrap();
     for second in 1..=16 {
@@ -321,7 +331,10 @@ fn an_index_never_outlives_its_owner() {
         net.b.policy.decision = Decision::Refuse { code, psk: None };
         net.a_sends(b"refused").unwrap();
         // Unanswered.
-        net.b.policy.decision = Decision::Accept { psk: None };
+        net.b.policy.decision = Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        };
         net.drop_to_b = true;
         net.a_sends(b"unanswered").unwrap();
         for second in 1..=16 {
@@ -502,11 +515,11 @@ fn the_last_dial_is_the_relays() {
     assert!(matches!(mesh.send(0, 2, b"to 2"), Err(SendError::Capacity)));
 }
 
-/// Scenario: a confirmation that arrives when the session can no longer be
-/// kept is answered with a close `0x0002`, and leaves the initiator holding
-/// no keys. Two first contacts reach a board with one free slot, both
-/// accepted; the first confirmation takes the slot, the application holds
-/// both sessions, and the second confirmation is closed.
+/// Scenario: an upgrade that begins when the session can no longer be kept
+/// is answered with a close `0x0002`, and leaves the initiator holding no
+/// keys. Two first contacts reach a board with one free slot, both accepted;
+/// the first upgrade takes the slot, the application holds both sessions,
+/// and the second upgrade is closed: its dial fails with the code.
 #[test]
 fn a_confirmation_without_room_is_closed() {
     let mut mesh: Mesh<Tiny> = Mesh::new(4);
@@ -520,9 +533,11 @@ fn a_confirmation_without_room_is_closed() {
     mesh.release_to(3);
     assert!(mesh.got(0, b"from 2"));
     assert!(!mesh.got(0, b"from 3"));
-    assert_eq!(
-        mesh.closes(3, CLOSE_TO_MAKE_ROOM, true),
-        1,
+    assert!(
+        mesh.nodes[3].events.contains(&Ev::ReopenFailed(
+            b"session".to_vec(),
+            DialError::Upgrade(crate::upgrade::UpgradeError::Closed(CLOSE_TO_MAKE_ROOM))
+        )),
         "the initiator is told"
     );
     let board = (
@@ -629,6 +644,7 @@ fn a_full_farewell_queue_leaves_no_room() {
         super::super::room::<Tiny>(
             &endpoint.sessions,
             &endpoint.dials,
+            &endpoint.upgrades,
             &endpoint.queues,
             None,
             farewell_free,
