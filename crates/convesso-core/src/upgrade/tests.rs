@@ -271,16 +271,12 @@ fn handshake(case: &Value) -> Handshake {
     let app_psk = case["psk"].as_str().map(|p| hex32(&Value::from(p)));
     let renewal = case["renewal"].as_bool().unwrap_or(false);
     let fallback = case["decision"].as_str() == Some("020000");
-    let psk = match case["resumption"].as_str() {
-        // A responder without the session answers under the application's key
-        // alone; IKpsk2 mixes the key into the response only.
-        Some(_) if fallback => app_psk,
-        Some(resumption) => Some(renewal_psk(
-            &hex32(&Value::from(resumption)),
-            &app_psk.unwrap_or([0; 32]),
-        )),
-        None => app_psk,
-    };
+    // A renewal is chained to the session by its resumption secret; a
+    // responder without the session answers under the application's key
+    // alone, as IKpsk2 mixes the key into the response only.
+    let resumption = case["resumption"]
+        .as_str()
+        .map(|resumption| Resumption::new(hex32(&Value::from(resumption))));
     let initiator_index = case["initiator_index"].as_u64().unwrap();
     let responder_index = case["responder_index"].as_u64().unwrap();
 
@@ -288,16 +284,27 @@ fn handshake(case: &Value) -> Handshake {
     let mut script = initiator_index.to_le_bytes()[..4].to_vec();
     script.extend_from_slice(&hex(case["initiator_ephemeral"].as_str().unwrap()));
     let mut out = [0u8; crate::handshake::FIRST_CONTACT_LEN];
-    let start = if renewal { Dial::renew } else { Dial::start };
-    let (mut dial, len) = start(
-        &initiator,
-        &address,
-        &context,
-        psk,
-        t(0),
-        &mut Scripted(script),
-        &mut out,
-    )
+    let (mut dial, len) = match resumption.as_ref().filter(|_| renewal) {
+        Some(resumption) => Dial::renew(
+            &initiator,
+            &address,
+            &context,
+            resumption.psk(&app_psk.unwrap_or([0; 32])),
+            app_psk,
+            t(0),
+            &mut Scripted(script),
+            &mut out,
+        ),
+        None => Dial::start(
+            &initiator,
+            &address,
+            &context,
+            app_psk,
+            t(0),
+            &mut Scripted(script),
+            &mut out,
+        ),
+    }
     .unwrap();
     assert_eq!(hex(case["first_contact"].as_str().unwrap()), out[..len]);
 
@@ -306,10 +313,9 @@ fn handshake(case: &Value) -> Handshake {
     script.extend_from_slice(&responder_index.to_le_bytes()[..4]);
     script.extend_from_slice(&hex(case["responder_ephemeral"].as_str().unwrap()));
     let mut responder: Responder<Mcu> = Responder::new(responder_identity, &[&context]).unwrap();
-    let stands = if renewal && !fallback {
-        Standing::LiveKeys
-    } else {
-        Standing::NoKeys
+    let stands = match resumption {
+        Some(resumption) if renewal && !fallback => Standing::LiveKeys(resumption),
+        _ => Standing::NoKeys,
     };
     let mut response = [0u8; crate::handshake::RESPONSE_LEN];
     let ResponderOutput::Send(n) = responder.handle_with(
@@ -317,10 +323,10 @@ fn handshake(case: &Value) -> Handshake {
         SOURCE,
         t(1),
         &mut Fixed(Decision::Accept {
-            psk,
+            psk: app_psk,
             pq: BoundPq::EphemeralUnauthenticated,
         }),
-        |_, _, _| stands,
+        |_, _, _| stands.clone(),
         &mut Scripted(script),
         &mut response,
     ) else {
@@ -502,8 +508,12 @@ fn every_transcript_rebuilds_byte_for_byte() {
             "{name}"
         );
         assert_eq!((fr.keys.send, fr.keys.recv), (fi.keys.recv, fi.keys.send));
-        assert_eq!(fi.resumption, hex32(&case["resumption_secret"]), "{name}");
-        assert_eq!(fr.resumption, fi.resumption);
+        assert_eq!(
+            fi.resumption.secret(),
+            &hex32(&case["resumption_secret"]),
+            "{name}"
+        );
+        assert_eq!(fr.resumption.secret(), fi.resumption.secret());
         assert_eq!(fi.binding, hex32(&case["channel_binding"]), "{name}");
         assert_eq!(fr.binding, fi.binding);
         let mut first = vec![0u8; 128];
@@ -544,7 +554,8 @@ fn every_transcript_rebuilds_byte_for_byte() {
 
 /// The state an upgrade keeps is bounded: the slot where an object waits for
 /// its operation, and the rest (two key pairs, the transcript's hashes, the
-/// secrets, the seeds and coins, a confirmation kept early), so that the
+/// secrets, the seeds and coins, the resumption secret until the
+/// confirmation, a confirmation kept early), so that the
 /// microcontroller profile's upgrades in flight stay under 5 KB.
 #[test]
 fn the_upgrade_state_is_bounded() {
@@ -553,7 +564,7 @@ fn the_upgrade_state_is_bounded() {
     let whole = core::mem::size_of::<Upgrade<W>>();
     let slot = core::mem::size_of::<KemSlot>();
     assert!(slot <= EK_LEN + 16, "the slot: {slot} bytes");
-    assert!(whole - slot <= 1152, "the rest: {} bytes", whole - slot);
+    assert!(whole - slot <= 1184, "the rest: {} bytes", whole - slot);
     let in_flight = Mcu::SIZES.upgrades * core::mem::size_of::<Maybe<Upgrade<W>>>();
     assert!(in_flight <= 5 * 1024, "{in_flight} bytes in flight");
 }

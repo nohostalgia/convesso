@@ -185,7 +185,11 @@ pub struct Dial {
     remote: Address,
     mac1_key: Mac1Key,
     context: Context,
+    /// The application's pre-shared key for the peer.
     psk: Psk,
+    /// A renewal's pre-shared key, chained to the session it renews; the
+    /// response is read under it first.
+    chained: Psk,
     started: Instant,
     attempts: [Maybe<Attempt>; ATTEMPTS_KEPT],
     sent: usize,
@@ -217,6 +221,7 @@ impl crate::storage::Empty for Dial {
         mac1_key: Mac1Key::EMPTY,
         context: Context::EMPTY,
         psk: NO_PSK,
+        chained: NO_PSK,
         started: Instant::from_millis(0),
         attempts: [const { Maybe::None }; ATTEMPTS_KEPT],
         sent: 0,
@@ -249,26 +254,42 @@ impl Dial {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        Self::begin(identity, remote, context, psk, false, now, entropy, out)
+        Self::begin(identity, remote, context, psk, None, now, entropy, out)
     }
 
     /// Starts a dial that renews keys the initiator still holds for `remote`
-    /// in `context`: its first contacts are renewals (type `0x06`)
-    /// (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
+    /// in `context`: its first contacts are renewals (type `0x06`), and the
+    /// response is read under `chained`, the pre-shared key chained to the
+    /// session by its resumption secret, then under the application's `psk`
+    /// alone (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
     ///
     /// # Errors
     ///
     /// As [`Self::start`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sans-IO inputs of a dial, and its two keys"
+    )]
     pub fn renew(
         identity: &Identity,
         remote: &Address,
         context: &[u8],
+        chained: Psk,
         psk: Option<Psk>,
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        Self::begin(identity, remote, context, psk, true, now, entropy, out)
+        Self::begin(
+            identity,
+            remote,
+            context,
+            psk,
+            Some(chained),
+            now,
+            entropy,
+            out,
+        )
     }
 
     /// Whether this dial renews keys the initiator holds.
@@ -286,7 +307,7 @@ impl Dial {
         remote: &Address,
         context: &[u8],
         psk: Option<Psk>,
-        renewal: bool,
+        chained: Option<Psk>,
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
@@ -296,7 +317,7 @@ impl Dial {
         }
         let context = Context::new(context).map_err(DialError::ContextTooLong)?;
         let mut dial = <Self as crate::storage::Empty>::EMPTY;
-        dial.open(remote, context, psk, renewal, now);
+        dial.open(remote, context, psk, chained, now);
         let len = dial.first_attempt(identity, now, entropy, out);
         Ok((dial, len))
     }
@@ -307,19 +328,22 @@ impl Dial {
     }
 
     /// Makes this dial, in place, one to `remote` in `context` that has sent
-    /// nothing yet; [`Self::first_attempt`] sends its first contact.
+    /// nothing yet; [`Self::first_attempt`] sends its first contact. A dial
+    /// given a `chained` key renews.
     pub(crate) fn open(
         &mut self,
         remote: &Address,
         context: Context,
         psk: Option<Psk>,
-        renewal: bool,
+        chained: Option<Psk>,
         now: Instant,
     ) {
         self.remote = *remote;
         self.mac1_key = Mac1Key::for_address(remote.as_bytes());
         self.context = context;
         self.psk = psk.unwrap_or(NO_PSK);
+        self.chained = chained.unwrap_or(NO_PSK);
+        let renewal = chained.is_some();
         self.started = now;
         self.attempts = [const { Maybe::None }; ATTEMPTS_KEPT];
         self.sent = 0;
@@ -417,24 +441,45 @@ impl Dial {
         else {
             return DialEvent::Ignored;
         };
-        let mut buffer: [u8; RESPONSE_NOISE_LEN] = *response.noise;
-        let Ok((completed, len)) =
-            noise::read_response(&attempt.awaiting, identity.secret(), &self.psk, &mut buffer)
-        else {
-            return DialEvent::Ignored;
+        // The response under `psk`, if it opens under it: the handshake and
+        // the decision.
+        let read = |psk: &Psk| {
+            let mut buffer: [u8; RESPONSE_NOISE_LEN] = *response.noise;
+            let (completed, len) =
+                noise::read_response(&attempt.awaiting, identity.secret(), psk, &mut buffer)
+                    .ok()?;
+            let decision = messages::decode_decision(buffer.get(32..32 + len)?);
+            Some((completed, decision))
         };
-        let Some(plaintext) = buffer.get(32..32 + len) else {
-            return DialEvent::Ignored;
+        // An opening takes `00 00 00`. A renewal takes `00 00 00` under the
+        // chained key alone, and `02 00 00` under the application's alone:
+        // that key may be known to anyone, and a renewal never completes on
+        // X25519 alone. Any other pairing is malformed.
+        let accepted = if self.renewal {
+            match read(&self.chained) {
+                Some((completed, Ok(WireDecision::Accept))) => Ok((completed, false)),
+                None => match read(&self.psk) {
+                    Some((completed, Ok(WireDecision::AcceptAsNew))) => Ok((completed, true)),
+                    Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
+                    _ => Err(None),
+                },
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
+                Some(_) => Err(None),
+            }
+        } else {
+            match read(&self.psk) {
+                Some((completed, Ok(WireDecision::Accept))) => Ok((completed, true)),
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
+                _ => Err(None),
+            }
         };
-        // `02 00 00` answers only a renewal; to an opening it is malformed.
-        let opens = match messages::decode_decision(plaintext) {
-            Ok(WireDecision::Accept) => !self.renewal,
-            Ok(WireDecision::AcceptAsNew) if self.renewal => true,
-            Ok(WireDecision::Refuse(code)) => {
+        let (completed, opens) = match accepted {
+            Ok(accepted) => accepted,
+            Err(Some(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Ok(WireDecision::AcceptAsNew) | Err(_) => return DialEvent::Ignored,
+            Err(None) => return DialEvent::Ignored,
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -589,6 +634,8 @@ impl Dial {
     /// that is over handles nothing.
     fn finish(&mut self) {
         self.live = false;
+        self.psk.zeroize();
+        self.chained.zeroize();
     }
 
     /// When the dial started.

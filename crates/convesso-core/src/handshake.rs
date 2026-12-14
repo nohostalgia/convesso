@@ -282,3 +282,40 @@ impl Context {
 /// The value both sides of a handshake share and neither chooses: the Noise
 /// handshake hash.
 pub type ChannelBinding = [u8; 32];
+
+/// A response to `first`, a renewal in `context`, with `decision` under
+/// `psk`, as anyone holding the responder's X25519 `scalar` can write it.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+pub(crate) fn forged_response(
+    first: &[u8],
+    scalar: &[u8; 32],
+    context: &Context,
+    psk: &Psk,
+    decision: [u8; 3],
+) -> alloc::vec::Vec<u8> {
+    let mut prologue = [0u8; PROLOGUE_MAX];
+    let prologue = context.prologue(messages::TYPE_RENEWAL, &mut prologue);
+    let params: snow::params::NoiseParams =
+        "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+    let mut responder = snow::Builder::new(params)
+        .local_private_key(scalar)
+        .unwrap()
+        .prologue(prologue)
+        .unwrap()
+        .psk(2, psk)
+        .unwrap()
+        .build_responder()
+        .unwrap();
+    let mut read = [0u8; 256];
+    responder
+        .read_message(&first[10..first.len() - 32], &mut read)
+        .unwrap();
+    let mut noise = [0u8; 256];
+    let n = responder.write_message(&decision, &mut noise).unwrap();
+    let mut response = alloc::vec![0x02, 0x02];
+    response.extend_from_slice(&7u64.to_le_bytes());
+    response.extend_from_slice(&first[2..10]);
+    response.extend_from_slice(&noise[..n]);
+    response
+}

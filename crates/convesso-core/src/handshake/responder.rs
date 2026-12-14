@@ -37,6 +37,7 @@ use crate::noise::{self, Completed};
 use crate::pq::BoundPq;
 use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
+use crate::upgrade::Resumption;
 use crate::wire::{self, Classified, Mac1Key, Version};
 
 /// How often a responder draws a new index before giving up on a collision.
@@ -114,12 +115,14 @@ impl core::error::Error for ResponderError {}
 
 /// Where this side stands with the initiator of a first contact, in its
 /// context, as the endpoint knows it (`PROTOCOL.md §3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Standing {
-    /// No live keys: a renewal is answered `02 00 00`.
+    /// No live keys: a renewal is answered `02 00 00`, under the
+    /// application's pre-shared key alone.
     NoKeys,
-    /// Live keys: a renewal renews them.
-    LiveKeys,
+    /// Live keys, and the session's resumption secret: a renewal renews
+    /// them, and is answered under the pre-shared key chained to it.
+    LiveKeys(Resumption),
     /// This side's own opening to the peer crossed this one, and wins: the
     /// first contact is met with silence, and the peer's dial yields.
     Ignore,
@@ -607,7 +610,7 @@ impl<C: Config> Responder<C> {
             return Silent;
         }
         let stands = standing(&peer, &context, first.renewal);
-        if stands == Standing::Ignore {
+        if matches!(stands, Standing::Ignore) {
             return Silent;
         }
 
@@ -622,7 +625,7 @@ impl<C: Config> Responder<C> {
             Access::Bound { pq, .. } => Some(pq),
             Access::Policy => accepted_pq,
         };
-        let psk = psk.unwrap_or(NO_PSK);
+        let mut psk = Zeroizing::new(psk.unwrap_or(NO_PSK));
 
         // Freshness is judged once the peer is admitted (`PROTOCOL.md §3`):
         // a stale first contact is answered, so that no clock refuses
@@ -648,8 +651,16 @@ impl<C: Config> Responder<C> {
         }
         // A renewal of keys this side does not hold opens a session, and the
         // initiator is told so (`PROTOCOL.md §3`).
-        if decision == WireDecision::Accept && first.renewal && stands == Standing::NoKeys {
-            decision = WireDecision::AcceptAsNew;
+        // A renewal of live keys is answered under the key chained to the
+        // session, whatever the decision.
+        match &stands {
+            Standing::LiveKeys(resumption) if first.renewal => {
+                *psk = resumption.psk(&psk);
+            }
+            _ if decision == WireDecision::Accept && first.renewal => {
+                decision = WireDecision::AcceptAsNew;
+            }
+            _ => {}
         }
         let accepted = matches!(decision, WireDecision::Accept | WireDecision::AcceptAsNew);
 

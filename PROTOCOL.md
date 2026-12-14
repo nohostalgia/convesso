@@ -321,8 +321,9 @@ response:
 ephemeral only. Its resumption secret replaces the old one. No resumption secret survives the
 session's keys.
 
-A responder that holds no session answers `02 00 00` under the application's key alone, and the
-initiator then runs a full opening's upgrade. The initiator tries a response under the chained
+A responder that holds no live keys and resumption secret for the session answers `02 00 00`
+under the application's key alone, and the same handshake then opens the session, with a full
+opening's upgrade. The initiator tries a response under the chained
 key first, then under the application's key, and takes:
 - under the chained key, `00 00 00` or a refusal;
 - under the application's key alone, `02 00 00` or a refusal, never `00 00 00`: that key may be

@@ -74,13 +74,14 @@
       "initiator_index": 11834035885008102180,
       "initiator_key": 1,
       "name": "a renewal of live keys",
-      "noise_handshake_hash": "5e822f8f25ce9d2197dc44348b62260c7a5699a1c559b42580bdaf27f3b6ea10",
+      "noise_handshake_hash": "cca4dded41659992cb26e29f7779ca0ced67c9f506880829f90592531631b4b5",
       "psk": null,
       "renewal": true,
       "responder_ephemeral": "7878787878787878787878787878787878787878787878787878787878787878",
       "responder_index": 17297274186035770164,
       "responder_key": 0,
-      "response": "0202343332313a430cf024232221f0f03aa49b4ad50baf0346faa5d828c9b2482804ee9c0a3527429a7a92a1d5aa4db3b6268ad56d17b6f84a27e4772628fa4b43a32da0b6"
+      "response": "0202343332313a430cf024232221f0f03aa49b4ad50baf0346faa5d828c9b2482804ee9c0a3527429a7a92a1d5aa4db3b626b465bd7f1f740debe97dbfdbdfc63c3b07975f",
+      "resumption": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e"
     },
     {
       "context": "73657373696f6e",
@@ -97,7 +98,8 @@
       "responder_ephemeral": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc",
       "responder_index": 16251996712868139860,
       "responder_key": 3,
-      "response": "020254535251e7b08ae144434241697119006af594e4f200c893ac227fcd40f3e8778f95507a3a5826e05246e3ac7c2d991f24ab24a28261086c284dd8b5214d19d986b961"
+      "response": "020254535251e7b08ae144434241697119006af594e4f200c893ac227fcd40f3e8778f95507a3a5826e05246e3ac7c2d991f24ab24a28261086c284dd8b5214d19d986b961",
+      "resumption": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e"
     }
   ]
 }

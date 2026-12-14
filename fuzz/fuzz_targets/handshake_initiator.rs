@@ -1,5 +1,7 @@
-//! A dial with an attempt in progress, fed arbitrary packets, never panics, and
-//! never completes on bytes it did not get from the responder.
+//! A dial with an attempt in progress, an opening or a renewal, fed arbitrary
+//! packets, never panics, and never completes on bytes it did not get from the
+//! responder: a renewal reads them under its chained key and under the
+//! application's.
 
 #![no_main]
 
@@ -48,15 +50,31 @@ fuzz_target!(|data: &[u8]| {
         .expect("a matching scalar");
     let remote = Address::parse(REMOTE).expect("valid");
     let mut out = [0u8; 256];
-    let (mut dial, first) = Dial::start(
-        &identity,
-        &remote,
-        b"session",
-        None,
-        Instant::from_millis(0),
-        &mut Counter(7),
-        &mut out,
-    )
+    // A bit of the fuzzed bytes, read before the grafts below, picks an
+    // opening or a renewal.
+    let renewal = data.get(2).is_some_and(|byte| byte & 2 == 2);
+    let (mut dial, first) = if renewal {
+        Dial::renew(
+            &identity,
+            &remote,
+            b"session",
+            [0x5e; 32],
+            None,
+            Instant::from_millis(0),
+            &mut Counter(7),
+            &mut out,
+        )
+    } else {
+        Dial::start(
+            &identity,
+            &remote,
+            b"session",
+            None,
+            Instant::from_millis(0),
+            &mut Counter(7),
+            &mut out,
+        )
+    }
     .expect("a dial");
     // Graft the attempt's index into the fuzzed bytes half the time, so that
     // the fuzzer reaches the Noise layer behind the index lookup.

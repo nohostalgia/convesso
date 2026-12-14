@@ -966,14 +966,15 @@ impl<C: Config> Endpoint<C> {
             if !renewal && me > *peer && opening {
                 return Standing::Ignore;
             }
-            let live = sessions
+            // Live keys renew with the session's resumption secret; without
+            // it, nothing chains the renewal, which opens a session.
+            let resumption = sessions
                 .get(&key)
-                .and_then(|session| session.current.as_ref())
-                .is_some_and(|pair| pair.live(now));
-            if live {
-                Standing::LiveKeys
-            } else {
-                Standing::NoKeys
+                .filter(|session| session.current.as_ref().is_some_and(|pair| pair.live(now)))
+                .and_then(|session| session.resumption.clone());
+            match resumption {
+                Some(resumption) => Standing::LiveKeys(resumption),
+                None => Standing::NoKeys,
             }
         };
         // A session that could not be kept is refused by name, before the
@@ -1195,6 +1196,17 @@ impl<C: Config> Endpoint<C> {
         if responder {
             return None;
         }
+        // A renewal answered as an opening found another static key than the
+        // session's: the peer the application checked is gone, and so is the
+        // session (`PROTOCOL.md §3`).
+        if error == UpgradeError::KeyMismatch
+            && self
+                .sessions
+                .get(&key)
+                .is_some_and(|session| session.current.is_some())
+        {
+            self.end_keys(key);
+        }
         if let Some(relay) = self.relay.as_mut()
             && relay.is(&key)
         {
@@ -1221,12 +1233,11 @@ impl<C: Config> Endpoint<C> {
         let Finished {
             keys,
             binding,
-            mut resumption,
+            resumption,
             peer_pq_hash,
         } = upgrade.finish(now);
-        zeroize::Zeroize::zeroize(&mut resumption);
         upgrade.derived = Some(keys);
-        upgrade.result = Some((binding, peer_pq_hash));
+        upgrade.result = Some((binding, peer_pq_hash, resumption));
         if upgrade.is_responder() {
             let len = upgrade.seal_confirmation(out)?;
             return Some(Poll::Transmit { to, len });
@@ -1259,7 +1270,7 @@ impl<C: Config> Endpoint<C> {
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return None;
         };
-        let (Some(pair), Some((binding, peer_pq_hash))) =
+        let (Some(pair), Some((binding, peer_pq_hash, resumption))) =
             (upgrade.derived.take(), upgrade.result.take())
         else {
             return None;
@@ -1273,7 +1284,7 @@ impl<C: Config> Endpoint<C> {
         let remote_index = pair.remote_index;
         // A handshake both ends agreed opens the session starts its life: a
         // connection, whether it had no keys or keys the new ones replace.
-        let freed = session.promote(pair, &binding, opens);
+        let freed = session.promote(pair, &binding, opens, resumption);
         session.connected |= opens;
         if opens {
             session.peer_pq_hash = peer_pq_hash;
@@ -2223,10 +2234,23 @@ impl<C: Config> Endpoint<C> {
         let psk = policy.psk(&key.0, key.1.as_bytes());
         // A context bound to the peer names how the upgrade authenticates it;
         // otherwise the application does, for every dial.
-        let pq = match self.responder.access(&key.1) {
+        let mut pq = match self.responder.access(&key.1) {
             Some(Access::Bound { peer, pq }) if peer == key.0 => pq,
             _ => policy.pq(&key.0, key.1.as_bytes()),
         };
+        // A renewal is chained to the session by its resumption secret; a
+        // session without one opens anew. Answered as an opening, a renewal
+        // of a session that authenticated the peer by its static key requires
+        // the same key (`PROTOCOL.md §3`).
+        let session = self.sessions.get(&key).filter(|_| renewal);
+        let mut chained = session
+            .and_then(|session| session.resumption.as_ref())
+            .map(|resumption| resumption.psk(&psk.unwrap_or(crate::handshake::NO_PSK)));
+        if chained.is_some()
+            && let Some(hash) = session.and_then(|session| session.peer_pq_hash)
+        {
+            pq = crate::pq::BoundPq::ExpectedHash(hash);
+        }
         if !Dial::fits(out.len()) {
             return Err(SendError::Capacity);
         }
@@ -2254,7 +2278,10 @@ impl<C: Config> Endpoint<C> {
             .dials
             .insert_empty(key)
             .map_err(|_| SendError::Capacity)?;
-        dial.open(address, key.1, psk, renewal, now);
+        dial.open(address, key.1, psk, chained, now);
+        if let Some(chained) = chained.as_mut() {
+            zeroize::Zeroize::zeroize(chained);
+        }
         dial.set_pq(pq);
         let len = dial.first_attempt(identity, now, entropy, out);
         if C::INDEXED {
@@ -2993,9 +3020,16 @@ impl<C: Config> Endpoint<C> {
         let Some(session) = self.sessions.get_mut(&key) else {
             return;
         };
-        if !core::mem::take(&mut session.signalled) {
-            return;
+        if core::mem::take(&mut session.signalled) {
+            self.end_keys(key);
         }
+    }
+
+    /// Ends `key`'s session's keys, and what it knew with them.
+    fn end_keys(&mut self, key: Key) {
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return;
+        };
         let pairs = [session.current.take(), session.previous.take()];
         session.end_life();
         for pair in pairs.into_iter().flatten() {

@@ -330,6 +330,42 @@ pub fn renewal_psk(resumption: &[u8; 32], app_psk: &[u8; 32]) -> [u8; 32] {
     key
 }
 
+/// A session's resumption secret, which chains its renewals to it: each
+/// upgrade derives one, and a renewal's pre-shared key comes from it. Erased
+/// when dropped, and shown by `Debug` as nothing but its name.
+#[derive(Clone)]
+pub struct Resumption([u8; 32]);
+
+impl Resumption {
+    pub(crate) const fn new(secret: [u8; 32]) -> Self {
+        Self(secret)
+    }
+
+    /// The pre-shared key of a renewal under this secret and the
+    /// application's pre-shared key ([`renewal_psk`]).
+    #[must_use]
+    pub fn psk(&self, app_psk: &[u8; 32]) -> [u8; 32] {
+        renewal_psk(&self.0, app_psk)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn secret(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for Resumption {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl core::fmt::Debug for Resumption {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Resumption(..)")
+    }
+}
+
 /// Names a KEM operation the core asked for, so that its answer finds the
 /// upgrade it belongs to. Opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,13 +694,12 @@ pub(crate) enum Step {
     Failed(UpgradeError, bool),
 }
 
-/// What an upgrade gives the session. The caller zeroes the resumption
-/// secret once it has kept it.
+/// What an upgrade gives the session.
 pub(crate) struct Finished<W> {
     /// The session keys, under the classical keys' indices.
     pub(crate) keys: KeyPair<W>,
     pub(crate) binding: [u8; 32],
-    pub(crate) resumption: [u8; 32],
+    pub(crate) resumption: Resumption,
     /// The `pq_key_hash` of the peer's static key, when this side
     /// encapsulated to it.
     pub(crate) peer_pq_hash: Option<[u8; 32]>,
@@ -756,9 +791,9 @@ pub(crate) struct Upgrade<W> {
     /// The session keys were derived: what is left is the classical keys,
     /// until the first packet under the session keys.
     done: bool,
-    /// The binding and the peer's key hash, kept with [`Self::derived`]
-    /// until the first packet under them.
-    pub(crate) result: Option<([u8; 32], Option<[u8; 32]>)>,
+    /// The binding, the peer's key hash and the resumption secret, kept
+    /// with [`Self::derived`] until the first packet under them.
+    pub(crate) result: Option<([u8; 32], Option<[u8; 32]>, Resumption)>,
     /// A packet that arrived before the initiator derived the keys it may
     /// open under: the responder's confirmation.
     early: Option<(usize, [u8; EARLY_LEN])>,
@@ -1525,9 +1560,11 @@ impl<W: ReplayWindow> Upgrade<W> {
                 count += 1;
             }
         }
-        let [mut send_i, mut send_r, resumption] =
+        let [mut send_i, mut send_r, mut secret] =
             derive(&self.ck, shared.get(..count).unwrap_or_default(), &t);
         shared.zeroize();
+        let resumption = Resumption::new(secret);
+        secret.zeroize();
         let keys = if self.responder {
             (send_r, send_i)
         } else {

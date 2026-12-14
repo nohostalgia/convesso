@@ -17,6 +17,7 @@ use crate::paths::PeerPaths;
 use crate::storage::Maybe;
 use crate::time::Instant;
 use crate::transport::{MAX_COUNTER, ReplayWindow};
+use crate::upgrade::Resumption;
 
 /// A side that sends under keys it initiated, at least this old, starts a
 /// new handshake.
@@ -421,6 +422,10 @@ pub(crate) struct Session<W> {
     /// The `pq_key_hash` of the peer's static KEM key, when the upgrade that
     /// opened the session authenticated it. Forgotten with the keys.
     pub(crate) peer_pq_hash: Option<[u8; 32]>,
+    /// The resumption secret of the upgrade that gave the current keys,
+    /// which chains a renewal to the session. It dies with the last of the
+    /// keys: a dormant session keeps none.
+    pub(crate) resumption: Option<Resumption>,
     /// Its entry in the endpoint's index of deadlines.
     pub(crate) deadline: Option<Instant>,
 }
@@ -449,6 +454,7 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         paths: PeerPaths::new(),
         binding: None,
         peer_pq_hash: None,
+        resumption: None,
         deadline: None,
     };
 }
@@ -477,6 +483,9 @@ impl<W: ReplayWindow> Session<W> {
         if self.current.as_ref().is_some_and(|keys| !keys.live(now)) {
             freed[1] = self.current.take().map(|keys| keys.local_index);
         }
+        if self.dormant() {
+            self.resumption = None;
+        }
         freed
     }
 
@@ -496,22 +505,26 @@ impl<W: ReplayWindow> Session<W> {
         self.paths = PeerPaths::new();
         self.binding = None;
         self.peer_pq_hash = None;
+        self.resumption = None;
         self.connected = false;
     }
 
     /// Makes `keys` current; the old current becomes previous, and the old
     /// previous is deleted. A handshake that `opens` the session, as both ends
     /// agreed (`PROTOCOL.md §3`), gives it `binding`; a renewal keeps the one
-    /// it has. Returns the local index freed, if any.
+    /// it has. The upgrade's `resumption` secret takes the place of the old
+    /// one, which is erased. Returns the local index freed, if any.
     pub(crate) fn promote(
         &mut self,
         keys: KeyPair<W>,
         binding: &ChannelBinding,
         opens: bool,
+        resumption: Resumption,
     ) -> Option<Index> {
         if opens || self.binding.is_none() {
             self.binding = Some(*binding);
         }
+        self.resumption = Some(resumption);
         let dropped = self.previous.take().map(|old| old.local_index);
         self.previous = self.current.take().into();
         self.current = Maybe::Some(keys);

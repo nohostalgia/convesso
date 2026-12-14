@@ -1206,10 +1206,14 @@ struct Transcript {
     responder_index: u32,
     responder_ephemeral: [u8; 32],
     decision: Decision,
-    /// For a renewal (type `0x06`), where the responder stands: with live
-    /// keys, or none, which it answers `02 00 00`.
-    renewal: Option<Standing>,
+    /// For a renewal (type `0x06`), whether the responder holds live keys,
+    /// renewed under the key chained to [`TRANSCRIPT_RESUMPTION`], or none,
+    /// which it answers `02 00 00` under the application's key.
+    renewal: Option<bool>,
 }
+
+/// The resumption secret of the session each renewal transcript renews.
+const TRANSCRIPT_RESUMPTION: [u8; 32] = [0x7e; 32];
 
 fn transcripts() -> Vec<Transcript> {
     vec![
@@ -1291,7 +1295,7 @@ fn transcripts() -> Vec<Transcript> {
                 psk: None,
                 pq: crate::pq::BoundPq::EphemeralUnauthenticated,
             },
-            renewal: Some(Standing::LiveKeys),
+            renewal: Some(true),
         },
         Transcript {
             name: "a renewal without keys, accepted as a new session",
@@ -1307,7 +1311,7 @@ fn transcripts() -> Vec<Transcript> {
                 psk: Some([0x3c; 32]),
                 pq: crate::pq::BoundPq::EphemeralUnauthenticated,
             },
-            renewal: Some(Standing::NoKeys),
+            renewal: Some(false),
         },
     ]
 }
@@ -1329,11 +1333,14 @@ fn run_transcript(transcript: &Transcript) -> Value {
     let mut script = transcript.initiator_index.to_le_bytes().to_vec();
     script.extend_from_slice(&transcript.initiator_ephemeral);
     let mut out = [0u8; FIRST_CONTACT_LEN];
+    let resumption = crate::upgrade::Resumption::new(TRANSCRIPT_RESUMPTION);
+    let chained = resumption.psk(&transcript.psk.unwrap_or(NO_PSK));
     let (mut dial, len) = if transcript.renewal.is_some() {
         Dial::renew(
             &initiator,
             &address,
             transcript.context,
+            chained,
             transcript.psk,
             t(0),
             &mut Scripted(script),
@@ -1364,13 +1371,19 @@ fn run_transcript(transcript: &Transcript) -> Value {
     let mut responder: Responder<Mcu> =
         Responder::new(responder_identity, &[transcript.context]).unwrap();
     let mut response_out = [0u8; RESPONSE_LEN];
-    let stands = transcript.renewal.unwrap_or(Standing::NoKeys);
+    let live = transcript.renewal == Some(true);
     let len = match responder.handle_with(
         &first,
         SOURCE,
         t(1),
         &mut Fixed::with(transcript.decision),
-        |_, _, _| stands,
+        |_, _, _| {
+            if live {
+                Standing::LiveKeys(resumption.clone())
+            } else {
+                Standing::NoKeys
+            }
+        },
         &mut Scripted(script),
         &mut response_out,
     ) {
@@ -1404,7 +1417,11 @@ fn run_transcript(transcript: &Transcript) -> Value {
         .unwrap()
         .prologue(kind, &mut prologue)
         .to_vec();
-    let psk = transcript.psk.unwrap_or(NO_PSK);
+    let psk = if live {
+        chained
+    } else {
+        transcript.psk.unwrap_or(NO_PSK)
+    };
     let keys = vectors();
     let initiator_scalar = bytes32(&keys["keys"][transcript.initiator]["x25519_scalar"]);
     let responder_scalar = bytes32(&keys["keys"][transcript.responder]["x25519_scalar"]);
@@ -1480,6 +1497,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
     });
     if transcript.renewal.is_some() {
         record["renewal"] = Value::from(true);
+        record["resumption"] = Value::from(to_hex(&TRANSCRIPT_RESUMPTION));
     }
     record
 }
@@ -2404,6 +2422,70 @@ fn a_renewal_is_a_first_contact_of_its_own_type() {
 
 // --- opening or renewal ----------------------------------------------------------------
 
+/// The resumption secret of the session the renewals below renew.
+const RESUMPTION: [u8; 32] = [0x5e; 32];
+
+/// Where a responder holding live keys, and [`RESUMPTION`], stands.
+fn live() -> Standing {
+    Standing::LiveKeys(crate::upgrade::Resumption::new(RESUMPTION))
+}
+
+/// The pre-shared key of a renewal chained to [`RESUMPTION`], with no
+/// application key.
+fn chained() -> Psk {
+    crate::upgrade::Resumption::new(RESUMPTION).psk(&NO_PSK)
+}
+
+/// A response to `first`, a renewal from `INITIATOR`, with `decision` under
+/// `psk`, as anyone holding the responder's X25519 key can write it.
+fn forged_response(first: &[u8], psk: &Psk, decision: [u8; 3]) -> Vec<u8> {
+    let scalar = bytes32(&vectors()["keys"][RESPONDER]["x25519_scalar"]);
+    let context = Context::new(CONTEXT).unwrap();
+    super::forged_response(first, &scalar, &context, psk, decision)
+}
+
+/// A renewal reads its response under the key chained to the session, then
+/// under the application's alone. It takes `00 00 00` under the first only,
+/// and `02 00 00` under the second only: whoever computes X25519 can answer
+/// under the application's key, which may be public, and never renews a
+/// session with it. A response under any other key is none.
+#[test]
+fn a_renewal_takes_each_decision_under_its_own_key() {
+    let refusal = [1, 0x00, 0x01];
+    let other = crate::upgrade::Resumption::new([0x11; 32]).psk(&NO_PSK);
+    for (psk, decision, expected) in [
+        (chained(), [0, 0, 0], Some(Some(false))),
+        (NO_PSK, [2, 0, 0], Some(Some(true))),
+        (chained(), [2, 0, 0], None),
+        (NO_PSK, [0, 0, 0], None),
+        (other, [0, 0, 0], None),
+        (chained(), refusal, Some(None)),
+        (NO_PSK, refusal, Some(None)),
+    ] {
+        let mut entropy = TestEntropy(77);
+        let mut out = [0u8; 256];
+        let (mut dial, len) = Dial::renew(
+            &identity(INITIATOR),
+            &responder_address(),
+            CONTEXT,
+            chained(),
+            None,
+            t(0),
+            &mut entropy,
+            &mut out,
+        )
+        .unwrap();
+        let response = forged_response(&out[..len], &psk, decision);
+        let outcome = match dial.handle(&identity(INITIATOR), &response, t(1)) {
+            DialEvent::Established(e) => Some(Some(e.opens())),
+            DialEvent::Failed(DialError::Refused(_)) => Some(None),
+            DialEvent::Ignored => None,
+            DialEvent::Failed(_) => panic!("{decision:?}: failed otherwise"),
+        };
+        assert_eq!(outcome, expected, "{decision:?}");
+    }
+}
+
 /// A dial from `INITIATOR`, a renewal or an opening, answered by a responder
 /// standing as `stands`; returns the response's decision bytes, what the
 /// initiator concluded, and whether the responder's pending handshake opens.
@@ -2415,6 +2497,7 @@ fn renewal_round(renewal: bool, stands: Standing) -> (Option<[u8; 3]>, DialEvent
             &identity(INITIATOR),
             &responder_address(),
             CONTEXT,
+            chained(),
             None,
             t(0),
             &mut entropy,
@@ -2441,7 +2524,7 @@ fn renewal_round(renewal: bool, stands: Standing) -> (Option<[u8; 3]>, DialEvent
         SOURCE,
         t(1),
         &mut Fixed::accept(),
-        |_, _, _| stands,
+        |_, _, _| stands.clone(),
         &mut entropy,
         &mut answer,
     );
@@ -2468,15 +2551,15 @@ fn renewal_round(renewal: bool, stands: Standing) -> (Option<[u8; 3]>, DialEvent
 /// answered `02 00 00`, and both sides take it as opening a session.
 #[test]
 fn each_handshake_says_whether_it_opens() {
-    for stands in [Standing::NoKeys, Standing::LiveKeys] {
-        let (decision, event, opens) = renewal_round(false, stands);
+    for stands in [Standing::NoKeys, live()] {
+        let (decision, event, opens) = renewal_round(false, stands.clone());
         let DialEvent::Established(e) = event else {
             panic!("an opening completes, standing {stands:?}");
         };
         assert!(e.opens() && opens == Some(true), "{stands:?}");
         assert_eq!(decision, Some([0, 0, 0]));
     }
-    let (_, event, opens) = renewal_round(true, Standing::LiveKeys);
+    let (_, event, opens) = renewal_round(true, live());
     let DialEvent::Established(e) = event else {
         panic!("a renewal of live keys completes");
     };

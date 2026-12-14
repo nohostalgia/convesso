@@ -1344,3 +1344,261 @@ fn a_burst_leaves_at_the_pace_of_the_link() {
     assert_eq!(first[1].1, OVERHEAD + STATE_LEN);
     assert!(first[1].0 >= first[0].0 + 5, "{first:?}");
 }
+
+// --- renewals ---------------------------------------------------------------
+
+/// The resumption secret the session in `session` holds, at A or at B.
+fn resumption(pair: &Pair, a: bool) -> Option<[u8; 32]> {
+    let (a_id, b_id) = pair.ids();
+    let (side, peer) = if a { (&pair.a, b_id) } else { (&pair.b, a_id) };
+    let session = side.endpoint.sessions.get(&(peer, ctx()))?;
+    session.resumption.as_ref().map(|secret| *secret.secret())
+}
+
+/// Whether `packet` is a first contact, and of which type.
+fn first_contact(packet: &[u8]) -> Option<u8> {
+    (packet[0] == 0x02 && crate::handshake::messages::is_first_contact_type(packet[1]))
+        .then_some(packet[1])
+}
+
+/// How many times a side was told it is connected.
+fn connections(side: &Side) -> usize {
+    side.events
+        .iter()
+        .filter(|ev| matches!(ev, Ev::Connected(_) | Ev::Datagram(_, _, true)))
+        .count()
+}
+
+/// What crossed from `from` on: the types of A's first contacts, and the
+/// upgrade objects.
+#[derive(Default)]
+struct Seen {
+    contacts: Vec<u8>,
+    objects: Objects,
+}
+
+/// A wire that records what crosses from `from` on, in `seen`.
+fn recording(seen: &mut Seen, from: u64) -> impl FnMut(&mut Pair, bool, Vec<u8>) -> Vec<Vec<u8>> {
+    move |pair, to_b, packet| {
+        if pair.now >= from {
+            if let Some(kind) = first_contact(&packet).filter(|_| to_b) {
+                seen.contacts.push(kind);
+            }
+            let (sender, receiver) = ends(pair, to_b);
+            if let Some((sent, bytes)) = object(sender, receiver, &packet) {
+                seen.objects.push((to_b, sent, bytes));
+            }
+        }
+        vec![packet]
+    }
+}
+
+/// A sends a datagram every 10 s from `from` to `to`, through `wire`.
+fn a_keeps_sending(pair: &mut Pair, from: u64, to: u64, wire: Wire) {
+    for second in (from..=to).step_by(10) {
+        pair.now = second * 1000;
+        pair.a_sends(format!("t{second}").as_bytes(), wire);
+    }
+}
+
+/// Scenario: a renewal keeps the session. Past 120 s, A renews with a
+/// renewal: only the ephemeral key and its ciphertext cross, under a key
+/// chained to the session's resumption secret, which both ends replace with
+/// the same new one. Neither end is told anything, the binding stays, and
+/// every datagram is delivered.
+#[test]
+fn a_renewal_keeps_the_session() {
+    let mut pair = authenticated();
+    a_keeps_sending(&mut pair, 0, 100, &mut clean);
+    let binding = pair.binding(b"session");
+    let resumed = resumption(&pair, true);
+    assert!(resumed.is_some());
+    assert_eq!(resumed, resumption(&pair, false));
+    let connected = (connections(&pair.a), connections(&pair.b));
+    let mut seen = Seen::default();
+    a_keeps_sending(&mut pair, 110, 150, &mut recording(&mut seen, 0));
+    assert_eq!(seen.contacts, [crate::handshake::messages::TYPE_RENEWAL]);
+    assert_eq!(counts(&seen.objects), [1, 0, 1, 0]);
+    assert_eq!(pair.binding(b"session"), binding);
+    let renewed = resumption(&pair, true);
+    assert!(renewed.is_some() && renewed != resumed);
+    assert_eq!(renewed, resumption(&pair, false));
+    assert_eq!((connections(&pair.a), connections(&pair.b)), connected);
+    for side in [&pair.a, &pair.b] {
+        assert!(!side.events.iter().any(|ev| matches!(ev, Ev::Idle(_))));
+    }
+    assert_eq!(pair.b.datagrams().len(), 16);
+}
+
+/// B's X25519 scalar, which an attacker who broke X25519 computes.
+fn b_scalar() -> [u8; 32] {
+    identity(0).secret().to_bytes()
+}
+
+/// Scenario: a renewal is not hijacked with X25519 alone. An attacker who
+/// computes B's X25519 key keeps A's renewals from B and answers each with
+/// `00 00 00` under the application's key: A takes none, keeps the session's
+/// keys and its resumption secret, and its data still reaches B under them.
+#[test]
+fn x25519_alone_does_not_renew_a_session() {
+    let mut pair = Pair::new();
+    a_keeps_sending(&mut pair, 0, 100, &mut clean);
+    let binding = pair.binding(b"session");
+    let resumed = resumption(&pair, true);
+    let mut forged = 0;
+    a_keeps_sending(&mut pair, 110, 170, &mut |pair, to_b, packet| {
+        if to_b && first_contact(&packet) == Some(crate::handshake::messages::TYPE_RENEWAL) {
+            let response = crate::handshake::forged_response(
+                &packet,
+                &b_scalar(),
+                &ctx(),
+                &crate::handshake::NO_PSK,
+                [0, 0, 0],
+            );
+            assert!(pair.deliver(false, &response).is_none());
+            forged += 1;
+            return vec![];
+        }
+        vec![packet]
+    });
+    assert!(forged > 0);
+    assert_eq!(resumption(&pair, true), resumed);
+    assert_eq!(pair.binding(b"session"), binding);
+    assert_eq!(pair.b.datagrams().len(), 18, "all under the first keys");
+    let (_, b) = pair.ids();
+    let session = pair.a.endpoint.sessions.get(&(b, ctx())).unwrap();
+    assert_eq!(
+        session.current.as_ref().unwrap().created,
+        Instant::from_millis(0)
+    );
+}
+
+/// B, restarted: the same identity, its KEM seeded with `seed`, and no
+/// session.
+fn restart_b(pair: &mut Pair, seed: [u8; SEED_LEN]) {
+    let mut b = Side::new(0, pair.b.source, 300);
+    b.kem = ToyKem::new(seed);
+    b.endpoint.set_pq_key(Some(b.kem.key_hash()));
+    let (a, _) = pair.ids();
+    let now = pair.t();
+    b.endpoint.set_hints(a, &[&pair.a.source], now).unwrap();
+    pair.b = b;
+}
+
+/// B's KEM seed in [`Side::new`].
+fn b_seed() -> [u8; SEED_LEN] {
+    let mut seed = [0u8; SEED_LEN];
+    seed[0] = 1;
+    seed
+}
+
+/// A pair whose A authenticates B, a session open since 0 s and used up to
+/// 100 s; with A's static-key cache warm or cold.
+fn verified(cached: bool) -> Pair {
+    let mut pair = Pair::new();
+    pair.a.authenticates(BoundPq::VerifyUpperLayer);
+    pair.a.kem.cache = cached;
+    a_keeps_sending(&mut pair, 0, 100, &mut clean);
+    let (_, b) = pair.ids();
+    let session = pair.a.endpoint.sessions.get(&(b, ctx())).unwrap();
+    assert_eq!(session.peer_pq_hash, Some(pair.b.kem.key_hash()));
+    pair
+}
+
+/// Scenario: `02 00 00` does not skip authentication. A party holding B's
+/// X25519 key but not its ML-KEM key answers A's renewal as a peer without
+/// keys would: A opens the session afresh, pinned to B's static key, and
+/// encapsulates to it; the impostor never opens and reads nothing.
+#[test]
+fn a_renewal_refused_as_new_still_authenticates() {
+    let mut pair = verified(true);
+    restart_b(&mut pair, [9; SEED_LEN]);
+    a_keeps_sending(&mut pair, 110, 130, &mut clean);
+    pair.at(130_000 + PAST_THE_DEADLINE, &mut clean);
+    assert_eq!(connections(&pair.b), 0, "{:?}", pair.b.events);
+    assert!(pair.b.datagrams().is_empty());
+    assert!(
+        pair.a
+            .events
+            .iter()
+            .any(|ev| matches!(ev, Ev::ReopenFailed(_, DialError::Upgrade(_)))),
+        "{:?}",
+        pair.a.events
+    );
+}
+
+/// Scenario: a renewal answered as an opening keeps the peer's key. B
+/// restarted and holds no keys: it answers A's renewal `02 00 00`, and the
+/// same handshake opens the session afresh, pinned to the key A
+/// authenticated, its cache warm. B is told it is connected, the binding is
+/// new, and the key is the same.
+#[test]
+fn a_renewal_answered_as_an_opening_keeps_the_peers_key() {
+    let mut pair = verified(true);
+    let binding = pair.binding(b"session");
+    restart_b(&mut pair, b_seed());
+    let mut seen = Seen::default();
+    a_keeps_sending(&mut pair, 110, 130, &mut recording(&mut seen, 0));
+    assert_eq!(seen.contacts, [crate::handshake::messages::TYPE_RENEWAL]);
+    assert_eq!(
+        counts(&seen.objects),
+        [1, 1, 1, 0],
+        "A encapsulates to B's key"
+    );
+    assert!(connections(&pair.b) > 0);
+    assert!(!pair.b.datagrams().is_empty());
+    assert_ne!(pair.binding(b"session"), binding);
+    let (_, b) = pair.ids();
+    let session = pair.a.endpoint.sessions.get(&(b, ctx())).unwrap();
+    assert_eq!(session.peer_pq_hash, Some(pair.b.kem.key_hash()));
+}
+
+/// Scenario: a new static key after `02 00 00` closes. A's cache is cold:
+/// the party answering A's renewal as a peer without keys sends a static
+/// key of its own, which is not the one A authenticated. A's dial fails with
+/// the mismatch, the session's keys end, and nothing reaches the impostor.
+/// A's next send is an opening the application checks, as any other.
+#[test]
+fn a_new_static_key_after_a_renewal_ends_the_session() {
+    let mut pair = verified(false);
+    restart_b(&mut pair, [9; SEED_LEN]);
+    pair.now = 110_000;
+    pair.a_sends(b"two", &mut clean);
+    assert!(
+        pair.a.events.contains(&Ev::ReopenFailed(
+            b"session".to_vec(),
+            DialError::Upgrade(UpgradeError::KeyMismatch)
+        )),
+        "{:?}",
+        pair.a.events
+    );
+    let (_, b) = pair.ids();
+    assert!(
+        pair.a
+            .endpoint
+            .sessions
+            .get(&(b, ctx()))
+            .is_none_or(|session| session.current.is_none())
+    );
+    assert!(pair.b.datagrams().is_empty());
+    assert_eq!(connections(&pair.b), 0);
+}
+
+/// Scenario: a dormant session reopens with the whole upgrade. Its keys
+/// expired, the resumption secret went with them: A's next send opens the
+/// session, and the static objects cross again.
+#[test]
+fn a_dormant_session_reopens_with_the_whole_upgrade() {
+    let mut pair = authenticated();
+    pair.a_sends(b"one", &mut clean);
+    pair.at(181_000, &mut clean);
+    assert_eq!(resumption(&pair, true), None);
+    assert_eq!(resumption(&pair, false), None);
+    let mut seen = Seen::default();
+    pair.now = 200_000;
+    pair.a_sends(b"two", &mut recording(&mut seen, 0));
+    assert_eq!(seen.contacts, [crate::handshake::messages::TYPE_INITIATION]);
+    assert_eq!(counts(&seen.objects), [1, 1, 1, 1]);
+    assert_eq!(pair.b.datagrams(), [b"one".to_vec(), b"two".to_vec()]);
+    assert!(resumption(&pair, true).is_some());
+}

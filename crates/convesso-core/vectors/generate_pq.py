@@ -699,6 +699,10 @@ def mlkem_vectors():
     return out
 
 
+# The resumption secret of the session each renewal transcript renews.
+TRANSCRIPT_RESUMPTION = bytes([0x7E]) * 32
+
+
 def handshake_v2(ids):
     """The version 1 transcripts without a payload, as version 2: byte 0 and the prologue's
     version byte are 0x02. A first contact never carries a payload in version 2, so the
@@ -710,16 +714,21 @@ def handshake_v2(ids):
             continue
         x = bytes.fromhex
         kind = 0x06 if t.get("renewal") else 0x01
+        # A renewal of live keys is answered under the key chained to the session (D9); one
+        # without keys, 02 00 00, under the application's alone.
+        psk = x(t["psk"]) if t["psk"] else b"\x00" * 32
+        if t.get("renewal") and t["decision"] == "000000":
+            psk = renewal_psk(psk, TRANSCRIPT_RESUMPTION)
         fc, resp, _, h, _, _ = handshake(
             0x02, kind, x(t["context"]), ids[t["initiator_key"]], ids[t["responder_key"]],
             x(t["initiator_ephemeral"]), x(t["responder_ephemeral"]),
-            t["initiator_index"], t["responder_index"], x(t["freshness"]), x(t["decision"]),
-            x(t["psk"]) if t["psk"] else b"\x00" * 32)
+            t["initiator_index"], t["responder_index"], x(t["freshness"]), x(t["decision"]), psk)
         v = {k: t[k] for k in ("name", "context", "decision", "freshness", "initiator_ephemeral",
                                "initiator_index", "initiator_key", "psk", "responder_ephemeral",
                                "responder_index", "responder_key")}
         if t.get("renewal"):
             v["renewal"] = True
+            v["resumption"] = TRANSCRIPT_RESUMPTION.hex()
         v["first_contact"] = fc.hex()
         v["response"] = resp.hex()
         v["noise_handshake_hash"] = h.hex() if t["channel_binding"] is not None else None
