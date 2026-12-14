@@ -7,7 +7,10 @@
 use super::*;
 
 use crate::upgrade::toy::{ToyKem, toy_encaps};
-use crate::upgrade::{EK_LEN, KemRequest, OPERATION_DEADLINE, SEED_LEN, State, UpgradeError, kind};
+use crate::upgrade::{
+    CIPHERTEXT_PACKET_LEN, EK_LEN, KEY_PACKET_LEN, KemRequest, OPERATION_DEADLINE, SEED_LEN,
+    STATE_LEN, State, UpgradeError, kind,
+};
 
 /// One side: its endpoint, its policy, and its driver's KEM.
 struct Side {
@@ -24,6 +27,21 @@ struct Side {
     /// The requests held, and how many it was asked in all.
     requests: VecDeque<KemRequest>,
     asked: usize,
+    /// When it next has something to do, as its last poll said.
+    wake: Option<u64>,
+    /// How long each KEM operation takes it, in [`Pair::run_for`]: while one
+    /// runs, the side handles nothing else, as a board's runner.
+    kem_delay: u64,
+    /// The operation it runs, and when it ends.
+    computing: Option<(u64, KemRequest)>,
+    /// When it was told it is connected, in [`Pair::run_for`].
+    connected_at: Option<u64>,
+    /// How long a frame takes its relay's TCP link, when the test models
+    /// the link; and until when the link is busy.
+    link_frame: u64,
+    link_busy_until: u64,
+    /// When each upgrade packet it sent on the link left, and its length.
+    on_link: Vec<(u64, usize)>,
 }
 
 impl Side {
@@ -50,6 +68,13 @@ impl Side {
             hold: false,
             requests: VecDeque::new(),
             asked: 0,
+            wake: None,
+            kem_delay: 0,
+            computing: None,
+            connected_at: None,
+            link_frame: 0,
+            link_busy_until: 0,
+            on_link: Vec::new(),
         }
     }
 
@@ -93,6 +118,25 @@ impl Side {
         let mut copy = packet.to_vec();
         let opened = transport::open(&pair.send, &mut copy).ok()?;
         Some((opened.inner_type, opened.data.to_vec()))
+    }
+
+    /// A packet of `len` bytes to `to` at `now`, on a modelled link: an
+    /// upgrade packet never leaves while the link is busy, and each frame
+    /// makes it busy for [`Self::link_frame`], the driver telling the core.
+    fn link(&mut self, to: To, len: usize, now: u64) {
+        if self.link_frame == 0 || !matches!(to, To::Relay(RelayPath::Tcp | RelayPath::Both)) {
+            return;
+        }
+        let upgrade = [KEY_PACKET_LEN, CIPHERTEXT_PACKET_LEN, OVERHEAD + STATE_LEN].contains(&len);
+        if upgrade {
+            assert!(
+                now >= self.link_busy_until,
+                "an upgrade packet on a busy link at {now}"
+            );
+            self.on_link.push((now, len));
+        }
+        self.link_busy_until = now + self.link_frame;
+        self.endpoint.set_link_ready(false);
     }
 
     /// A packet sealed under the classical keys as if this side sent it.
@@ -178,16 +222,30 @@ impl Pair {
                     moved = true;
                 }
                 Poll::Transmit { to, len } => {
+                    side.link(to, len, now.as_millis());
                     side.sent.push((to, out[..len].to_vec()));
-                    queue.push_back((a, out[..len].to_vec()));
+                    if to != To::RelayKeepAlive {
+                        queue.push_back((a, out[..len].to_vec()));
+                    }
                     moved = true;
                 }
                 Poll::Event(event) => {
                     side.events.push(own(event));
                     moved = true;
                 }
-                Poll::OpenRelayLink | Poll::CloseRelayLink => panic!("no relay here"),
-                Poll::Wait(_) | Poll::Idle => return moved,
+                Poll::OpenRelayLink => {
+                    side.endpoint.relay_link_opened(now);
+                    moved = true;
+                }
+                Poll::CloseRelayLink => moved = true,
+                Poll::Wait(deadline) => {
+                    side.wake = Some(deadline.as_millis());
+                    return moved;
+                }
+                Poll::Idle => {
+                    side.wake = None;
+                    return moved;
+                }
             }
         }
     }
@@ -246,6 +304,150 @@ impl Pair {
 
     /// A sends `data` to B by address in `context`, through `wire`.
     fn a_sends_in(&mut self, context: &[u8], data: &[u8], wire: Wire) {
+        let queue = self.a_dials(context, data);
+        self.run(queue, wire);
+    }
+
+    /// A sends `data` to B in virtual time, as [`Self::run_for`] runs it, up
+    /// to `until`.
+    fn a_sends_for(&mut self, data: &[u8], latency: u64, until: u64, wire: Wire) {
+        let queue = self.a_dials(b"session", data);
+        self.run_for(queue, latency, until, wire);
+    }
+
+    fn a_sends(&mut self, data: &[u8], wire: Wire) {
+        self.a_sends_in(b"session", data, wire);
+    }
+
+    /// Answers `request`, held by A or B, as its driver would between two
+    /// calls, and lets the pair settle.
+    fn answer(&mut self, a: bool, request: KemRequest) {
+        let mut queue = VecDeque::new();
+        self.answer_into(a, &request, &mut queue);
+        self.run(queue, &mut clean);
+    }
+
+    /// Answers `request`, held by A or B: what it sends goes into `queue`.
+    fn answer_into(
+        &mut self,
+        a: bool,
+        request: &KemRequest,
+        queue: &mut VecDeque<(bool, Vec<u8>)>,
+    ) {
+        let now = self.t();
+        let side = if a { &mut self.a } else { &mut self.b };
+        let before = side.kem.operations;
+        let mut out = [0u8; 2048];
+        let output = side.kem.run(
+            &mut side.endpoint,
+            request,
+            now,
+            &mut side.policy,
+            &mut side.entropy,
+            &mut out,
+        );
+        assert_eq!(side.kem.operations, before + 1, "one operation, here");
+        match output {
+            Output::Transmit { to, len } => {
+                side.sent.push((to, out[..len].to_vec()));
+                queue.push_back((a, out[..len].to_vec()));
+            }
+            Output::Event(event) => side.events.push(own(event)),
+            Output::Nothing => {}
+        }
+    }
+
+    fn side(&mut self, a: bool) -> &mut Side {
+        if a { &mut self.a } else { &mut self.b }
+    }
+
+    /// Polls a side that runs no operation, and starts the next one it
+    /// holds, when its operations take time.
+    fn poll_timed(&mut self, a: bool, queue: &mut VecDeque<(bool, Vec<u8>)>) {
+        let now = self.now;
+        if self.side(a).computing.is_some() {
+            return;
+        }
+        self.poll(a, queue);
+        let side = self.side(a);
+        if side.connected_at.is_none() && side.connected() {
+            side.connected_at = Some(now);
+        }
+        if let Some(request) = side.requests.pop_front() {
+            side.computing = Some((now + side.kem_delay, request));
+        }
+    }
+
+    /// Runs the pair in virtual time up to `until`: each packet takes
+    /// `latency` on the wire, through `wire`, and each side with a
+    /// [`Side::kem_delay`] runs its operations one at a time, handling
+    /// nothing meanwhile. Time moves to the next arrival, the next end of an
+    /// operation, or the next deadline of either side.
+    fn run_for(
+        &mut self,
+        mut queue: VecDeque<(bool, Vec<u8>)>,
+        latency: u64,
+        until: u64,
+        wire: Wire,
+    ) {
+        let mut flying: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+        loop {
+            for a in [true, false] {
+                let now = self.now;
+                let side = self.side(a);
+                if side.link_frame > 0 && side.link_busy_until <= now {
+                    side.endpoint.set_link_ready(true);
+                }
+                if let Some((done, request)) = self.side(a).computing
+                    && done <= self.now
+                {
+                    self.side(a).computing = None;
+                    self.answer_into(a, &request, &mut queue);
+                }
+                self.poll_timed(a, &mut queue);
+            }
+            if let Some((from_a, packet)) = queue.pop_front() {
+                for packet in wire(self, from_a, packet) {
+                    flying.push((self.now + latency, from_a, packet));
+                }
+                continue;
+            }
+            // The first packet that has arrived, at a side free to take it.
+            let now = self.now;
+            let (a_busy, b_busy) = (self.a.computing.is_some(), self.b.computing.is_some());
+            let arrived = flying
+                .iter()
+                .position(|(at, from_a, _)| *at <= now && !(if *from_a { b_busy } else { a_busy }));
+            if let Some(at) = arrived {
+                let (_, from_a, packet) = flying.remove(at);
+                if let Some(answer) = self.deliver(from_a, &packet) {
+                    queue.push_back((!from_a, answer));
+                }
+                self.poll_timed(!from_a, &mut queue);
+                continue;
+            }
+            let next = flying
+                .iter()
+                .map(|(at, ..)| *at)
+                .chain(self.a.computing.map(|(done, _)| done))
+                .chain(self.b.computing.map(|(done, _)| done))
+                .chain(self.a.wake)
+                .chain(self.b.wake)
+                .chain([self.a.link_busy_until, self.b.link_busy_until])
+                .filter(|&at| at > now)
+                .min();
+            match next {
+                Some(next) if next <= until => self.now = next,
+                _ => {
+                    self.now = until;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The first packet of A's dial to B, to send `data` in `context`.
+    fn a_dials(&mut self, context: &[u8], data: &[u8]) -> VecDeque<(bool, Vec<u8>)> {
         let now = self.t();
         let address = *self.b.endpoint.identity().unwrap().address();
         let mut out = [0u8; 2048];
@@ -268,39 +470,7 @@ impl Pair {
             self.a.sent.push((to, out[..len].to_vec()));
             queue.push_back((true, out[..len].to_vec()));
         }
-        self.run(queue, wire);
-    }
-
-    fn a_sends(&mut self, data: &[u8], wire: Wire) {
-        self.a_sends_in(b"session", data, wire);
-    }
-
-    /// Answers `request`, held by A or B, as its driver would between two
-    /// calls, and lets the pair settle.
-    fn answer(&mut self, a: bool, request: KemRequest) {
-        let now = self.t();
-        let side = if a { &mut self.a } else { &mut self.b };
-        let before = side.kem.operations;
-        let mut out = [0u8; 2048];
-        let output = side.kem.run(
-            &mut side.endpoint,
-            &request,
-            now,
-            &mut side.policy,
-            &mut side.entropy,
-            &mut out,
-        );
-        assert_eq!(side.kem.operations, before + 1, "one operation, here");
-        let mut queue = VecDeque::new();
-        match output {
-            Output::Transmit { to, len } => {
-                side.sent.push((to, out[..len].to_vec()));
-                queue.push_back((a, out[..len].to_vec()));
-            }
-            Output::Event(event) => side.events.push(own(event)),
-            Output::Nothing => {}
-        }
-        self.run(queue, &mut clean);
+        queue
     }
 
     /// Answers every request A or B holds, in order, those it asks meanwhile
@@ -862,4 +1032,315 @@ fn no_call_of_the_core_runs_the_kem() {
         assert!(side.asked > 0);
         assert_eq!(side.kem.operations, side.asked);
     }
+}
+
+/// Each upgrade object that went on the wire: towards B or A, its kind and
+/// its bytes.
+type Objects = Vec<(bool, u8, Vec<u8>)>;
+
+/// The copies of `kind` among `objects`.
+fn copies(objects: &Objects, sent: u8) -> Vec<Vec<u8>> {
+    objects
+        .iter()
+        .filter(|(_, k, _)| *k == sent)
+        .map(|(_, _, bytes)| bytes.clone())
+        .collect()
+}
+
+/// How many copies of each kind crossed, in the order of the kinds.
+fn counts(objects: &Objects) -> [usize; 4] {
+    [
+        kind::EPHEMERAL_KEY,
+        kind::TO_RESPONDER_STATIC,
+        kind::TO_EPHEMERAL,
+        kind::TO_INITIATOR_STATIC,
+    ]
+    .map(|sent| copies(objects, sent).len())
+}
+
+/// A pair in which each side authenticates the other, every static key
+/// cached: each burst has two objects and a state.
+fn authenticated() -> Pair {
+    let mut pair = Pair::new();
+    pair.a.authenticates(BoundPq::VerifyUpperLayer);
+    pair.b.authenticates(BoundPq::VerifyUpperLayer);
+    let (a, b) = pair.ids();
+    let (a_key, b_key) = (pair.a.kem.key(), pair.b.kem.key());
+    pair.a.kem.hold_for(b, &b_key);
+    pair.b.kem.hold_for(a, &a_key);
+    pair
+}
+
+/// The one-way time on the wire in the virtual-time scenarios.
+const LATENCY: u64 = 10;
+
+/// An authenticated opening in virtual time whose wire loses the first copy
+/// of `lost`: the objects that crossed, and the pair. It completes.
+fn losing(lost: u8) -> (Pair, Objects) {
+    let mut pair = authenticated();
+    let mut objects = Vec::new();
+    let mut dropped = false;
+    pair.a_sends_for(b"hello", LATENCY, 5_000, &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        if let Some((sent, bytes)) = object(sender, receiver, &packet) {
+            objects.push((to_b, sent, bytes));
+            if sent == lost && !dropped {
+                dropped = true;
+                return vec![];
+            }
+        }
+        vec![packet]
+    });
+    assert!(dropped);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    assert!(pair.a.connected() && pair.b.connected());
+    (pair, objects)
+}
+
+/// Scenario: a lost object is sent again alone. One object of a burst is
+/// lost: the receiver's state names it, the sender sends it again and none
+/// of the others, and the upgrade completes. The responder's ephemeral
+/// ciphertext is rebuilt only for the initiator's key sent again, so its
+/// loss costs that key again too.
+#[test]
+fn a_lost_object_is_sent_again_alone() {
+    assert_eq!(counts(&losing(kind::TO_RESPONDER_STATIC).1), [1, 2, 1, 1]);
+    assert_eq!(counts(&losing(kind::TO_INITIATOR_STATIC).1), [1, 1, 1, 2]);
+    assert_eq!(counts(&losing(kind::EPHEMERAL_KEY).1), [2, 1, 1, 1]);
+    assert_eq!(counts(&losing(kind::TO_EPHEMERAL).1), [2, 1, 2, 1]);
+}
+
+/// Scenario: a rebuilt object equals the one first sent, byte for byte,
+/// for each kind, from the seed or the coins.
+#[test]
+fn a_rebuilt_object_equals_the_first() {
+    for lost in [
+        kind::EPHEMERAL_KEY,
+        kind::TO_RESPONDER_STATIC,
+        kind::TO_EPHEMERAL,
+        kind::TO_INITIATOR_STATIC,
+    ] {
+        let (_, objects) = losing(lost);
+        let sent = copies(&objects, lost);
+        assert_eq!(sent.len(), 2, "{lost:#x}");
+        assert_eq!(sent[0], sent[1], "{lost:#x}");
+    }
+}
+
+/// When A is told it is connected, in an authenticated opening with the
+/// static keys cached or not, in virtual time.
+fn connected_at(cached: bool) -> u64 {
+    let mut pair = if cached {
+        authenticated()
+    } else {
+        let mut pair = Pair::new();
+        pair.a.authenticates(BoundPq::VerifyUpperLayer);
+        pair.b.authenticates(BoundPq::VerifyUpperLayer);
+        pair.a.kem.cache = false;
+        pair.b.kem.cache = false;
+        pair
+    };
+    pair.a_sends_for(b"hello", LATENCY, 5_000, &mut clean);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    pair.a.connected_at.unwrap()
+}
+
+/// Scenario: a missing static key costs a round trip. Each side asks for
+/// the other's key with its flag and receives it; A, the last to learn the
+/// key it encapsulates to, connects one round trip later than with both
+/// keys cached.
+#[test]
+fn a_cold_cache_costs_a_round_trip() {
+    assert_eq!(connected_at(false), connected_at(true) + 2 * LATENCY);
+}
+
+/// Scenario: objects arriving in any order are handled. Each side's first
+/// burst arrives reversed, its state first: each packet is handled as it
+/// arrives, and the upgrade completes with nothing sent again.
+#[test]
+fn objects_in_reverse_order_are_handled() {
+    let mut pair = authenticated();
+    let mut objects = Vec::new();
+    let mut bursts: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+    let mut reversed = [false; 2];
+    pair.a_sends_for(b"hello", LATENCY, 5_000, &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        let side = usize::from(to_b);
+        let opened = sender.open_sent(receiver, &packet);
+        if let Some((inner::UPGRADE_OBJECT, data)) = &opened {
+            objects.push((to_b, data[0], data[1..].to_vec()));
+        }
+        if reversed[side] || opened.is_none() {
+            return vec![packet];
+        }
+        let state = matches!(opened, Some((inner::UPGRADE_STATE, _)));
+        bursts[side].push(packet);
+        if !state {
+            return vec![];
+        }
+        reversed[side] = true;
+        bursts[side].drain(..).rev().collect()
+    });
+    assert_eq!(reversed, [true, true]);
+    assert_eq!(counts(&objects), [1, 1, 1, 1]);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    assert!(pair.a.connected());
+}
+
+/// Scenario: a replaced encapsulation key gets no ciphertext. A party on
+/// the path who broke X25519 sends B, under the classical keys, an
+/// ephemeral key of its own as if A sent its key again, and cuts the wire:
+/// B runs no operation on it and closes.
+#[test]
+fn a_replaced_ephemeral_key_gets_no_ciphertext() {
+    let mut pair = Pair::new();
+    let mut forged_at = None;
+    pair.a_sends(b"hello", &mut |pair, to_b, packet| {
+        if forged_at.is_some() {
+            return vec![];
+        }
+        let (sender, receiver) = ends(pair, to_b);
+        if let Some((kind::TO_EPHEMERAL, _)) = object(sender, receiver, &packet) {
+            // After B's ciphertext to A's key: the attacker's key.
+            let mut data = vec![kind::EPHEMERAL_KEY];
+            data.extend_from_slice(&ToyKem::new([7; SEED_LEN]).key());
+            let b = pair.b.peer_id();
+            let forged = pair.a.forge(b, inner::UPGRADE_OBJECT, &data);
+            assert_eq!(pair.deliver(true, &forged), None);
+            forged_at = Some((pair.b.kem.operations, pair.b.sent.len()));
+            return vec![];
+        }
+        vec![packet]
+    });
+    let (operations, sent) = forged_at.unwrap();
+    assert_eq!(pair.b.kem.operations, operations, "no operation on it");
+    let after: Vec<usize> = pair.b.sent[sent..].iter().map(|(_, p)| p.len()).collect();
+    assert_eq!(after, [OVERHEAD + 2], "its close, and nothing else");
+    let (a, _) = pair.ids();
+    assert!(pair.b.endpoint.upgrades.get(&(a, ctx())).is_none());
+    assert!(pair.b.events.is_empty(), "{:?}", pair.b.events);
+}
+
+/// Scenario: a slow burst is not taken for a loss. Each side's operations
+/// take 8 ms, during which it handles nothing, as a board's runner: the
+/// objects of a burst leave 8 ms apart, and nothing is sent again.
+#[test]
+fn a_slow_burst_is_not_taken_for_a_loss() {
+    let mut pair = authenticated();
+    for side in [&mut pair.a, &mut pair.b] {
+        side.hold = true;
+        side.kem_delay = 8;
+    }
+    let mut objects = Vec::new();
+    let mut states = 0;
+    pair.a_sends_for(b"hello", LATENCY, 5_000, &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        match sender.open_sent(receiver, &packet) {
+            Some((inner::UPGRADE_OBJECT, data)) => {
+                objects.push((to_b, data[0], data[1..].to_vec()));
+            }
+            Some((inner::UPGRADE_STATE, _)) => states += 1,
+            _ => {}
+        }
+        vec![packet]
+    });
+    assert_eq!(counts(&objects), [1, 1, 1, 1]);
+    assert_eq!(states, 2, "one state a side");
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    assert!(pair.a.connected());
+}
+
+/// Scenario: a burst handled with no poll between its objects. A's two
+/// objects reach B with no poll between them: the second finds the
+/// upgrade's slot taken and is dropped; B's state names it, A sends it
+/// again, and the upgrade completes.
+#[test]
+fn an_object_dropped_while_the_slot_is_busy_is_sent_again() {
+    let mut pair = authenticated();
+    let mut objects = Vec::new();
+    let mut held = None;
+    pair.a_sends(b"hello", &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        let Some((sent, bytes)) = object(sender, receiver, &packet) else {
+            return vec![packet];
+        };
+        objects.push((to_b, sent, bytes));
+        if objects.len() > 2 {
+            return vec![packet];
+        }
+        // A's first burst: its ephemeral key, handled with no poll, then
+        // its ciphertext at once.
+        match held.take() {
+            None => {
+                held = Some(packet);
+                vec![]
+            }
+            Some(first) => {
+                assert!(pair.deliver(true, &first).is_none());
+                vec![packet]
+            }
+        }
+    });
+    assert_eq!(counts(&objects), [1, 2, 1, 1]);
+    let again = copies(&objects, kind::TO_RESPONDER_STATIC);
+    assert_eq!(again[0], again[1]);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    assert!(pair.a.connected());
+}
+
+/// Scenario: a lost confirmation. B's confirmation is lost: A's state
+/// comes again, B sends its confirmation again, and A connects.
+#[test]
+fn a_lost_confirmation_is_sent_again() {
+    let mut pair = Pair::new();
+    let mut confirmations = 0;
+    pair.a_sends_for(b"hello", LATENCY, 5_000, &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        // B's packet under the keys it derived, while its upgrade holds the
+        // classical keys: its confirmation.
+        if !to_b
+            && sender.classical(receiver).is_some()
+            && sender.open_sent(receiver, &packet).is_none()
+        {
+            confirmations += 1;
+            if confirmations == 1 {
+                return vec![];
+            }
+        }
+        vec![packet]
+    });
+    assert_eq!(confirmations, 2);
+    assert!(pair.a.connected());
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+}
+
+/// Scenario: a burst leaves at the pace of the link. A reaches its relay,
+/// B, over the TCP link alone, and each frame holds the link 5 ms: no
+/// upgrade packet leaves while the link is busy, A's object and its state
+/// leave one at a time, and the upgrade completes.
+#[test]
+fn a_burst_leaves_at_the_pace_of_the_link() {
+    let mut pair = Pair::new();
+    pair.b
+        .endpoint
+        .responder
+        .serve(crate::relay::CONTEXT, Access::Policy)
+        .unwrap();
+    pair.a.link_frame = 5;
+    let address = *pair.b.endpoint.identity().unwrap().address();
+    let now = pair.t();
+    pair.a.endpoint.pin_relay(address, now).unwrap();
+    pair.a.endpoint.set_reachable(true, now);
+    pair.run_for(VecDeque::new(), LATENCY, 5_000, &mut clean);
+    // The relay session's upgrade completes: B, which is no relay, answers
+    // none of what follows, and A dials it again and again.
+    assert!(
+        pair.a.events.contains(&Ev::RelayAvailable),
+        "{:?}",
+        pair.a.events
+    );
+    let first: Vec<(u64, usize)> = pair.a.on_link[..2].to_vec();
+    assert_eq!(first[0].1, KEY_PACKET_LEN);
+    assert_eq!(first[1].1, OVERHEAD + STATE_LEN);
+    assert!(first[1].0 >= first[0].0 + 5, "{first:?}");
 }

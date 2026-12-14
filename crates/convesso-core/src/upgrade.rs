@@ -43,6 +43,15 @@ pub mod toy;
 /// it, the upgrade fails (D7).
 pub const OPERATION_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long the initiator waits, from the last packet of the upgrade it
+/// received, before it sends its state again: longer than a board's KEM
+/// operation between two objects of a burst. The wait doubles at each retry,
+/// up to [`RETRY_MAX`]; the first one also covers the first round trip.
+pub(crate) const RETRY_FIRST: Duration = Duration::from_millis(250);
+
+/// The longest wait between two retries.
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(2);
+
 /// The length of an ML-KEM-768 encapsulation key.
 pub const EK_LEN: usize = 1184;
 
@@ -93,6 +102,11 @@ pub mod kind {
 
 /// The flag of an upgrade state asking the other side for its static key.
 pub const NEED_STATIC: u8 = 0x01;
+
+/// The flag of an upgrade state whose sender holds the other side's state:
+/// what the other side sent before that state and this one lacks was lost,
+/// and is sent again.
+pub const HAVE_STATE: u8 = 0x02;
 
 const TRANSCRIPT_LABEL: &[u8] = b"convesso v2 transcript";
 const UPGRADE_LABEL: &[u8] = b"convesso v2 upgrade";
@@ -176,7 +190,7 @@ pub struct State {
     pub sent: u8,
     /// The kinds it has received from the other side.
     pub received: u8,
-    /// Flags: [`NEED_STATIC`].
+    /// Flags: [`NEED_STATIC`], [`HAVE_STATE`].
     pub flags: u8,
 }
 
@@ -194,7 +208,7 @@ impl State {
         if sent & !PARTS != 0
             || sent & Part::Ephemeral.bit() == 0
             || received & !PARTS != 0
-            || flags & !NEED_STATIC != 0
+            || flags & !(NEED_STATIC | HAVE_STATE) != 0
         {
             return Err(Malformed);
         }
@@ -531,6 +545,18 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// Whether its result is an object to send.
+    const fn sends(self) -> bool {
+        matches!(
+            self,
+            Self::Keygen
+                | Self::EncapsEphemeral
+                | Self::EncapsHeld
+                | Self::EncapsGiven
+                | Self::OwnKey
+        )
+    }
+
     /// Whether its input waits in the upgrade's slot.
     const fn takes_input(self) -> bool {
         matches!(
@@ -622,6 +648,10 @@ pub(crate) enum Next {
 pub(crate) enum Step {
     Ask(Op),
     State,
+    /// The responder's confirmation, again.
+    Confirm,
+    /// The initiator's retry is due.
+    Retry,
     Complete,
     Wait,
     Expired,
@@ -654,6 +684,9 @@ pub(crate) struct Start<W> {
     pub(crate) chaining_key: [u8; 32],
     pub(crate) handshake_hash: [u8; 32],
     pub(crate) deadline: Instant,
+    /// How long the handshake's round trip took, as the initiator saw it:
+    /// its first retry waits for it too.
+    pub(crate) round_trip: Duration,
 }
 
 /// One side's upgrade in flight (D3, D4, D7): the classical keys, and the
@@ -691,6 +724,26 @@ pub(crate) struct Upgrade<W> {
     asking: bool,
     /// This side's first burst ended with its state.
     stated: bool,
+    /// This side's parts the peer's last state said it lacks: rebuilt, from
+    /// the seed or the coins, and sent again.
+    resend: u8,
+    /// This side's parts sent since its last state: a state of the peer's,
+    /// which answers that one or an earlier one, cannot show them yet.
+    unstated: u8,
+    /// A state is owed: the initiator's retry, the responder's answer to the
+    /// initiator's state, or a static key asked for again.
+    owe_state: bool,
+    /// The responder owes its confirmation again: the initiator's state came
+    /// after it derived.
+    owe_confirmation: bool,
+    /// The static key this side encapsulated to is no longer held: the
+    /// ciphertext is rebuilt when the peer sends the key again.
+    rekey: bool,
+    /// The initiator's next retry, and the wait after it.
+    retry_at: Instant,
+    backoff: Duration,
+    /// The first wait: [`RETRY_FIRST`] and the handshake's round trip.
+    first_wait: Duration,
     in_flight: Option<Op>,
     /// When the operation in flight is due back.
     operation_due: Instant,
@@ -711,7 +764,7 @@ pub(crate) struct Upgrade<W> {
     early: Option<(usize, [u8; EARLY_LEN])>,
     /// Why the upgrade failed, once it did; and whether the close that tells
     /// the peer is still owed.
-    failure: Option<(UpgradeError, bool)>,
+    pub(crate) failure: Option<(UpgradeError, bool)>,
 }
 
 impl<W> Drop for Upgrade<W> {
@@ -757,6 +810,14 @@ impl<W: ReplayWindow> Upgrade<W> {
             asked: false,
             asking: false,
             stated: false,
+            resend: 0,
+            unstated: 0,
+            owe_state: false,
+            owe_confirmation: false,
+            rekey: false,
+            retry_at: start.deadline,
+            backoff: RETRY_FIRST,
+            first_wait: RETRY_FIRST.saturating_add(start.round_trip.min(RETRY_MAX)),
             in_flight: None,
             operation_due: start.deadline,
             waiting: None,
@@ -786,10 +847,14 @@ impl<W: ReplayWindow> Upgrade<W> {
     }
 
     /// When the upgrade has something to do with no packet arriving: its
-    /// deadline, or the operation in flight's.
+    /// deadline, the operation in flight's, or the initiator's next retry.
     pub(crate) fn wakes_at(&self) -> Instant {
-        if self.in_flight.is_some() && self.failure.is_none() {
+        if self.failure.is_some() {
+            self.deadline
+        } else if self.in_flight.is_some() {
             self.deadline.min(self.operation_due)
+        } else if !self.responder && self.stated {
+            self.deadline.min(self.retry_at)
         } else {
             self.deadline
         }
@@ -858,10 +923,10 @@ impl<W: ReplayWindow> Upgrade<W> {
 
     /// An object or a state opened under the classical keys. A close ends the
     /// upgrade as it ends a session: the caller handles it before.
-    pub(crate) fn receive(&mut self, inner_type: u8, data: &[u8]) -> Received {
+    pub(crate) fn receive(&mut self, inner_type: u8, data: &[u8], now: Instant) -> Received {
         let outcome = match inner_type {
-            inner::UPGRADE_OBJECT => self.object(data),
-            inner::UPGRADE_STATE => self.state(data),
+            inner::UPGRADE_OBJECT => self.object(data, now),
+            inner::UPGRADE_STATE => self.state(data, now),
             _ => Ok(()),
         };
         match outcome {
@@ -870,7 +935,39 @@ impl<W: ReplayWindow> Upgrade<W> {
         }
     }
 
-    fn object(&mut self, data: &[u8]) -> Result<(), UpgradeError> {
+    /// Something of the peer's came at `now`: the retry waits from it, as
+    /// short as at first, so that a slow sender is not taken for a lossy
+    /// path.
+    fn heard(&mut self, now: Instant) {
+        self.backoff = RETRY_FIRST;
+        if self.stated {
+            self.retry_at = now.saturating_add(RETRY_FIRST);
+        }
+    }
+
+    /// An object the peer sent again, the same as the first: the responder
+    /// rebuilds its ephemeral ciphertext for the initiator's ephemeral key,
+    /// whose hash equals the one kept, and a side rebuilds its ciphertext to
+    /// a static key no longer held when the peer sends that key again. Each
+    /// rebuild uses the coins of the first, so it gives the same bytes.
+    fn again(&mut self, part: Part, object: &[u8]) {
+        let op = match part {
+            Part::Ephemeral if self.responder && self.sent & Part::Ephemeral.bit() != 0 => {
+                Op::EncapsEphemeral
+            }
+            Part::StaticKey if self.rekey => Op::EncapsGiven,
+            _ => return,
+        };
+        if !self.slot.take(op, object) {
+            return;
+        }
+        if op == Op::EncapsGiven {
+            self.rekey = false;
+        }
+        self.waiting = Some(op);
+    }
+
+    fn object(&mut self, data: &[u8], now: Instant) -> Result<(), UpgradeError> {
         let Ok((kind, object)) = decode_object(data) else {
             return Ok(());
         };
@@ -893,11 +990,11 @@ impl<W: ReplayWindow> Upgrade<W> {
             _ => transcript_slot(kind).and_then(|at| self.transcript.objects.get(at).copied()?),
         };
         if let Some(held) = held {
-            return if held == hash {
-                Ok(())
-            } else {
-                Err(UpgradeError::Violation)
-            };
+            if held != hash {
+                return Err(UpgradeError::Violation);
+            }
+            self.again(part, object);
+            return Ok(());
         }
         if part != Part::StaticKey
             && let Some(plan) = self.peer_plan
@@ -917,11 +1014,15 @@ impl<W: ReplayWindow> Upgrade<W> {
             Part::StaticKey => {
                 // A key no one asked for is dropped: only a key asked for
                 // is encapsulated to.
-                if !self.asking {
+                if !self.asking && !self.rekey {
                     return Ok(());
                 }
                 if self.expected.is_some_and(|expected| expected != hash) {
                     return Err(UpgradeError::KeyMismatch);
+                }
+                // A key asked for again must be the one encapsulated to.
+                if self.rekey && self.encapsulated_to() != Some(hash) {
+                    return Err(UpgradeError::Violation);
                 }
                 Op::EncapsGiven
             }
@@ -943,10 +1044,20 @@ impl<W: ReplayWindow> Upgrade<W> {
         }
         self.received |= part.bit();
         self.waiting = Some(op);
+        if op == Op::EncapsGiven {
+            self.rekey = false;
+        }
+        self.heard(now);
         Ok(())
     }
 
-    fn state(&mut self, data: &[u8]) -> Result<(), UpgradeError> {
+    /// The hash of the static key this side encapsulated to, once it did.
+    fn encapsulated_to(&self) -> Option<[u8; 32]> {
+        let at = Self::static_slot(self.responder).saturating_sub(1);
+        self.transcript.statics.get(at).copied().flatten()
+    }
+
+    fn state(&mut self, data: &[u8], now: Instant) -> Result<(), UpgradeError> {
         let Ok(state) = State::decode(data) else {
             return Ok(());
         };
@@ -981,6 +1092,32 @@ impl<W: ReplayWindow> Upgrade<W> {
             return Err(UpgradeError::KeyWithheld);
         }
         self.peer_plan = Some(plan);
+        // What this side sent before its state and the peer, holding that
+        // state, lacks goes again, rebuilt; the responder's ephemeral
+        // ciphertext only for the initiator's key sent again, whose hash it
+        // checks. A peer without this side's state may not have had the
+        // time to receive what came before it.
+        let mut lacking = 0;
+        if state.flags & HAVE_STATE != 0 {
+            lacking = self.sent & !state.received & !self.unstated;
+            if self.responder {
+                lacking &= !Part::Ephemeral.bit();
+            }
+        }
+        if state.flags & NEED_STATIC != 0 {
+            lacking |= Part::StaticKey.bit();
+        }
+        self.resend |= lacking;
+        // The initiator drives the retries: the responder answers each of
+        // its states, with its own or, once it derived, its confirmation.
+        if self.responder {
+            if self.done {
+                self.owe_confirmation = true;
+            } else if self.stated {
+                self.owe_state = true;
+            }
+        }
+        self.heard(now);
         Ok(())
     }
 
@@ -992,22 +1129,33 @@ impl<W: ReplayWindow> Upgrade<W> {
         }
     }
 
-    /// What [`Self::next`] would do at `now`, without doing it.
-    pub(crate) fn step(&self, now: Instant) -> Step {
+    /// What [`Self::next`] would do at `now`, without doing it. While
+    /// `link_busy`, nothing that sends: the transport takes the objects of a
+    /// burst one at a time, and each is computed only once the last has left.
+    pub(crate) fn step(&self, now: Instant, link_busy: bool) -> Step {
+        let step = self.due(now);
+        let sends = match step {
+            Step::Ask(op) => op.sends(),
+            Step::State | Step::Confirm => true,
+            // The responder's completion sends its confirmation.
+            Step::Complete => self.responder,
+            _ => false,
+        };
+        if link_busy && sends { Step::Wait } else { step }
+    }
+
+    fn due(&self, now: Instant) -> Step {
         if let Some((error, tell)) = self.failure {
             return Step::Failed(error, tell);
         }
-        if self.done {
+        if now >= self.deadline {
             // The initiator that heard no confirmation by then has no
             // session: its keys may not agree with the responder's.
-            return match (now >= self.deadline, self.responder) {
-                (false, _) => Step::Wait,
-                (true, true) => Step::Expired,
-                (true, false) => Step::Failed(UpgradeError::NoCompletion, true),
+            return if self.done && self.responder {
+                Step::Expired
+            } else {
+                Step::Failed(UpgradeError::NoCompletion, true)
             };
-        }
-        if now >= self.deadline {
-            return Step::Failed(UpgradeError::NoCompletion, true);
         }
         if self.in_flight.is_some() {
             // An operation the driver never hands back fails the upgrade.
@@ -1020,9 +1168,34 @@ impl<W: ReplayWindow> Upgrade<W> {
         if let Some(op) = self.waiting {
             return Step::Ask(op);
         }
+        if !self.stated {
+            return self.burst();
+        }
+        // Sent again: the objects the peer lacks, then the state.
+        if let Some(op) = self.rebuild() {
+            return Step::Ask(op);
+        }
+        if self.owe_state && !(self.responder && self.done) {
+            return Step::State;
+        }
+        if self.owe_confirmation && self.done {
+            return Step::Confirm;
+        }
+        if !self.done && self.complete() {
+            return Step::Complete;
+        }
+        if !self.responder && now >= self.retry_at {
+            return Step::Retry;
+        }
+        Step::Wait
+    }
+
+    /// The first burst: this side's objects, in order of kind, then its
+    /// state.
+    fn burst(&self) -> Step {
         if self.responder {
             // The responder's burst follows the initiator's plan and its own
-            // ephemeral ciphertext, in order of kind.
+            // ephemeral ciphertext.
             if self.peer_plan.is_none() || self.sent & Part::Ephemeral.bit() == 0 {
                 return Step::Wait;
             }
@@ -1039,36 +1212,76 @@ impl<W: ReplayWindow> Upgrade<W> {
         {
             return Step::Ask(Op::EncapsHeld);
         }
-        if !self.stated {
-            return Step::State;
-        }
-        if self.complete() {
-            return Step::Complete;
-        }
-        Step::Wait
+        Step::State
     }
 
-    /// The next step: an operation to ask for, a state to send (sealed into
-    /// `out`), completion, or nothing yet.
-    pub(crate) fn next(&mut self, now: Instant, out: &mut [u8]) -> Next {
-        match self.step(now) {
+    /// The operation that rebuilds the first of this side's parts the peer
+    /// lacks. The responder's ephemeral ciphertext is never among them: it
+    /// is rebuilt only for the initiator's key sent again. A ciphertext to a
+    /// static key no longer held waits for the peer to send the key again.
+    fn rebuild(&self) -> Option<Op> {
+        let owed = |part: Part| self.resend & part.bit() != 0;
+        if owed(Part::Ephemeral) && !self.responder {
+            Some(Op::Keygen)
+        } else if owed(Part::StaticKey) {
+            Some(Op::OwnKey)
+        } else if owed(Part::StaticCiphertext) && !self.rekey {
+            Some(Op::EncapsHeld)
+        } else {
+            None
+        }
+    }
+
+    /// The next step: an operation to ask for, a state or a confirmation to
+    /// send (sealed into `out`), completion, or nothing yet.
+    pub(crate) fn next(&mut self, now: Instant, link_busy: bool, out: &mut [u8]) -> Next {
+        match self.step(now, link_busy) {
             Step::Ask(op) => {
                 self.waiting = None;
                 self.ask(op, now)
             }
             Step::State => {
+                // The flag asks for a static key this side still needs.
+                let needs =
+                    (self.asking && self.received & Part::StaticKey.bit() == 0) || self.rekey;
+                let mut flags = if needs { NEED_STATIC } else { 0 };
+                if self.peer_plan.is_some() {
+                    flags |= HAVE_STATE;
+                }
                 let state = State {
                     sent: self.plan(),
                     received: self.received,
-                    flags: if self.asking { NEED_STATIC } else { 0 },
+                    flags,
                 };
+                if !self.stated && !self.responder {
+                    self.retry_at = now.saturating_add(self.first_wait);
+                }
+                self.stated = true;
+                self.owe_state = false;
+                self.unstated = 0;
                 match self.seal(inner::UPGRADE_STATE, &state.encode(), out) {
-                    Some(len) => {
-                        self.stated = true;
-                        Next::Send(len)
-                    }
+                    Some(len) => Next::Send(len),
                     None => Next::Wait,
                 }
+            }
+            Step::Confirm => {
+                self.owe_confirmation = false;
+                match self.seal_confirmation(out) {
+                    Some(len) => Next::Send(len),
+                    None => Next::Wait,
+                }
+            }
+            Step::Retry => {
+                // Nothing came for a while: the state again, which the
+                // responder answers, and the ephemeral key with it while the
+                // responder's ciphertext to it has not come.
+                self.backoff = self.backoff.saturating_mul(2).min(RETRY_MAX);
+                self.retry_at = now.saturating_add(self.backoff);
+                if self.received & Part::Ephemeral.bit() == 0 {
+                    self.resend |= Part::Ephemeral.bit();
+                }
+                self.owe_state = true;
+                self.next(now, link_busy, out)
             }
             Step::Complete => Next::Complete,
             Step::Wait => Next::Wait,
@@ -1095,7 +1308,8 @@ impl<W: ReplayWindow> Upgrade<W> {
             Op::EncapsHeld => KemOp::Encaps {
                 to: KemKey::Held {
                     peer: self.peer,
-                    hash: self.expected,
+                    // A rebuild names the key of the first encapsulation.
+                    hash: self.encapsulated_to().or(self.expected),
                 },
                 coins: self.coins,
             },
@@ -1111,6 +1325,14 @@ impl<W: ReplayWindow> Upgrade<W> {
             },
             Op::OwnKey => KemOp::OwnKey,
         };
+        // A part owed again is rebuilt by this operation.
+        let part = match op {
+            Op::Keygen | Op::EncapsEphemeral => Part::Ephemeral.bit(),
+            Op::OwnKey => Part::StaticKey.bit(),
+            Op::EncapsHeld | Op::EncapsGiven => Part::StaticCiphertext.bit(),
+            Op::DecapsEphemeral | Op::DecapsStatic => 0,
+        };
+        self.resend &= !part;
         self.in_flight = Some(op);
         self.operation_due = now.saturating_add(OPERATION_DEADLINE);
         Next::Kem(KemRequest {
@@ -1181,7 +1403,12 @@ impl<W: ReplayWindow> Upgrade<W> {
                     Op::EncapsGiven => self.peer_key.ok_or(UpgradeError::Kem)?,
                     _ => *key_hash,
                 };
-                if self.expected.is_some_and(|expected| expected != key_hash) {
+                // A rebuild is to the key of the first encapsulation.
+                if self.expected.is_some_and(|expected| expected != key_hash)
+                    || self
+                        .encapsulated_to()
+                        .is_some_and(|first| first != key_hash)
+                {
                     return Err(UpgradeError::KeyMismatch);
                 }
                 // The static secret to the peer's key, and its hash: the
@@ -1189,6 +1416,14 @@ impl<W: ReplayWindow> Upgrade<W> {
                 let at = Self::static_slot(responder);
                 self.set_static(at, *shared, Some(key_hash));
                 self.send_object(Part::StaticCiphertext, frame)
+            }
+            // A rebuild finds the key gone: the peer is asked for it again.
+            (Op::EncapsHeld, KemResult::NotHeld)
+                if self.sent & Part::StaticCiphertext.bit() != 0 =>
+            {
+                self.rekey = true;
+                self.owe_state = true;
+                Ok(None)
             }
             (Op::EncapsHeld, KemResult::NotHeld) => {
                 self.asking = true;
@@ -1218,6 +1453,11 @@ impl<W: ReplayWindow> Upgrade<W> {
         if let Some(at) = transcript_slot(kind) {
             let hash = blake2s(&[object]);
             if let Some(field) = self.transcript.objects.get_mut(at) {
+                // An object rebuilt is the one first sent, or the driver
+                // answered wrong.
+                if field.is_some_and(|first| first != hash) {
+                    return Err(UpgradeError::Kem);
+                }
                 *field = Some(hash);
             }
         }
@@ -1235,6 +1475,7 @@ impl<W: ReplayWindow> Upgrade<W> {
         .map_err(|_| UpgradeError::Kem)?;
         pair.next_counter += 1;
         self.sent |= part.bit();
+        self.unstated |= part.bit();
         Ok(Some(sealed))
     }
 

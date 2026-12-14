@@ -238,12 +238,36 @@ are always the same.
 **State.** Inner type `0x0A` carries three bytes:
 - the kinds the sender sends in this upgrade;
 - the kinds it has received from the other side;
-- flags, where bit 0 asks the other side for its static key.
+- flags, where bit 0 asks the other side for its static key, and bit 1 says the sender holds the
+  other side's state.
 
 In both kind bytes, bit 0 is the ephemeral object, bit 1 the static key and bit 2 the static
 ciphertext. Each side's first burst ends with its state, which says what it sends; an object it
-sends later, as the initiator's `0x03` to a key given late, goes without one. A side sends its
-state alone when a timer runs out. Only the kinds the other side lacks are sent again.
+sends later, as the initiator's `0x03` to a key given late, goes without one.
+
+**Retransmission.** The initiator drives it, and only the kinds the other side lacks are sent
+again:
+- The initiator sends its state again when nothing of the upgrade has come for a while: 250 ms
+  plus the handshake's round trip the first time, then 500 ms, doubling up to 2 s, and 250 ms
+  again whenever something comes. While `0x81` has not come, `0x01` goes before that state.
+- The responder answers each state of the initiator's that comes after its own first burst: with
+  its state, or with its confirmation once it has derived the session keys.
+- A state with bit 1 set comes from a side that holds the other's state, and so had time to
+  receive everything sent before it. Its receiver sends again each kind it sent before its own
+  last state that this state says is missing.
+- The responder sends `0x81` again only when `0x01` comes again with the same bytes: it
+  encapsulates the same coins to the same key. A `0x01` with other bytes closes the session, so
+  those coins never meet a key of someone else's choosing.
+- Each object sent again is rebuilt, not stored: `0x01` from its seed, a ciphertext to a static
+  key from its coins and the key the first one used, named by its hash. Its bytes are those first
+  sent. A side that no longer holds that key asks for it again with bit 0 of its state, and
+  rebuilds once the key comes.
+- An object that arrives while its receiver still waits for the operation on another is dropped,
+  and comes again by these rules.
+
+**Pace.** A side outputs the objects of a burst one at a time, as the transport takes them. A
+driver whose relay link holds one frame says when the link is busy, and an upgrade whose packets
+ride that link waits for it: each object is computed only once the one before has left.
 
 **The exchange.**
 1. The initiator sends `0x01`, then `0x03` if it authenticates the responder and holds its static
@@ -253,7 +277,7 @@ state alone when a timer runs out. Only the kinds the other side lacks are sent 
    and its state. It sends where the upgrade's packets come from, as it answered the first
    contact.
 3. Asked for nothing more, the initiator then holds every object. Given the responder's static key
-   late, it sends `0x03` half a round trip later.
+   late, it sends `0x03` once the key comes: a cold cache costs a round trip.
 4. The responder, once it holds every object, derives the session keys and sends a keepalive
    under them: its confirmation.
 

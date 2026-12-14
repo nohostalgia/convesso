@@ -222,7 +222,7 @@ fn drain(
 ) -> bool {
     loop {
         let mut out = vec![0u8; 1500];
-        match side.next(now, &mut out) {
+        match side.next(now, false, &mut out) {
             Next::Kem(request) => {
                 let input = side.kem_input(request.handle.op).map(<[u8]>::to_vec);
                 let mut frame = vec![0u8; 1500];
@@ -248,7 +248,7 @@ fn deliver(packet: &[u8], side: &mut Upgrade<Window<5>>) {
     let mut packet = packet.to_vec();
     let opened = transport::open(&side.classical.recv, &mut packet).unwrap();
     assert_eq!(
-        side.receive(opened.inner_type, opened.data),
+        side.receive(opened.inner_type, opened.data, t(0)),
         Received::Nothing
     );
 }
@@ -373,6 +373,7 @@ fn handshake(case: &Value) -> Handshake {
             chaining_key: *established.chaining_key(),
             handshake_hash: *established.handshake_hash(),
             deadline: t(15_000),
+            round_trip: core::time::Duration::ZERO,
         },
         responder: Start {
             classical: Pair::new(
@@ -390,6 +391,7 @@ fn handshake(case: &Value) -> Handshake {
             chaining_key: *pending.chaining_key(),
             handshake_hash: *pending.handshake_hash(),
             deadline: t(15_000),
+            round_trip: core::time::Duration::ZERO,
         },
         initiator_address,
     }

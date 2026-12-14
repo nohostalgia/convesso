@@ -494,6 +494,8 @@ TRANSCRIPT_KINDS = (KIND_EK_EPH, KIND_CT_STATIC_R, KIND_CT_EPH, KIND_CT_STATIC_I
 BIT = {KIND_EK_EPH: 1, KIND_EK_STATIC_I: 2, KIND_CT_STATIC_R: 4,
        KIND_CT_EPH: 1, KIND_EK_STATIC_R: 2, KIND_CT_STATIC_I: 4}
 FLAG_NEED_STATIC = 0x01
+# The sender holds the other side's state: what came before it and is missing was lost.
+FLAG_HAVE_STATE = 0x02
 
 INNER_ADDRESS = 0x08
 INNER_OBJECT = 0x09
@@ -604,7 +606,7 @@ def upgrade(case, ids):
         send_r(INNER_OBJECT, bytes([KIND_CT_STATIC_I]) + ct_i)
         sent_r |= BIT[KIND_CT_STATIC_I]
     received_r = sum(BIT[k] for k in (KIND_EK_EPH, KIND_EK_STATIC_I, KIND_CT_STATIC_R) if k in objects)
-    send_r(INNER_STATE, bytes([sent_r, received_r, 0]))
+    send_r(INNER_STATE, bytes([sent_r, received_r, FLAG_HAVE_STATE]))
     # A cold cache: the initiator encapsulates to the key it was sent, half a round trip later.
     if case["static_r"] and case["cold_cache"]:
         ss_r, ct_r = kem_encaps(stat_r[0], x(case["coins_static_r"]))

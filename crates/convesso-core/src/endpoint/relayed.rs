@@ -473,7 +473,7 @@ impl RelayClient {
         }
     }
 
-    fn udp_proven(&self, now: Instant) -> bool {
+    pub(super) fn udp_proven(&self, now: Instant) -> bool {
         self.udp_proven
             .is_some_and(|at| now < at.saturating_add(UDP_PROVEN_FOR))
     }

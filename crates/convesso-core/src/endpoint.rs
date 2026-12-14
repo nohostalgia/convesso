@@ -580,6 +580,8 @@ pub struct Endpoint<C: Config> {
     /// The `pq_key_hash` of this node's static KEM key, which its driver
     /// keeps.
     pq_key: Maybe<[u8; 32]>,
+    /// Whether the relay's TCP link takes a frame now, as the driver says.
+    link_ready: bool,
     /// Whether each poll checks the index against a walk of every session.
     #[cfg(any(test, feature = "testing"))]
     check_index: bool,
@@ -625,6 +627,7 @@ impl<C: Config> Endpoint<C> {
         settings: <C::Contexts<Context, Settings> as Table<Context, Settings>>::EMPTY,
         upgrades: <C::Upgrades<Key, UpgradeOf<C>> as Table<Key, UpgradeOf<C>>>::EMPTY,
         pq_key: Maybe::None,
+        link_ready: true,
         #[cfg(any(test, feature = "testing"))]
         check_index: true,
     };
@@ -1118,6 +1121,9 @@ impl<C: Config> Endpoint<C> {
             handshake_hash: *established.handshake_hash(),
             // The dial's time, from its first contact, covers its upgrade.
             deadline: started.saturating_add(crate::handshake::GIVE_UP_AFTER),
+            round_trip: core::time::Duration::from_millis(
+                now.as_millis().saturating_sub(started.as_millis()),
+            ),
         };
         // One ephemeral key pair per dial, from its seed.
         let mut seed = [0u8; SEED_LEN];
@@ -1326,14 +1332,30 @@ impl<C: Config> Endpoint<C> {
         }
     }
 
+    /// Whether a packet of `key`'s upgrade to `to` would wait for the relay's
+    /// TCP link, which the driver says is busy: the session is the relay's,
+    /// or reaches the peer through it, and UDP to the relay is not proven.
+    fn waits_for_link(&self, key: Key, to: &Hop, now: Instant) -> bool {
+        if self.link_ready {
+            return false;
+        }
+        let Some(relay) = self.relay.as_ref() else {
+            return false;
+        };
+        let direct = matches!(to, Hop::Peer { last_source: Some(source), .. }
+            if source.as_direct().is_some());
+        relay.link_open() && !relay.udp_proven(now) && (relay.is(&key) || !direct)
+    }
+
     /// What `key`'s upgrade does next at `now`, if anything.
     fn upgrade_step(&mut self, key: Key, now: Instant, out: &mut [u8]) -> Option<Poll<Hop>> {
         let to = self.upgrade_hop(key, now);
+        let busy = self.waits_for_link(key, &to, now);
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return None;
         };
         let responder = upgrade.is_responder();
-        match upgrade.next(now, out) {
+        match upgrade.next(now, busy, out) {
             Next::Kem(request) => Some(Poll::Kem(request)),
             Next::Send(len) => Some(Poll::Transmit { to, len }),
             Next::Complete => self.complete_upgrade(key, now, out),
@@ -1497,8 +1519,16 @@ impl<C: Config> Endpoint<C> {
             Some(Maybe::Some(upgrade)) => Some(upgrade),
             _ => None,
         };
+        // A failed upgrade's session keys confirm nothing: its close is owed,
+        // and may not have left yet.
         let (derived, classical) = match upgrade {
-            Some(upgrade) => (upgrade.derived.as_mut(), Some(&mut upgrade.classical)),
+            Some(upgrade) => (
+                upgrade
+                    .derived
+                    .as_mut()
+                    .filter(|_| upgrade.failure.is_none()),
+                Some(&mut upgrade.classical),
+            ),
             None => (None, None),
         };
         let mut held = false;
@@ -1544,7 +1574,7 @@ impl<C: Config> Endpoint<C> {
         match under {
             Under::Classical => {
                 session.upgrade_source = source.key();
-                self.upgrade_packet(key, inner_type, data);
+                self.upgrade_packet(key, inner_type, data, now);
                 return Output::Nothing;
             }
             Under::Derived => {
@@ -1575,13 +1605,13 @@ impl<C: Config> Endpoint<C> {
     /// A packet under an upgrade's classical keys: an object or a state goes
     /// to the upgrade, a close ends it, and anything else is dropped
     /// (`PROTOCOL.md §3`). None of it moves a path.
-    fn upgrade_packet(&mut self, key: Key, inner_type: u8, data: &[u8]) {
+    fn upgrade_packet(&mut self, key: Key, inner_type: u8, data: &[u8], now: Instant) {
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return;
         };
         match (inner_type, data) {
             (inner::UPGRADE_OBJECT | inner::UPGRADE_STATE, data) => {
-                if let Received::Failed(error) = upgrade.receive(inner_type, data) {
+                if let Received::Failed(error) = upgrade.receive(inner_type, data, now) {
                     upgrade.fail(error, true);
                 }
             }
@@ -1712,6 +1742,7 @@ impl<C: Config> Endpoint<C> {
             chaining_key,
             handshake_hash,
             deadline,
+            round_trip: core::time::Duration::ZERO,
         };
         // The coins to the ephemeral key, then to the initiator's static key.
         let mut seed = [0u8; SEED_LEN];
@@ -1724,7 +1755,7 @@ impl<C: Config> Endpoint<C> {
         if !self.begin_upgrade(key, upgrade) {
             return Output::Nothing;
         }
-        self.upgrade_packet(key, inner_type, data);
+        self.upgrade_packet(key, inner_type, data, now);
         Output::Nothing
     }
 
@@ -2535,7 +2566,8 @@ impl<C: Config> Endpoint<C> {
             self.upgrades.for_each(|key, upgrade| {
                 if due_upgrade.is_none()
                     && matches!(upgrade, Maybe::Some(upgrade)
-                        if upgrade.step(now) != crate::upgrade::Step::Wait)
+                        if upgrade.step(now, self.waits_for_link(*key, &self.upgrade_hop(*key, now), now))
+                            != crate::upgrade::Step::Wait)
                 {
                     due_upgrade = Some(*key);
                 }
@@ -3086,6 +3118,15 @@ impl<C: Config> Endpoint<C> {
     /// upgrade in which the peer authenticates this node fails.
     pub fn set_pq_key(&mut self, hash: Option<[u8; 32]>) {
         self.pq_key = hash.into();
+    }
+
+    /// Says whether the relay's TCP link takes a frame now. While it does
+    /// not, an upgrade whose packets ride the link waits: the objects of a
+    /// burst, each over a kilobyte, leave one at a time, and each is
+    /// computed only once the last has left. Poll once it does again. A
+    /// driver whose link never fills need not call this.
+    pub fn set_link_ready(&mut self, ready: bool) {
+        self.link_ready = ready;
     }
 
     /// The input of the KEM operation `handle` names, when it has one beyond
