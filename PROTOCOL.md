@@ -202,6 +202,107 @@ contact with a payload, as malformed. Accepting and refusing are the same length
 Vectors: `cacophony-ikpsk2.json` (the official Noise vectors) and `handshake-v1.json` (whole
 transcripts, each checked against `snow`).
 
+### The post-quantum upgrade (version 2)
+
+In version 2, byte 0 of every packet and the prologue's version byte are `0x02`, and the
+handshake above is followed by an upgrade with ML-KEM-768 (FIPS 203). Until the upgrade completes,
+the keys of the handshake (the *classical keys*) carry only the upgrade. Every other packet waits
+for the keys the upgrade derives (the *session keys*). A first contact never carries a payload:
+type `0x05` and the decision `00 01 00` do not exist in version 2.
+
+**What the classical keys carry.** Under the classical keys a side accepts inner types `0x09`
+(an object), `0x0A` (a state) and `0x02` (a close), and drops anything else that opens under them:
+no candidates, no probes, no address. A forged close only ends the session, as dropping every
+packet would. Each side erases the classical keys once a packet opens under the session keys:
+that packet, of any inner type, confirms the upgrade.
+
+**Objects.** Each upgrade object travels in a transport packet of its own (§5) under the classical
+keys, as inner type `0x09`: one byte naming the object, then the object.
+
+| Kind | Sender | Object | Length |
+|---|---|---|---|
+| `0x01` | initiator | its ephemeral encapsulation key, one per dial, from a 64-byte seed | 1,184 |
+| `0x02` | initiator | its static encapsulation key, when the responder asks for it | 1,184 |
+| `0x03` | initiator | its encapsulation to the responder's static key | 1,088 |
+| `0x81` | responder | its encapsulation to the ephemeral key | 1,088 |
+| `0x82` | responder | its static encapsulation key, when the initiator asks for it | 1,184 |
+| `0x83` | responder | its encapsulation to the initiator's static key | 1,088 |
+
+A packet carrying an encapsulation key is 1,220 bytes, and one carrying a ciphertext 1,124.
+
+Each kind is written once in an upgrade. An object of a kind already received is a
+retransmission when its bytes are the same, and is dropped; with different bytes it closes the
+session at once. A retransmission is rebuilt from the same seed or the same coins, so its bytes
+are always the same.
+
+**State.** Inner type `0x0A` carries three bytes:
+- the kinds the sender sends in this upgrade;
+- the kinds it has received from the other side;
+- flags, where bit 0 asks the other side for its static key.
+
+In both kind bytes, bit 0 is the ephemeral object, bit 1 the static key and bit 2 the static
+ciphertext. A side sends its state after each burst it sends or receives, and alone when a
+timer runs out. Only the kinds the other side lacks are sent again.
+
+**The exchange.**
+1. The initiator sends `0x01`, then `0x03` if it authenticates the responder and holds its static
+   key, or the flag asking for it, then its state.
+2. The responder sends `0x81`; `0x82` if asked; `0x83` if it authenticates the initiator, holding
+   its static key or asking for it; then its state.
+3. Asked for nothing more, the initiator then holds every object. Given the responder's static key
+   late, it sends `0x03` half a round trip later.
+
+The initiator uses the session keys once it has every object; the responder uses them from the
+first packet that opens under them.
+
+**Authentication.** A side *authenticates* the other by its static key under either policy that
+names one: `ExpectedHash`, where the key's hash must equal the one the local policy holds, and
+`VerifyUpperLayer`, where the hash is handed to the application, which checks it before trusting
+the session. Under `EphemeralUnauthenticated` a side authenticates no one and asks for no static
+key. Each side decides its policy alone, and a side whose policy needs a static exchange that does
+not happen closes the session.
+
+**The key's hash.** `pq_key_hash = BLAKE2s-256("convesso pq static v2" ‖ alg_id ‖ key)`, with
+`alg_id` `0x01` for ML-KEM-768.
+
+**Derivation.** With `ck` the Noise chaining key and `h` the Noise handshake hash, both after the
+response:
+- `T = BLAKE2s-256("convesso v2 transcript" ‖ h ‖ initiator index ‖ responder index ‖ objects ‖ hashes)`.
+  `h` carries the prologue, so the version, the kind of first contact and the context. The
+  indices are 8 bytes each, little-endian. The objects are the ephemeral key and the ciphertexts
+  (`0x01`, `0x03`, `0x81`, `0x83`) present, each written as its kind and its bytes, in that order.
+  The static keys (`0x02`, `0x82`) are only carried: whether a key came from a cache or in a
+  packet never changes `T`. The hashes are the `pq_key_hash` of each static key encapsulated to,
+  the responder's first, each side writing the hash of the key it holds;
+- for each shared secret in order (the ephemeral one, then the one to the responder's static key,
+  then the one to the initiator's): `ck = HKDF(ck, secret)[0]`;
+- then `ck = HKDF(ck, T)[0]`, and
+  `(initiator's key, responder's key, resumption secret) = HKDF(ck, "convesso v2 upgrade")`,
+  three outputs;
+- the channel binding is `BLAKE2s-256("convesso v2 binding" ‖ T)`.
+
+**Renewals.** A renewal's pre-shared key is
+`HKDF(resumption secret, application's key ‖ "convesso v2 resume")[0]`, and its upgrade is
+ephemeral only. Its resumption secret replaces the old one. No resumption secret survives the
+session's keys.
+
+A responder that holds no session answers `02 00 00` under the application's key alone, and the
+initiator then runs a full opening's upgrade. The initiator tries a response under the chained
+key first, then under the application's key, and takes:
+- under the chained key, `00 00 00` or a refusal;
+- under the application's key alone, `02 00 00` or a refusal, never `00 00 00`: that key may be
+  known to all, and the classical keys alone authenticate nothing against an attacker who
+  computes X25519.
+
+Anything else is malformed. After `02 00 00`, a side that authenticated the peer in the session
+being renewed requires a static key with the same `pq_key_hash`; under `VerifyUpperLayer`, where
+no local policy pins the hash, this is what keeps the peer the application checked. A different
+hash closes the session; the application may then open a new one, and check its key again.
+
+Vectors: `pq-v2.json` and `handshake-v2.json`, generated by `generate_pq.py`. That generator
+implements ML-KEM-768 checked against NIST's ACVP vectors, and a Noise that reproduces
+`handshake-v1.json`.
+
 ## 4. Under load
 
 A handshake costs the responder several Diffie-Hellman operations. Under a flood, it first makes
