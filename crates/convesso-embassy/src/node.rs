@@ -52,8 +52,8 @@ use crate::socket::{Datagrams, Interfaces, Streams, canonical};
 /// 1,500-byte IPv6 path.
 pub const DIRECT_PATH_MAX: usize = 1452;
 
-/// The output buffer: a first contact with a payload, or a relay forward
-/// around the largest packet. Also the largest event.
+/// The output buffer: a relay forward around the largest packet. Also the
+/// largest event.
 pub(crate) const OUT_LEN: usize = 2048;
 
 /// A size for a context's event buffer: one event of the largest size and a
@@ -144,11 +144,6 @@ pub struct ContextOptions<'d, M: RawMutex> {
     /// after data arrives if they sent nothing since; a session can override
     /// it ([`Context::set_passive_keepalive`]).
     pub passive_keepalive: bool,
-    /// Whether it carries early data: the first datagram to a peer with no
-    /// session travels in the first contact, and arrives as
-    /// [`ContextEvent::EarlyDatagram`](crate::ContextEvent::EarlyDatagram),
-    /// unconfirmed. Both sides of the context set it.
-    pub early_data: bool,
 }
 
 /// A context's state, which its handle, its events and the runner share:
@@ -921,7 +916,6 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
             #[cfg(feature = "stream")]
             max_message,
             passive_keepalive,
-            early_data,
         } = options;
         let mut guard = self.shared.inner.lock().await;
         let inner = &mut *guard;
@@ -958,10 +952,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
         }
         // The settings first, so that serving takes them; undone with the
         // context when it does not open.
-        let settings = Settings {
-            passive_keepalive,
-            early_data,
-        };
+        let settings = Settings { passive_keepalive };
         if let Err(error) = inner.endpoint.set_context_settings(name, settings) {
             let _ = inner.contexts.remove(&context);
             return Err(NodeError::Context(error));

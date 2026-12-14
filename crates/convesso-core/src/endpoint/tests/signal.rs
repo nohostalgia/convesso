@@ -18,7 +18,7 @@ fn restart_b(net: &mut Net) {
 fn signals(node: &Node) -> Vec<Vec<u8>> {
     node.sent
         .iter()
-        .filter(|p| p.len() == transport::UNKNOWN_INDEX_LEN && p[..2] == [0x01, 0x07])
+        .filter(|p| p.len() == transport::UNKNOWN_INDEX_LEN && p[..2] == [0x02, 0x07])
         .cloned()
         .collect()
 }
@@ -56,7 +56,7 @@ fn a_session_lost_by_restart_is_signalled() {
 fn a_stranger_hears_nothing() {
     let mut net = Net::new();
     let mut packet = vec![0u8; transport::OVERHEAD];
-    packet[..2].copy_from_slice(&[0x01, 0x04]);
+    packet[..2].copy_from_slice(&[0x02, 0x04]);
     packet[2..10].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
     assert_eq!(net.deliver(true, &packet), None);
     assert!(signals(&net.b).is_empty());

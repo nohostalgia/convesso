@@ -10,6 +10,7 @@ use core::hint::black_box;
 
 use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Event, Output, Poll, Target, To};
+use convesso_core::handshake::FIRST_CONTACT_LEN;
 use convesso_core::identity::{Address, Identity};
 use convesso_core::relay::{self, Frame, Link};
 use convesso_core::storage::Mcu;
@@ -61,7 +62,7 @@ fn relay_receives(
         entropy,
         &mut out,
     ) {
-        Output::Event(Event::Payload { data, .. } | Event::Datagram { data, .. }) => data,
+        Output::Event(Event::Datagram { data, .. }) => data,
         _ => return None,
     };
     let Ok(Frame::Forward {
@@ -153,12 +154,12 @@ fn run() -> Option<()> {
     let mut wire = [0u8; 2048];
     let mut carried = [0u8; 1500];
 
-    // The wake: the client dials the peer, and the core sends it through the
-    // relay, in one datagram of 342 bytes: the relay's first contact carrying
-    // the forward.
+    // The wake: the client dials the peer, and the core opens the relay
+    // session first, with a first contact that carries nothing; the forward
+    // waits in the queue for the session's keys.
     let Ok(Output::Transmit {
         to: To::Relay(_),
-        len: 342,
+        len: FIRST_CONTACT_LEN,
     }) = client.connect(
         &peer_address,
         b"session",
@@ -170,36 +171,59 @@ fn run() -> Option<()> {
     else {
         return None;
     };
-    wire.get_mut(..342)?.copy_from_slice(out.get(..342)?);
-    let first = relay_receives(relay_ep, wire.get_mut(..342)?, now, &mut er, &mut carried)?;
-    // The relay's response, then the client's confirmation.
-    let Poll::Transmit { len, .. } = relay_ep.poll(now, &mut AcceptAll, &mut er, &mut wire) else {
+    wire.get_mut(..FIRST_CONTACT_LEN)?
+        .copy_from_slice(out.get(..FIRST_CONTACT_LEN)?);
+    // The relay's response.
+    let Output::Transmit { len, .. } = relay_ep.handle_packet(
+        wire.get_mut(..FIRST_CONTACT_LEN)?,
+        Source::Direct(CLIENT_SOURCE),
+        now,
+        &mut AcceptAll,
+        &mut er,
+        &mut out,
+    ) else {
         return None;
     };
-    let _ = client.handle_relay_packet(
+    wire.get_mut(..len)?.copy_from_slice(out.get(..len)?);
+    // The client takes it, and sends what waited for the session's keys
+    // under them: the forward, after its question about its address, if one
+    // is due.
+    let mut sent = match client.handle_relay_packet(
         wire.get_mut(..len)?,
         Link::Udp,
         now,
         &mut AcceptAll,
         &mut ec,
         &mut out,
-    );
-    let Poll::Transmit {
-        to: To::Relay(_),
-        len,
-    } = client.poll(now, &mut AcceptAll, &mut ec, &mut out)
-    else {
-        return None;
+    ) {
+        Output::Transmit {
+            to: To::Relay(_),
+            len,
+        } => Some(len),
+        _ => None,
     };
-    wire.get_mut(..len)?.copy_from_slice(out.get(..len)?);
-    let _ = relay_ep.handle_packet(
-        wire.get_mut(..len)?,
-        Source::Direct(CLIENT_SOURCE),
-        now,
-        &mut AcceptAll,
-        &mut er,
-        &mut out,
-    );
+    let mut first = None;
+    for _ in 0..4 {
+        let len = match sent.take() {
+            Some(len) => len,
+            None => {
+                let Poll::Transmit {
+                    to: To::Relay(_),
+                    len,
+                } = client.poll(now, &mut AcceptAll, &mut ec, &mut out)
+                else {
+                    return None;
+                };
+                len
+            }
+        };
+        wire.get_mut(..len)?.copy_from_slice(out.get(..len)?);
+        first = relay_receives(relay_ep, wire.get_mut(..len)?, now, &mut er, &mut carried);
+        if first.is_some() {
+            break;
+        }
+    }
+    let first = first?;
 
     // The peer answers the forwarded first contact; the relay delivers the
     // answer, which completes the client's dial.

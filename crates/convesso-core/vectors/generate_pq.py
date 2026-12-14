@@ -718,8 +718,9 @@ def handshake_v2(ids):
     return {
         "description": (
             "Version 2 handshake transcripts (PROTOCOL.md, section 3): the first round trip, "
-            "before the upgrade of pq-v2.json. Keys are indices into identity.json. Generated "
-            "by generate_pq.py, whose Noise reproduces handshake-v1.json; do not edit."
+            "before the upgrade of pq-v2.json. Keys are indices into identity.json. Written by "
+            "generate_pq.py and rebuilt byte for byte by convesso-core's tests, which check "
+            "each message against snow; do not edit."
         ),
         "transcripts": out,
     }
@@ -776,8 +777,11 @@ def main():
         "pq_key_hash": hashes,
         "transcripts": cases,
     }
-    (HERE / "pq-v2.json").write_text(json.dumps(out, indent=1) + "\n")
-    (HERE / "handshake-v2.json").write_text(json.dumps(handshake_v2(ids), indent=1) + "\n")
+    (HERE / "pq-v2.json").write_text(json.dumps(out, indent=1) + "\n", encoding="ascii", newline="\n")
+    # The layout serde_json's pretty printer gives, so that convesso-core's tests rebuild the
+    # file byte for byte from the Rust handshake.
+    (HERE / "handshake-v2.json").write_text(
+        json.dumps(handshake_v2(ids), indent=2, sort_keys=True) + "\n", encoding="ascii", newline="\n")
     print(f"wrote pq-v2.json: {len(kems)} ML-KEM cases, {len(hashes)} key hashes, {len(cases)} transcripts")
 
 

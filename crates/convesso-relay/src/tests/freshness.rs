@@ -1,5 +1,5 @@
-//! Freshness through the relay (`PROTOCOL.md §3`, §6): a replayed wake is
-//! not carried, and a stale one still reaches the peer.
+//! Freshness through the relay (`PROTOCOL.md §3`, §6): a replayed wake
+//! carries nothing, and a stale one still reaches the peer.
 
 use super::world::*;
 use crate::{Config, Open};
@@ -18,7 +18,7 @@ fn received_at(world: &World<Open>, data: &[u8]) -> Option<u64> {
 
 /// Scenario: a replayed wake is not carried. A's wake, recorded on the way and
 /// replayed to the relay later than 5 seconds after it, is answered, and
-/// nothing reaches B.
+/// nothing reaches B: a first contact carries no frame.
 #[test]
 fn a_replayed_wake_is_not_carried() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -29,7 +29,7 @@ fn a_replayed_wake_is_not_carried() {
     world.run_for(1000);
     assert!(received_at(&world, b"wake").is_some());
     let wake = world.clients[0].udp_log[0].clone();
-    assert_eq!(wake[1], 0x05, "a first contact with the forward");
+    assert_eq!(&wake[..2], &[0x02, 0x01], "a first contact");
     let carried = world.relay.first_contacts_forwarded.len();
     world.run_for(6_000);
     let from = world.clients[0].nat;
@@ -41,11 +41,6 @@ fn a_replayed_wake_is_not_carried() {
         world.relay.first_contacts_forwarded.len(),
         carried,
         "the replay carried nothing"
-    );
-    let a = world.clients[0].peer_id();
-    assert!(
-        world.relay.clients[a.as_bytes()].pending_until.is_none(),
-        "and set no pending address for A"
     );
 }
 
@@ -82,25 +77,21 @@ fn wake_delay(stale: bool) -> u64 {
 }
 
 /// Scenario: a stale wake still reaches the peer. A restarted with an epoch
-/// below the one the relay remembers: the relay answers `00 01 00` and
-/// carries nothing, A's relay session completes, and B receives the datagram
-/// one round trip to the relay later than after a fresh wake.
+/// below the one the relay remembers: its first contact carries nothing, so
+/// a stale one costs nothing more, and B receives the datagram as soon as
+/// after a fresh wake.
 #[test]
 fn a_stale_wake_still_reaches_the_peer() {
     let fresh = wake_delay(false);
     let stale = wake_delay(true);
     std::println!("a wake: fresh, {fresh} ms; stale, {stale} ms");
-    assert!(stale > fresh, "the stale wake carried nothing");
-    assert!(
-        stale <= fresh + 2 * 20,
-        "one round trip to the relay more: {stale} ms against {fresh} ms"
-    );
+    assert_eq!(stale, fresh, "the stale wake costs nothing more");
 }
 
 /// Scenario: a replayed wake of the relay is not acted on. The relay wakes a
-/// board resting on its link with a first contact carrying a deliver; the
-/// same first contact delivered again 10 seconds later is answered, and the
-/// deliver inside it is handled by no one: the board sends nothing else.
+/// board resting on its link with a first contact; the same first contact
+/// delivered again 10 seconds later is answered, and nothing else: the board
+/// sends nothing more and reports no event.
 #[test]
 fn a_replayed_wake_of_the_relay_is_not_acted_on() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -116,7 +107,7 @@ fn a_replayed_wake_of_the_relay_is_not_acted_on() {
     world.run_for(2000);
     let wake = world.clients[0].from_relay[seen..]
         .iter()
-        .find(|p| p.len() > 2 && p[0] == 0x01 && p[1] == 0x05)
+        .find(|p| p.len() > 2 && p[0] == 0x02 && p[1] == 0x01)
         .expect("the relay woke the board with a first contact")
         .clone();
     world.run_for(10_000);
@@ -129,7 +120,7 @@ fn a_replayed_wake_of_the_relay_is_not_acted_on() {
     assert_eq!(
         (after.udp + after.tcp) - (sent.udp + sent.tcp),
         1,
-        "one answer to the relay, and nothing for the deliver"
+        "one answer to the relay, and nothing else"
     );
     assert_eq!(world.clients[0].events.len(), events, "no event");
 }
@@ -137,11 +128,11 @@ fn a_replayed_wake_of_the_relay_is_not_acted_on() {
 /// Scenario: an embedded device without an epoch still connects after a
 /// reset. A board of the microcontroller profile, given no epoch, wakes its
 /// peer through the relay, is reset, and wakes it again: its new random boot
-/// is fresh at the relay, which carries the wake. The times are those of the
-/// same scenario before freshness: 80 ms, then 120 ms after the reset (the
-/// restart's own round trip); a stale wake would add another.
+/// is fresh at the relay. The times: 120 ms (the relay session's round trip,
+/// then the peer's through the relay), then 160 ms after the reset (the
+/// restart's own round trip).
 #[test]
-fn a_board_without_an_epoch_wakes_in_one_datagram_after_a_reset() {
+fn a_board_without_an_epoch_wakes_after_a_reset() {
     let mut world = World::new(Open, Config::default(), 2);
     world.direct = false;
     world.open_link(1);
@@ -168,7 +159,7 @@ fn a_board_without_an_epoch_wakes_in_one_datagram_after_a_reset() {
     }
     assert_eq!(
         delays,
-        vec![4 * world.delay, 6 * world.delay],
-        "as before freshness, and no round trip more"
+        vec![6 * world.delay, 8 * world.delay],
+        "no round trip more than the relay session's"
     );
 }

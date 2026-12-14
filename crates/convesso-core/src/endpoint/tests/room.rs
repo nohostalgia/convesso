@@ -255,7 +255,7 @@ impl<C: Config> Mesh<C> {
 fn first_contact_indices(packets: &[Vec<u8>]) -> Vec<u64> {
     packets
         .iter()
-        .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+        .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
         .map(|p| u64::from_le_bytes(p[2..10].try_into().unwrap()))
         .collect()
 }

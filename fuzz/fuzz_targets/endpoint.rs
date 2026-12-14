@@ -93,7 +93,7 @@ fn change(b: &mut Endpoint<Mcu>, op: u8, a: PeerId) {
         _ => b.set_context_settings(
             context,
             Settings {
-                early_data: true,
+                passive_keepalive: true,
                 ..Settings::default()
             },
         ),
@@ -164,7 +164,7 @@ fuzz_target!(|data: &[u8]| {
 
     // The fuzzed packet, with the live session's index grafted in half the time.
     let mut packet = data.to_vec();
-    if packet.len() >= 35 && packet[0] == 0x01 && packet[1] == 0x04 && packet[2] & 1 == 1 {
+    if packet.len() >= 35 && packet[0] == 0x02 && packet[1] == 0x04 && packet[2] & 1 == 1 {
         packet[2..10].copy_from_slice(&keepalive[2..10]);
     }
     for round in 0..2 {

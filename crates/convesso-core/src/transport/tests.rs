@@ -1,5 +1,5 @@
 //! The packet and anti-replay scenarios (`PROTOCOL.md §5`),
-//! against `vectors/transport-v1.json`, which an implementation independent of
+//! against `vectors/transport-v2.json`, which an implementation independent of
 //! the RustCrypto crates computed.
 
 #![allow(
@@ -21,7 +21,7 @@ use serde_json::Value;
 use super::*;
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../../vectors/transport-v1.json")).unwrap()
+    serde_json::from_str(include_str!("../../vectors/transport-v2.json")).unwrap()
 }
 
 fn hex(value: &Value) -> Vec<u8> {
@@ -90,7 +90,7 @@ fn short_packets_are_malformed() {
     for len in 0..OVERHEAD {
         let mut packet = vec![0u8; len];
         if len >= 2 {
-            packet[..2].copy_from_slice(&[0x01, TYPE_TRANSPORT]);
+            packet[..2].copy_from_slice(&[0x02, TYPE_TRANSPORT]);
         }
         assert!(matches!(
             open(&[0; 32], &mut packet),
@@ -98,7 +98,7 @@ fn short_packets_are_malformed() {
         ));
     }
     let mut packet = [0u8; 40];
-    packet[..2].copy_from_slice(&[0x01, 0x02]);
+    packet[..2].copy_from_slice(&[0x02, 0x02]);
     assert_eq!(parse_header(&packet), Err(MessageError::WrongType));
 }
 

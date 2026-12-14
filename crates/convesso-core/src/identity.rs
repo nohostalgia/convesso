@@ -307,8 +307,9 @@ impl Identity {
     /// any earlier start of the same identity, such as the Unix time in
     /// milliseconds at start, or a counter kept across resets. Without one,
     /// the first first contact draws a random boot id. Freshness is judged
-    /// on it (`PROTOCOL.md §3`): an epoch that goes back costs early data a
-    /// round trip, never a connection.
+    /// on it (`PROTOCOL.md §3`): an epoch that goes back never costs a
+    /// connection; its first contacts only give way first when a responder's
+    /// table of pending handshakes is full.
     ///
     /// # Errors
     ///

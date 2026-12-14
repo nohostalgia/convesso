@@ -39,6 +39,7 @@ use convesso_core::handshake::{
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::relay::framing::{self, Deframed, Deframer, PREAMBLE};
 use convesso_core::relay::{self, Frame, Link};
+use convesso_core::wire::VERSION_BYTE;
 use convesso_core::storage::Server;
 use convesso_core::time::Instant;
 
@@ -168,11 +169,6 @@ impl Default for Config {
 /// UDP to a client is proven while an authenticated UDP packet from it arrived
 /// this recently (`PROTOCOL.md §6`).
 pub const UDP_PROVEN_FOR: Duration = convesso_core::endpoint::UDP_PROVEN_FOR;
-
-/// How long after a client's first contact with a payload the relay keeps
-/// deliveries for it waiting for its confirmation: the pending handshake's
-/// lifetime.
-const PENDING_FOR: Duration = Duration::from_secs(5);
 
 /// The largest packet the relay sends a client: a deliver of the largest
 /// carried packet, sealed.
@@ -357,7 +353,6 @@ struct Client {
     /// Its UDP address over IPv4 and over IPv6: a dual-stack client has both.
     udp4: Option<Udp>,
     udp6: Option<Udp>,
-    pending_until: Option<Instant>,
     /// When the client last handshook or authenticated a packet.
     seen: Instant,
     bytes: Bucket,
@@ -374,7 +369,6 @@ impl Client {
             link: None,
             udp4: None,
             udp6: None,
-            pending_until: None,
             seen: now,
             bytes: Bucket::full(limits.bytes_burst, now),
             packets: Bucket::full(limits.packets_burst, now),
@@ -412,10 +406,9 @@ impl Client {
             .or_else(|| self.link.map(Dest::Link))
     }
 
-    /// Whether a packet for this client can reach it, now or once its
-    /// pending handshake is confirmed.
+    /// Whether a packet for this client can reach it now.
     fn reachable(&self, now: Instant) -> bool {
-        self.path(now).is_some() || self.pending_until.is_some_and(|until| now < until)
+        self.path(now).is_some()
     }
 }
 
@@ -558,7 +551,7 @@ pub struct Relay<P, E> {
 fn is_first_contact(packet: &[u8]) -> bool {
     matches!(
         packet,
-        [0x01, kind, ..] if is_first_contact_type(*kind)
+        [VERSION_BYTE, kind, ..] if is_first_contact_type(*kind)
     )
 }
 
@@ -996,14 +989,8 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         // What the output carries, owned, so that the endpoint is free again.
         let (transmit, frame) = match output {
             Output::Transmit { to, len } => (Some((to, len)), None),
-            Output::Event(Event::Payload { peer, data, .. }) => {
-                if let Some(client) = self.clients.get_mut(peer.as_bytes()) {
-                    client.pending_until = Some(now.saturating_add(PENDING_FOR));
-                }
-                (None, Some((peer, data.to_vec(), true)))
-            }
             Output::Event(Event::Datagram { peer, data, .. }) => {
-                (None, Some((peer, data.to_vec(), false)))
+                (None, Some((peer, data.to_vec())))
             }
             Output::Event(_) | Output::Nothing => (None, None),
         };
@@ -1014,8 +1001,8 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         if let Some((to, len)) = transmit {
             self.emit(to, len, Some(from), now);
         }
-        if let Some((sender, data, wake)) = frame {
-            self.frame(sender, &data, wake, from, now);
+        if let Some((sender, data)) = frame {
+            self.frame(sender, &data, from, now);
         }
         self.drain_from(Some(from), now);
     }
@@ -1034,7 +1021,6 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let Some(client) = self.clients.get_mut(peer.as_bytes()) else {
             return;
         };
-        client.pending_until = None;
         client.seen = now;
         self.owners.insert(from, *peer.as_bytes());
         let observed = match from {
@@ -1117,34 +1103,26 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         }
     }
 
-    /// A relay frame from `sender`'s session; `wake` when it came in the
-    /// payload of a first contact, before the session is confirmed.
-    fn frame(&mut self, sender: PeerId, data: &[u8], wake: bool, from: Dest, now: Instant) {
+    /// A relay frame from `sender`'s session.
+    fn frame(&mut self, sender: PeerId, data: &[u8], from: Dest, now: Instant) {
         match relay::decode(data) {
             Ok(Frame::Forward { recipient, packet }) => {
                 if recipient == *sender.as_bytes() {
                     return;
                 }
-                if !wake {
-                    // A wake is charged to its source's handshake rate, on
-                    // arrival: a replay cannot spend the key's budget.
-                    let Some(client) = self.clients.get_mut(sender.as_bytes()) else {
-                        return;
-                    };
-                    let limits = client.limits;
-                    let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                    if !client
-                        .packets
-                        .take(1, limits.packets_per_second, limits.packets_burst, now)
-                        || !client.bytes.take(
-                            bytes,
-                            limits.bytes_per_second,
-                            limits.bytes_burst,
-                            now,
-                        )
-                    {
-                        return;
-                    }
+                let Some(client) = self.clients.get_mut(sender.as_bytes()) else {
+                    return;
+                };
+                let limits = client.limits;
+                let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if !client
+                    .packets
+                    .take(1, limits.packets_per_second, limits.packets_burst, now)
+                    || !client
+                        .bytes
+                        .take(bytes, limits.bytes_per_second, limits.bytes_burst, now)
+                {
+                    return;
                 }
                 self.forward(sender, recipient, packet, now);
             }
@@ -1294,8 +1272,8 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
 
     /// Sends a relay frame in `peer`'s session: sealed now if it has keys,
     /// otherwise queued; a session without keys is reopened from the client's
-    /// registered address, on the client's current path, the frame in the
-    /// first contact's payload. The endpoint keeps no session without keys:
+    /// registered address, on the client's current path, the frame queued
+    /// until the session has keys. The endpoint keeps no session without keys:
     /// where the client is, the relay knows.
     fn send_to(&mut self, peer: PeerId, frame: &[u8], now: Instant) {
         let live = self.endpoint.is_live(&peer, relay::CONTEXT, now);

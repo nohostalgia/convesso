@@ -848,46 +848,26 @@ async fn the_passive_keepalive_of_a_peer_with_no_session() {
 }
 
 /// Scenario: options left out change nothing: a first datagram arrives as a
-/// datagram, not in the first contact.
+/// datagram, after the connection.
 #[tokio::test]
 async fn options_left_out_change_nothing() {
-    let [(_a, a_app, _a_events), (b, _b_app, mut b_events)] =
+    let [(a, a_app, _a_events), (b, _b_app, mut b_events)] =
         pair_with(ContextOptions::default).await;
     a_app.send(b.address(), b"plain".to_vec()).await.unwrap();
-    let first = next(&mut b_events, |e| match e {
-        ContextEvent::Datagram { data, .. } => Some(Ok(data)),
-        ContextEvent::EarlyDatagram { data, .. } => Some(Err(data)),
-        _ => None,
-    })
-    .await;
-    assert_eq!(first, Ok(b"plain".to_vec()));
-}
-
-/// Early data between two nodes: the first datagram arrives as an early
-/// datagram, before the connection, and not again.
-#[tokio::test]
-async fn early_data_arrives_before_the_connection() {
-    let early = || ContextOptions {
-        early_data: true,
-        ..ContextOptions::default()
-    };
-    let [(a, a_app, _a_events), (b, _b_app, mut b_events)] = pair_with(early).await;
-    a_app.send(b.address(), b"early".to_vec()).await.unwrap();
     let peer = a.address().peer_id();
-    let first = next(&mut b_events, |e| match e {
-        ContextEvent::EarlyDatagram { peer: p, data } if p == peer => Some(Ok(data)),
-        ContextEvent::Connected { .. } | ContextEvent::Datagram { .. } => Some(Err(e)),
+    let connected = next(&mut b_events, |e| match e {
+        ContextEvent::Connected { peer: p } if p == peer => Some(Ok(())),
+        ContextEvent::Datagram { data, .. } => Some(Err(data)),
         _ => None,
     })
     .await;
-    assert_eq!(first.unwrap(), b"early".to_vec());
-    a_app.send(b.address(), b"then".to_vec()).await.unwrap();
-    let data = next(&mut b_events, |e| match e {
+    assert_eq!(connected, Ok(()), "the connection first");
+    let first = next(&mut b_events, |e| match e {
         ContextEvent::Datagram { data, .. } => Some(data),
         _ => None,
     })
     .await;
-    assert_eq!(data, b"then".to_vec());
+    assert_eq!(first, b"plain".to_vec());
 }
 
 /// Scenario: holding a peer with no session is refused with the core's error.
@@ -902,16 +882,12 @@ async fn holding_a_peer_with_no_session_is_refused() {
 
 // --- freshness across starts ------------------------------------------------------------
 
-/// Node 33, with `epoch` or the clock's, early data in `app`, and node 34,
-/// each knowing where the other is; returns them, B's events last.
-async fn early_pair(
+/// Node 33, with `epoch` or the clock's, and node 34, each with `app` open
+/// and knowing where the other is; returns them, B's events last.
+async fn started_pair(
     epoch: Option<u64>,
     b: Option<(Node, Context, ContextEvents)>,
 ) -> (Node, Context, (Node, Context, ContextEvents)) {
-    let early = || ContextOptions {
-        early_data: true,
-        ..ContextOptions::default()
-    };
     let (a, _) = convesso_tokio::start(
         identity(33),
         Config {
@@ -926,7 +902,10 @@ async fn early_pair(
         Some(b) => b,
         None => {
             let (node, _) = start(34, None).await;
-            let (app, events) = node.context(b"app", early()).await.unwrap();
+            let (app, events) = node
+                .context(b"app", ContextOptions::default())
+                .await
+                .unwrap();
             (node, app, events)
         }
     };
@@ -936,62 +915,61 @@ async fn early_pair(
     b.0.set_hint(a.address().peer_id(), a.local_addr())
         .await
         .unwrap();
-    let (a_app, _) = a.context(b"app", early()).await.unwrap();
+    let (a_app, _) = a.context(b"app", ContextOptions::default()).await.unwrap();
     (a, a_app, b)
 }
 
-/// The next datagram B's application gets, and whether it came early.
-async fn early_or_not(events: &mut ContextEvents) -> (Vec<u8>, bool) {
+/// The next datagram B's application gets.
+async fn next_datagram(events: &mut ContextEvents) -> Vec<u8> {
     next(events, |e| match e {
-        ContextEvent::EarlyDatagram { data, .. } => Some((data, true)),
-        ContextEvent::Datagram { data, .. } => Some((data, false)),
+        ContextEvent::Datagram { data, .. } => Some(data),
         _ => None,
     })
     .await
 }
 
-/// Scenario: two starts of a tokio node are ordered. A starts, sends B early
-/// data, stops, starts again a moment later and sends again: both first
-/// contacts are fresh at B, both datagrams early.
+/// Scenario: two starts of a tokio node are ordered. A starts, sends B a
+/// datagram, stops, starts again a moment later and sends again: both
+/// sessions open and both datagrams arrive.
 #[tokio::test]
 async fn two_starts_of_a_tokio_node_are_ordered() {
-    let (a, a_app, mut b) = early_pair(None, None).await;
+    let (a, a_app, mut b) = started_pair(None, None).await;
     a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"first".to_vec());
     drop(a_app);
     drop(a);
     tokio::time::sleep(Duration::from_millis(20)).await;
     b.0.close_peer(identity(33).peer_id(), 0x0100)
         .await
         .unwrap();
-    let (_a, a_app, mut b) = early_pair(None, Some(b)).await;
+    let (_a, a_app, mut b) = started_pair(None, Some(b)).await;
     a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"second".to_vec());
 }
 
 /// Scenario: a clock set back delays, never refuses. A starts with an epoch,
 /// then again with a lower one, as a clock set back would give: the session
-/// opens, and the datagram arrives once, under its keys rather than early.
+/// opens, and the datagram arrives once, under its keys.
 #[tokio::test]
 async fn a_clock_set_back_delays_never_refuses() {
-    let (a, a_app, mut b) = early_pair(Some(2_000), None).await;
+    let (a, a_app, mut b) = started_pair(Some(2_000), None).await;
     a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"first".to_vec());
     drop(a_app);
     drop(a);
     tokio::time::sleep(Duration::from_millis(20)).await;
     b.0.close_peer(identity(33).peer_id(), 0x0100)
         .await
         .unwrap();
-    let (_a, a_app, mut b) = early_pair(Some(1_000), Some(b)).await;
+    let (_a, a_app, mut b) = started_pair(Some(1_000), Some(b)).await;
     a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), false));
+    assert_eq!(next_datagram(&mut b.2).await, b"second".to_vec());
     settle(300).await;
     assert!(
-        !waiting(&mut b.2).await.iter().any(|e| matches!(
-            e,
-            ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. }
-        )),
+        !waiting(&mut b.2)
+            .await
+            .iter()
+            .any(|e| matches!(e, ContextEvent::Datagram { .. })),
         "delivered once"
     );
 }

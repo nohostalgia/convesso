@@ -170,7 +170,7 @@ pub struct Config {
     /// freshness (`PROTOCOL.md §3`): greater at each start of the same
     /// identity. Unset, the Unix time in milliseconds at start; a node
     /// whose clock may go back can give a counter it keeps. An epoch that
-    /// goes back costs its early data a round trip, never a connection.
+    /// goes back never costs a connection.
     pub boot_epoch: Option<u64>,
 }
 
@@ -237,11 +237,6 @@ pub struct ContextOptions {
     /// after data arrives, if they sent nothing since. A session can override
     /// it ([`Context::set_passive_keepalive`]). Off by default.
     pub passive_keepalive: bool,
-    /// Whether it carries early data: the first datagram to a peer with no
-    /// session travels in the first contact, and arrives as
-    /// [`ContextEvent::EarlyDatagram`], unconfirmed. Both sides of the
-    /// context must set it. Off by default.
-    pub early_data: bool,
 }
 
 impl Default for ContextOptions {
@@ -253,7 +248,6 @@ impl Default for ContextOptions {
             #[cfg(feature = "stream")]
             max_message: None,
             passive_keepalive: false,
-            early_data: false,
         }
     }
 }
@@ -430,17 +424,6 @@ pub enum ContextEvent {
     Idle {
         /// The peer.
         peer: PeerId,
-    },
-    /// A datagram that came in a peer's first contact, in a context that
-    /// carries early data, before the session with it is confirmed. It is
-    /// authenticated as the peer's, but **unconfirmed**: a replay of that
-    /// first contact delivers it again, and each attempt of the peer's dial
-    /// may deliver it. To the event stream whatever the context's delivery.
-    EarlyDatagram {
-        /// The peer.
-        peer: PeerId,
-        /// The data.
-        data: Vec<u8>,
     },
     /// A datagram.
     Datagram {
@@ -711,7 +694,6 @@ impl Node {
             max_message: options.max_message,
             settings: Settings {
                 passive_keepalive: options.passive_keepalive,
-                early_data: options.early_data,
             },
         };
         self.answer(|reply| Command::Open(opening, reply)).await?;
@@ -1782,18 +1764,6 @@ fn owned_event(event: Event<'_>) -> Owned {
                 Owned::Nothing
             }
         }
-        // Early data: the relay context's payloads never reach here.
-        Event::Payload {
-            peer,
-            context,
-            data,
-        } => Owned::Context(
-            context,
-            ContextEvent::EarlyDatagram {
-                peer,
-                data: data.to_vec(),
-            },
-        ),
     }
 }
 
@@ -1918,7 +1888,7 @@ fn held_key(event: &ContextEvent) -> Option<Held> {
         ContextEvent::PathChanged { peer, .. } => Held(peer, Kind::PathChanged),
         #[cfg(feature = "stream")]
         ContextEvent::ChannelReset { peer, .. } => Held(peer, Kind::ChannelReset),
-        ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. } => return None,
+        ContextEvent::Datagram { .. } => return None,
         #[cfg(feature = "stream")]
         ContextEvent::Message { .. } => return None,
     })

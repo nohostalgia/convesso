@@ -11,11 +11,6 @@
 //! buffer per packet. [`Poll::Idle`] means no deadline at all: what an endpoint
 //! whose sessions are all dormant returns, and why an idle device sends
 //! nothing.
-//!
-//! A first contact with a payload is answered with two things: the response,
-//! and the payload for the application. The call returns the payload, as
-//! [`Event::Payload`], and the response leaves through the next
-//! [`Endpoint::poll`], as a transmission to the source of that packet.
 
 use core::net::{IpAddr, SocketAddr};
 
@@ -23,7 +18,7 @@ use crate::dos::{Source, SourceKey};
 use crate::handshake::messages::{TYPE_RESPONSE, is_first_contact_type};
 use crate::handshake::{
     Access, Admission, ChannelBinding, Context, ContextTooLong, Decision, Dial, DialError,
-    DialEvent, DialPoll, Entropy, Established, INDEX_LEN, Index, RESPONSE_LEN, Responder,
+    DialEvent, DialPoll, Entropy, Established, INDEX_LEN, Index, Responder,
     ResponderError, ResponderOutput, Standing,
 };
 use crate::identity::{Address, Identity, PeerId};
@@ -225,9 +220,7 @@ pub enum Target<'a> {
 /// chooses one (`PROTOCOL.md §6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum To {
-    /// Back to where the packet being handled came from. From
-    /// [`Endpoint::poll`], the packet handled last: a response owed to a first
-    /// contact with a payload, which the caller drains before handling another.
+    /// Back to where the packet being handled came from.
     Source,
     /// To this direct address, in the driver's encoding
     /// ([`SourceKey::as_direct`]).
@@ -300,18 +293,6 @@ pub enum Event<'a> {
         code: u16,
         /// Whether the peer closed it (otherwise, this side did).
         by_peer: bool,
-    },
-    /// The payload of an admitted first contact with a payload, decrypted in
-    /// the packet's buffer. It is authenticated as the peer's but
-    /// **unconfirmed**: the same first contact, replayed, delivers it again.
-    /// Only contexts that accept a payload produce it.
-    Payload {
-        /// The initiator.
-        peer: PeerId,
-        /// The context.
-        context: Context,
-        /// The payload.
-        data: &'a [u8],
     },
     /// The relay could not reach `peer`. Information only: no session or dial
     /// with the peer ends because of it.
@@ -501,18 +482,11 @@ pub struct Settings {
     /// keepalive, until a session overrides it
     /// ([`Endpoint::set_passive_keepalive`]).
     pub passive_keepalive: bool,
-    /// Whether the context carries early data: a dial carries the first
-    /// queued datagram in its first contacts when it fits, and a first
-    /// contact with a payload is accepted, its payload handed over as
-    /// [`Event::Payload`], unconfirmed. Both sides of a context choose it
-    /// alike.
-    pub early_data: bool,
 }
 
 impl crate::storage::Empty for Settings {
     const EMPTY: Self = Self {
         passive_keepalive: false,
-        early_data: false,
     };
 }
 
@@ -545,8 +519,6 @@ pub struct Endpoint<C: Config> {
     /// The unknown-index signals this endpoint may still send: full when
     /// first needed.
     signals: Maybe<crate::dos::Bucket>,
-    /// A response owed to the source of the last packet, sent by the next poll.
-    owed: Maybe<([u8; RESPONSE_LEN], Hop)>,
     /// The sessions closed to make room, whose closes and events the next
     /// polls owe, in the order of the evictions.
     farewells: C::Farewells<u64, Farewell>,
@@ -604,7 +576,6 @@ impl<C: Config> Endpoint<C> {
         indices: <C::Indices<Index, Owner> as Table<Index, Owner>>::EMPTY,
         remotes: <C::Indices<Index, Owner> as Table<Index, Owner>>::EMPTY,
         signals: Maybe::None,
-        owed: Maybe::None,
         farewells: <C::Farewells<u64, Farewell> as Table<u64, Farewell>>::EMPTY,
         farewell_seq: 0,
         fans: <C::Dials<u32, relayed::Fan> as Table<u32, relayed::Fan>>::EMPTY,
@@ -692,8 +663,7 @@ impl<C: Config> Endpoint<C> {
         if context == relay::CONTEXT {
             return Err(ResponderError::RelayContext);
         }
-        self.responder.serve(context, access)?;
-        self.apply_early_data(context)
+        self.responder.serve(context, access)
     }
 
     /// Sets what the application chooses for `context`, served or only
@@ -724,23 +694,12 @@ impl<C: Config> Endpoint<C> {
                 }
             })?;
         }
-        self.apply_early_data(context)
+        Ok(())
     }
 
     /// The settings of `context`: the default when it has none.
     fn settings_of(&self, context: &Context) -> Settings {
         self.settings.get(context).copied().unwrap_or_default()
-    }
-
-    /// Has the responder accept a payload in `context` as its settings say,
-    /// if it serves it.
-    fn apply_early_data(&mut self, context: &[u8]) -> Result<(), ResponderError> {
-        let name = Context::new(context).map_err(ResponderError::ContextTooLong)?;
-        if self.responder.serves(&name) {
-            let early = self.settings_of(&name).early_data;
-            self.responder.set_accepts_payload(&name, early)?;
-        }
-        Ok(())
     }
 
     /// Changes who may reach this endpoint in `context`: `Some(access)` serves
@@ -776,7 +735,6 @@ impl<C: Config> Endpoint<C> {
             }
             Some(access) => {
                 self.responder.serve(context, access)?;
-                self.apply_early_data(context)?;
             }
             None => {
                 self.responder.stop_serving(&served);
@@ -859,11 +817,9 @@ impl<C: Config> Endpoint<C> {
     }
 
     /// Handles a packet received at `now` from `source`. The packet is
-    /// decrypted in place, and a delivered datagram or payload borrows it. An
-    /// answer is written in `out`, which must hold at least
-    /// [`FIRST_CONTACT_LEN`](crate::handshake::FIRST_CONTACT_LEN) bytes, and,
-    /// for a first contact with a payload to be handled, its response and
-    /// payload.
+    /// decrypted in place, and a delivered datagram borrows it. An answer is
+    /// written in `out`, which must hold at least
+    /// [`FIRST_CONTACT_LEN`](crate::handshake::FIRST_CONTACT_LEN) bytes.
     pub fn handle_packet<'a>(
         &mut self,
         packet: &'a mut [u8],
@@ -897,7 +853,7 @@ impl<C: Config> Endpoint<C> {
         self.last_opened = Maybe::None;
         self.expire(now);
         match wire::classify(packet) {
-            Classified::Version(Version::V1) => match packet.get(1).copied() {
+            Classified::Version(Version::V2) => match packet.get(1).copied() {
                 Some(kind) if is_first_contact_type(kind) => {
                     self.first_contact(packet, source, now, policy, entropy, out)
                 }
@@ -974,33 +930,6 @@ impl<C: Config> Endpoint<C> {
                 to: Hop::Source,
                 len,
             },
-            ResponderOutput::Payload {
-                len,
-                payload,
-                peer,
-                context,
-            } => {
-                // The payload moves into the packet's buffer, longer than it,
-                // so that the event borrows it as a datagram would; the
-                // response waits for the next poll.
-                let (Some(response), Some(plaintext), Some(field)) = (
-                    out.get(..len)
-                        .and_then(|r| <[u8; RESPONSE_LEN]>::try_from(r).ok()),
-                    out.get(len..len + payload),
-                    packet.get_mut(..payload),
-                ) else {
-                    return Output::Nothing;
-                };
-                field.copy_from_slice(plaintext);
-                // The poll that sends the response no longer knows where the
-                // packet came from: it is named now.
-                self.owed = Maybe::Some((response, relayed::answer_hop(source)));
-                Output::Event(Event::Payload {
-                    peer,
-                    context,
-                    data: packet.get(..payload).unwrap_or_default(),
-                })
-            }
             ResponderOutput::Silent => Output::Nothing,
         }
     }
@@ -1111,12 +1040,6 @@ impl<C: Config> Endpoint<C> {
         let remote_index = pair.remote_index;
         let freed = session.promote(pair, established.channel_binding(), first);
         session.connected |= first;
-        // The dial carried the head of the queue in its first contact; a
-        // responder that did not take it (`00 01 00`) gets it under the keys.
-        let carried = core::mem::take(&mut session.carried) && established.payload_taken();
-        if carried {
-            self.queues.pop(&key);
-        }
         // The first datagram in the queue confirms as well as a keepalive would.
         let queued = !self.queues.is_empty(&key);
         if let Some(session) = self.sessions.get_mut(&key) {
@@ -1397,12 +1320,9 @@ impl<C: Config> Endpoint<C> {
         self.last_opened = Maybe::Some((key, true));
         // The peer's handshake gave the session keys while this side's own
         // opening was in flight, as the winner of a crossing does: the dial
-        // ends without an event, and what it carried goes under the keys.
+        // ends without an event, and what it queued goes under the keys.
         if self.dials.get(&key).is_some_and(|dial| !dial.is_renewal()) {
             self.remove_dial(key);
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.carried = false;
-            }
         }
         if let Some(relay) = self.relay.as_mut().filter(|relay| relay.is(&key)) {
             relay.register_due |= relay.link_open();
@@ -1684,16 +1604,7 @@ impl<C: Config> Endpoint<C> {
         if dialling || pending || live {
             return Ok(Output::Nothing);
         }
-        self.start_dial(
-            key,
-            &address,
-            Some(path_max),
-            false,
-            now,
-            policy,
-            entropy,
-            out,
-        )
+        self.start_dial(key, &address, false, now, policy, entropy, out)
         .map(|len| Output::Transmit {
             to: Hop::Peer {
                 peer,
@@ -1854,7 +1765,7 @@ impl<C: Config> Endpoint<C> {
         }
         let session = self.session_for(key, now).ok_or(SendError::Capacity)?;
         session.address = Some(*address);
-        let len = self.start_dial(key, address, None, false, now, policy, entropy, out)?;
+        let len = self.start_dial(key, address, false, now, policy, entropy, out)?;
         Ok(Output::Transmit {
             to: Hop::Peer {
                 peer: key.0,
@@ -1868,19 +1779,17 @@ impl<C: Config> Endpoint<C> {
         })
     }
 
-    /// Starts a dial for `key`. Its first contacts carry the head of the
-    /// session's queue when it fits ([`Self::wake_payload`]): the one-datagram
-    /// wake of the relay context (`PROTOCOL.md §6`), and early data in a
-    /// context that carries it (`PROTOCOL.md §3`), within `path_max`.
+    /// Starts a dial for `key`. Its first contacts carry nothing but the
+    /// handshake: what is queued leaves under the session's keys
+    /// (`PROTOCOL.md §3`).
     #[allow(
         clippy::too_many_arguments,
-        reason = "the sans-IO inputs of a dial, and the path it takes"
+        reason = "the sans-IO inputs of a dial, and its kind"
     )]
     fn start_dial(
         &mut self,
         key: Key,
         address: &Address,
-        path_max: Option<usize>,
         renewal: bool,
         now: Instant,
         policy: &mut impl Admission,
@@ -1893,14 +1802,7 @@ impl<C: Config> Endpoint<C> {
         // A dial made again replaces the one before, its indices freed.
         self.remove_dial(key);
         let psk = policy.psk(&key.0, key.1.as_bytes());
-        let early_data = self.settings_of(&key.1).early_data;
-        // A renewal carries no payload (`PROTOCOL.md §3`).
-        let payload = if renewal {
-            &[][..]
-        } else {
-            wake_payload(&self.queues, early_data, &key, out.len(), path_max)
-        };
-        if !Dial::fits(payload.len(), out.len()) {
+        if !Dial::fits(out.len()) {
             return Err(SendError::Capacity);
         }
         let identity = self.responder.identity().ok_or(SendError::NotStarted)?;
@@ -1928,16 +1830,12 @@ impl<C: Config> Endpoint<C> {
             .insert_empty(key)
             .map_err(|_| SendError::Capacity)?;
         dial.open(address, key.1, psk, renewal, now);
-        let len = dial.first_attempt(identity, payload, now, entropy, out);
+        let len = dial.first_attempt(identity, now, entropy, out);
         if C::INDEXED {
             for index in dial.attempt_indices() {
                 // Unbounded: an index always finds room.
                 let _ = self.indices.insert(index, Owner::Dial(key.0, key.1));
             }
-        }
-        let carried = !payload.is_empty();
-        if let Some(session) = self.sessions.get_mut(&key) {
-            session.carried = carried;
         }
         self.peer_session_opening(&key, now);
         self.sessions.touch(&key);
@@ -2149,16 +2047,6 @@ impl<C: Config> Endpoint<C> {
             });
         }
 
-        if let Some((response, to)) = self.owed.take()
-            && let Some(field) = out.get_mut(..RESPONSE_LEN)
-        {
-            field.copy_from_slice(&response);
-            return Poll::Transmit {
-                to,
-                len: RESPONSE_LEN,
-            };
-        }
-
         // A session closed to make room: its close, then its event.
         let oldest = self.farewells.first().map(|(seq, _)| *seq);
         if let Some(seq) = oldest
@@ -2201,18 +2089,9 @@ impl<C: Config> Endpoint<C> {
         if let Some(key) = due_dial
             && let Some(identity) = self.responder.identity()
         {
-            let carried = self
-                .sessions
-                .get(&key)
-                .is_some_and(|session| session.carried);
-            let payload: &[u8] = self
-                .queues
-                .front(&key)
-                .filter(|_| carried)
-                .unwrap_or_default();
             if let Some(dial) = self.dials.get_mut(&key) {
                 let replaced = dial.index_replaced_next();
-                match dial.poll_with_payload(identity, payload, now, entropy, out) {
+                match dial.poll(identity, now, entropy, out) {
                     DialPoll::Send(len) => {
                         // The attempt took the place of the oldest one kept,
                         // whose index no response can name any more.
@@ -2341,7 +2220,7 @@ impl<C: Config> Endpoint<C> {
                     attempt: Some(0),
                 };
                 return self
-                    .start_dial(key, &address, None, true, now, policy, entropy, out)
+                    .start_dial(key, &address, true, now, policy, entropy, out)
                     .ok()
                     .map(|len| Poll::Transmit { to, len });
             }
@@ -2877,36 +2756,6 @@ fn session_deadline<W: ReplayWindow>(session: &Session<W>) -> Option<Instant> {
     .into_iter()
     .flatten()
     .min()
-}
-
-/// The head of `key`'s queue, if a dial for it should carry it, when it fits
-/// a first contact and an output of `room` bytes: in the relay context; and
-/// in a context that carries early data (`early_data`), when the dial starts
-/// from a send whose path takes `path_max` bytes, the first contact fitting
-/// that path too. A function of the queues alone, so that the dial it is for
-/// can be made in its own table meanwhile.
-fn wake_payload<'s, C: Config>(
-    queues: &'s Queues<C>,
-    early_data: bool,
-    key: &Key,
-    room: usize,
-    path_max: Option<usize>,
-) -> &'s [u8] {
-    let room = if key.1.as_bytes() == crate::relay::CONTEXT {
-        room
-    } else {
-        match path_max {
-            Some(path) if early_data => room.min(path),
-            _ => return &[],
-        }
-    };
-    queues
-        .front(key)
-        .filter(|head| {
-            head.len() <= crate::handshake::MAX_PAYLOAD
-                && room >= crate::handshake::FIRST_CONTACT_LEN + head.len()
-        })
-        .unwrap_or_default()
 }
 
 fn candidates_owed<W>(key: &Key, session: &Session<W>, generation: Option<u16>) -> bool {

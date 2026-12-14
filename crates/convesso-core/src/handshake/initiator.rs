@@ -1,4 +1,4 @@
-//! The initiator's side of version 1's handshake: a [`Dial`].
+//! The initiator's side of version 2's handshake: a [`Dial`].
 //!
 //! A dial sends a first contact at its start and, while nothing has answered,
 //! a new one with a fresh ephemeral key and index at each of
@@ -13,11 +13,6 @@
 //! dialled address and an attempt's `mac1` for [`COOKIE_LIFETIME`], and puts
 //! the matching `mac2` in its next scheduled first contacts. It never sends
 //! sooner because of a cookie.
-//!
-//! A dial can carry a payload in its first contacts (type `0x05`), for a
-//! responder whose context accepts one. The dial does not keep it: the caller
-//! gives it again at each step, so that a retry carries it under a fresh
-//! ephemeral key without the dial holding a buffer.
 
 use core::time::Duration;
 
@@ -31,7 +26,7 @@ use zeroize::Zeroize;
 use super::messages::{self, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
     ATTEMPT_OFFSETS, ATTEMPTS_KEPT, ChannelBinding, Context, ContextTooLong, Entropy,
-    GIVE_UP_AFTER, Index, MAX_PAYLOAD, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
+    GIVE_UP_AFTER, Index, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
 };
 use crate::dos::{self, COOKIE_LIFETIME, Cookie};
 use crate::identity::{Address, Identity, PeerId};
@@ -53,10 +48,9 @@ pub enum DialError {
     /// Nothing answered within [`GIVE_UP_AFTER`](super::GIVE_UP_AFTER). A PSK
     /// that does not match the responder's looks like this too.
     NoResponse,
-    /// The payload is longer than [`MAX_PAYLOAD`](super::MAX_PAYLOAD), or the
-    /// output buffer cannot hold the first contact.
-    PayloadTooLong,
-    /// The responder does not speak version 1; it names what it speaks.
+    /// The output buffer cannot hold a first contact.
+    BufferTooSmall,
+    /// The responder does not speak version 2; it names what it speaks.
     UnsupportedVersion(UnsupportedVersion),
 }
 
@@ -66,9 +60,10 @@ impl core::fmt::Display for DialError {
             Self::ContextTooLong(error) => error.fmt(f),
             Self::Refused(code) => write!(f, "refused by the peer with code {:#06x}", code.get()),
             Self::NoResponse => f.write_str("the peer did not answer"),
-            Self::PayloadTooLong => write!(
+            Self::BufferTooSmall => write!(
                 f,
-                "a first contact carries at most {MAX_PAYLOAD} bytes of payload"
+                "the output buffer cannot hold a first contact of {} bytes",
+                super::FIRST_CONTACT_LEN
             ),
             Self::UnsupportedVersion(error) => error.fmt(f),
         }
@@ -106,7 +101,6 @@ pub struct Established {
     context: Context,
     completed: Completed,
     opens: bool,
-    taken: bool,
 }
 
 impl Established {
@@ -148,14 +142,6 @@ impl Established {
         self.opens
     }
 
-    /// Whether the responder took the payload the attempt carried: not when
-    /// it answered `00 01 00`, its first contact being stale. A payload not
-    /// taken is still to send, under the session's keys.
-    #[must_use]
-    pub const fn payload_taken(&self) -> bool {
-        self.taken
-    }
-
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
@@ -175,9 +161,6 @@ struct Attempt {
     index: Index,
     mac1: Mac,
     awaiting: InitiatorAwaiting,
-    /// Whether this attempt carried a payload: only then may the answer
-    /// say it did not take it.
-    carried: bool,
 }
 
 /// A dial in progress towards one address.
@@ -197,7 +180,7 @@ pub struct Dial {
     /// peer was given new address hints (`PROTOCOL.md §3`).
     hurry: Option<Instant>,
     /// Whether it renews keys the initiator holds: its first contacts are of
-    /// type `0x06`, and carry no payload.
+    /// type `0x06`.
     renewal: bool,
     /// A "version not supported" that matched an attempt: what the dial
     /// reports if it gives up without a response (`PROTOCOL.md §2`). Anyone
@@ -233,8 +216,9 @@ impl Dial {
     ///
     /// # Errors
     ///
-    /// [`DialError::ContextTooLong`] when the context is too long; nothing is
-    /// sent then.
+    /// [`DialError::ContextTooLong`] when the context is too long, or
+    /// [`DialError::BufferTooSmall`] when `out` cannot hold a first contact;
+    /// nothing is sent then.
     pub fn start(
         identity: &Identity,
         remote: &Address,
@@ -244,40 +228,12 @@ impl Dial {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        Self::start_with_payload(identity, remote, context, psk, &[], now, entropy, out)
-    }
-
-    /// [`Self::start`], with a first contact carrying `payload` (type `0x05`)
-    /// when it is not empty. `out` must hold
-    /// `FIRST_CONTACT_LEN + payload.len()` bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`DialError::ContextTooLong`], or [`DialError::PayloadTooLong`] for a
-    /// payload beyond [`MAX_PAYLOAD`] or an `out` too small for it; nothing is
-    /// sent then.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the sans-IO inputs of a dial, and its payload"
-    )]
-    pub fn start_with_payload(
-        identity: &Identity,
-        remote: &Address,
-        context: &[u8],
-        psk: Option<Psk>,
-        payload: &[u8],
-        now: Instant,
-        entropy: &mut impl Entropy,
-        out: &mut [u8],
-    ) -> Result<(Self, usize), DialError> {
-        Self::begin(
-            identity, remote, context, psk, payload, false, now, entropy, out,
-        )
+        Self::begin(identity, remote, context, psk, false, now, entropy, out)
     }
 
     /// Starts a dial that renews keys the initiator still holds for `remote`
-    /// in `context`: its first contacts are renewals (type `0x06`), and carry
-    /// no payload (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
+    /// in `context`: its first contacts are renewals (type `0x06`)
+    /// (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
     ///
     /// # Errors
     ///
@@ -291,7 +247,7 @@ impl Dial {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        Self::begin(identity, remote, context, psk, &[], true, now, entropy, out)
+        Self::begin(identity, remote, context, psk, true, now, entropy, out)
     }
 
     /// Whether this dial renews keys the initiator holds.
@@ -302,33 +258,31 @@ impl Dial {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the sans-IO inputs of a dial, its payload and its kind"
+        reason = "the sans-IO inputs of a dial, and its kind"
     )]
     fn begin(
         identity: &Identity,
         remote: &Address,
         context: &[u8],
         psk: Option<Psk>,
-        payload: &[u8],
         renewal: bool,
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        if !Self::fits(payload.len(), out.len()) {
-            return Err(DialError::PayloadTooLong);
+        if !Self::fits(out.len()) {
+            return Err(DialError::BufferTooSmall);
         }
         let context = Context::new(context).map_err(DialError::ContextTooLong)?;
         let mut dial = <Self as crate::storage::Empty>::EMPTY;
         dial.open(remote, context, psk, renewal, now);
-        let len = dial.first_attempt(identity, payload, now, entropy, out);
+        let len = dial.first_attempt(identity, now, entropy, out);
         Ok((dial, len))
     }
 
-    /// Whether a first contact with a payload of `payload` bytes fits
-    /// [`MAX_PAYLOAD`] and an output of `out` bytes.
-    pub(crate) const fn fits(payload: usize, out: usize) -> bool {
-        payload <= MAX_PAYLOAD && out >= super::FIRST_CONTACT_LEN + payload
+    /// Whether an output of `out` bytes holds a first contact.
+    pub(crate) const fn fits(out: usize) -> bool {
+        out >= super::FIRST_CONTACT_LEN
     }
 
     /// Makes this dial, in place, one to `remote` in `context` that has sent
@@ -355,37 +309,23 @@ impl Dial {
         self.unsupported = Maybe::None;
     }
 
-    /// Writes the first contact of a dial made by [`Self::unsent`] in
-    /// `out[..len]`, carrying `payload` unless it is a renewal, and returns
-    /// `len`. The payload and `out` are those [`Self::fits`] accepted.
+    /// Writes the first contact of a dial made by [`Self::open`] in
+    /// `out[..len]`, and returns `len`, or 0 when `out`, which
+    /// [`Self::fits`] should have accepted, cannot hold it.
     pub(crate) fn first_attempt(
         &mut self,
         identity: &Identity,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> usize {
-        self.send_attempt(identity, payload, now, entropy, out)
+        self.send_attempt(identity, now, entropy, out)
     }
 
     /// What to do at `now`: send a retry, wait, or give up.
     pub fn poll(
         &mut self,
         identity: &Identity,
-        now: Instant,
-        entropy: &mut impl Entropy,
-        out: &mut [u8],
-    ) -> DialPoll {
-        self.poll_with_payload(identity, &[], now, entropy, out)
-    }
-
-    /// [`Self::poll`], with a retry carrying `payload` when it is not empty and
-    /// fits [`MAX_PAYLOAD`] and `out`; otherwise the retry carries none.
-    pub fn poll_with_payload(
-        &mut self,
-        identity: &Identity,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
@@ -401,7 +341,7 @@ impl Dial {
         if let Some(offset) = ATTEMPT_OFFSETS.get(self.sent) {
             let due = self.attempt_due(*offset);
             if now >= due {
-                return match self.send_attempt(identity, payload, now, entropy, out) {
+                return match self.send_attempt(identity, now, entropy, out) {
                     0 => DialPoll::Wait(give_up),
                     len => DialPoll::Send(len),
                 };
@@ -422,10 +362,10 @@ impl Dial {
         }
         match wire::classify(packet) {
             Classified::VersionNotSupported => self.version_not_supported(packet),
-            Classified::Version(Version::V1) if packet.get(1) == Some(&dos::TYPE_COOKIE_REPLY) => {
+            Classified::Version(Version::V2) if packet.get(1) == Some(&dos::TYPE_COOKIE_REPLY) => {
                 self.cookie_reply(packet, now)
             }
-            Classified::Version(Version::V1) => self.response(identity, packet),
+            Classified::Version(Version::V2) => self.response(identity, packet),
             Classified::Version(_) | Classified::Drop => DialEvent::Ignored,
         }
     }
@@ -452,19 +392,14 @@ impl Dial {
             return DialEvent::Ignored;
         };
         // `02 00 00` answers only a renewal; to an opening it is malformed.
-        // `02 00 00` answers only a renewal, `00 01 00` only an attempt that
-        // carried a payload; to anything else either is malformed.
-        let (opens, taken) = match messages::decode_decision(plaintext) {
-            Ok(WireDecision::Accept) => (!self.renewal, true),
-            Ok(WireDecision::AcceptNotTaken) if attempt.carried => (!self.renewal, false),
-            Ok(WireDecision::AcceptAsNew) if self.renewal => (true, true),
+        let opens = match messages::decode_decision(plaintext) {
+            Ok(WireDecision::Accept) => !self.renewal,
+            Ok(WireDecision::AcceptAsNew) if self.renewal => true,
             Ok(WireDecision::Refuse(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Ok(WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken) | Err(_) => {
-                return DialEvent::Ignored;
-            }
+            Ok(WireDecision::AcceptAsNew) | Err(_) => return DialEvent::Ignored,
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -473,7 +408,6 @@ impl Dial {
             context: self.context,
             completed,
             opens,
-            taken,
         };
         self.finish();
         DialEvent::Established(established)
@@ -515,7 +449,7 @@ impl Dial {
             return DialEvent::Ignored;
         };
         let mut pending = [PendingFirstContact {
-            version: Version::V1,
+            version: Version::V2,
             mac1: [0; 16],
         }; ATTEMPTS_KEPT];
         let mut count = 0;
@@ -533,23 +467,19 @@ impl Dial {
         DialEvent::Ignored
     }
 
-    /// Writes a new first contact with a fresh ephemeral key and index, carrying
-    /// `payload` if it is not empty and fits, returning its length, or 0 when
-    /// none could be written.
+    /// Writes a new first contact with a fresh ephemeral key and index,
+    /// returning its length, or 0 when none could be written.
     fn send_attempt(
         &mut self,
         identity: &Identity,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> usize {
-        // A renewal carries no payload, whatever the retry is handed.
-        let payload = if self.renewal { &[][..] } else { payload };
         self.hurry = None;
-        let fits =
-            payload.len() <= MAX_PAYLOAD && out.len() >= super::FIRST_CONTACT_LEN + payload.len();
-        let payload = if fits { payload } else { &[] };
+        if !Self::fits(out.len()) {
+            return 0;
+        }
         let attempt = self.sent;
         if attempt >= ATTEMPT_OFFSETS.len() {
             return 0;
@@ -572,39 +502,36 @@ impl Dial {
 
         // The type the first contact will carry, as `write_first_contact_into`
         // chooses it: the prologue binds it.
-        let kind = match (self.renewal, payload.is_empty()) {
-            (true, _) => messages::TYPE_RENEWAL,
-            (false, true) => messages::TYPE_INITIATION,
-            (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+        let kind = if self.renewal {
+            messages::TYPE_RENEWAL
+        } else {
+            messages::TYPE_INITIATION
         };
         let mut prologue = [0u8; PROLOGUE_MAX];
         let prologue = self.context.prologue(kind, &mut prologue);
-        // The Noise payload: the freshness, then the application's payload,
-        // written straight into the message.
+        // The Noise payload: the freshness alone.
         let fresh = identity.freshness(now, entropy);
-        let mut noise_out = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
-        let Ok((awaiting, noise_len)) = noise::write_initiation_with_head(
+        let mut noise_out = [0u8; INITIATION_NOISE_LEN];
+        let Ok((awaiting, INITIATION_NOISE_LEN)) = noise::write_initiation_with_head(
             identity.secret(),
             self.remote.peer_id().as_bytes(),
             e,
             prologue,
             &fresh,
-            payload,
+            &[],
             &mut noise_out,
         ) else {
             return 0;
         };
         let cookie = self.cookie_at(now).copied();
-        let Some(len) = noise_out.get(..noise_len).and_then(|noise| {
-            messages::write_first_contact_into(
-                out,
-                index,
-                noise,
-                self.renewal,
-                &self.mac1_key,
-                cookie.as_ref(),
-            )
-        }) else {
+        let Some(len) = messages::write_first_contact_into(
+            out,
+            index,
+            &noise_out,
+            self.renewal,
+            &self.mac1_key,
+            cookie.as_ref(),
+        ) else {
             return 0;
         };
         let Some(mac1) = out.get(..len).and_then(wire::carried_mac1) else {
@@ -617,7 +544,6 @@ impl Dial {
                 index,
                 mac1,
                 awaiting,
-                carried: !payload.is_empty(),
             });
         }
         len

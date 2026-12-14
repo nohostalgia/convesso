@@ -99,13 +99,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "handshake_payload"
-path = "fuzz_targets/handshake_payload.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "relay_frame"
 path = "fuzz_targets/relay_frame.rs"
 test = false

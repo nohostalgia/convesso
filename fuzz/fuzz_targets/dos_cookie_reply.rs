@@ -9,7 +9,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let parsed = dos::parse_cookie_reply(data);
-    let well_formed = data.len() == COOKIE_REPLY_LEN && data[0] == 0x01 && data[1] == 0x03;
+    let well_formed = data.len() == COOKIE_REPLY_LEN && data[0] == 0x02 && data[1] == 0x03;
     assert_eq!(parsed.is_ok(), well_formed);
     if let Ok(reply) = parsed {
         let _ = dos::open_cookie_reply(&reply, &[7; 32], &[9; 16]);

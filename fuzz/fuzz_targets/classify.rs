@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let key = Mac1Key::for_address(address);
     let mut out = [0u8; 64];
-    if let Some(len) = answer_unknown_version(packet, &key, &[Version::V1], &mut out) {
+    if let Some(len) = answer_unknown_version(packet, &key, &[Version::V2], &mut out) {
         assert!(len <= packet.len(), "the answer is larger than the packet");
         assert!(
             key.verify(packet),

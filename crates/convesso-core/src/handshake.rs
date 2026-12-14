@@ -1,4 +1,4 @@
-//! Version 1's handshake (`PROTOCOL.md §3`): two endpoints addressed
+//! Version 2's handshake (`PROTOCOL.md §3`): two endpoints addressed
 //! by Ed25519 keys authenticate each other and derive session keys, with the
 //! single Noise instance `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`.
 //!
@@ -37,20 +37,14 @@ pub type Index = u64;
 /// Length of an [`Index`] on the wire, little-endian.
 pub const INDEX_LEN: usize = 8;
 
-/// Length of version 1's first contact.
+/// Length of a first contact: an opening or a renewal, never with a payload.
 pub const FIRST_CONTACT_LEN: usize = 154;
 
 /// Length of the freshness every first contact carries first in its Noise
 /// payload (`PROTOCOL.md §3`): the initiator's boot and its stamp.
 pub const FRESHNESS_LEN: usize = 16;
 
-/// The longest payload a first contact carries (type `0x05`).
-pub const MAX_PAYLOAD: usize = 1200;
-
-/// The longest first contact: one with a payload of [`MAX_PAYLOAD`] bytes.
-pub const MAX_FIRST_CONTACT_LEN: usize = FIRST_CONTACT_LEN + MAX_PAYLOAD;
-
-/// Length of version 1's response.
+/// Length of a response.
 pub const RESPONSE_LEN: usize = 69;
 
 /// The most a responder writes in answer to a packet: a response (69 bytes), a
@@ -223,7 +217,7 @@ pub struct Context {
     len: u8,
 }
 
-/// The prologue: `"convesso" || 0x01 || type || len || context`.
+/// The prologue: `"convesso" || 0x02 || type || len || context`.
 const PROLOGUE_MAX: usize = 8 + 1 + 1 + 1 + MAX_CONTEXT_LEN;
 
 impl Context {
@@ -264,7 +258,7 @@ impl Context {
     fn prologue<'a>(&self, kind: u8, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
         let context = self.as_bytes();
         out[..8].copy_from_slice(b"convesso");
-        out[8] = crate::wire::Version::V1.get();
+        out[8] = crate::wire::Version::V2.get();
         out[9] = kind;
         out[10] = self.len;
         let end = 11 + context.len();

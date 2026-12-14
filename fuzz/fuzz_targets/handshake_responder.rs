@@ -94,7 +94,6 @@ fn run<C: Config>(
             assert!(len <= MAX_RESPONDER_OUTPUT);
             Some(out[..len].to_vec())
         }
-        ResponderOutput::Payload { .. } => panic!("no context here accepts a payload"),
     };
     assert!(admission.0 <= 1);
     result

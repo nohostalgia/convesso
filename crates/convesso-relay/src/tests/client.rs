@@ -60,7 +60,6 @@ fn a_client_opens_a_session_with_its_pinned_relay() {
     );
     for client in &world.clients {
         assert!(!client.events.contains(&Ev::Connected(relay)));
-        assert!(!client.events.contains(&Ev::Payload));
     }
     // A's application saw B, never the relay.
     assert!(
@@ -71,7 +70,7 @@ fn a_client_opens_a_session_with_its_pinned_relay() {
 }
 
 /// Scenario: another key cannot pose as the relay: its first contacts in the
-/// relay context, with or without a payload, meet silence.
+/// relay context, from a dial or from a queued frame, meet silence.
 #[test]
 fn another_key_cannot_pose_as_the_relay() {
     let mut world = connected();
@@ -101,15 +100,15 @@ fn another_key_cannot_pose_as_the_relay() {
     ) else {
         panic!("a dial in the relay context");
     };
-    let with_payload = out[..len].to_vec();
+    let queued = out[..len].to_vec();
     assert_eq!(
-        with_payload[1], 0x05,
-        "a dial in the relay context carries its queue"
+        queued[1], 0x01,
+        "a frame in the relay context waits behind a first contact"
     );
 
     let events = world.clients[0].events.len();
     let sent = world.clients[0].sent;
-    for packet in [&plain, &with_payload] {
+    for packet in [&plain, &queued] {
         let client = &mut world.clients[0];
         for link in [Link::Udp, Link::Tcp] {
             let mut buffer = packet.clone();
@@ -175,14 +174,16 @@ fn relay_frames_never_reach_the_application() {
 
 // --- the wake -------------------------------------------------------------------------
 
-/// The wake is one datagram: the relay's first contact, 342 bytes (154, and
-/// the forward of A's first contact to B: 34 and 154), carrying it.
+/// A wake opens the relay session first: A's first datagram is a plain
+/// first contact of 154 bytes, and the forward of its first contact to B
+/// follows under the session's keys.
 #[test]
-fn a_wake_is_one_datagram_of_342_bytes() {
+fn a_wake_opens_the_relay_session_first() {
     let world = connected();
-    let wake = &world.clients[0].udp_log[0];
-    assert_eq!(wake.len(), 342);
-    assert_eq!(&wake[..2], &[0x01, 0x05]);
+    let log = &world.clients[0].udp_log;
+    assert_eq!(log[0].len(), 154);
+    assert_eq!(&log[0][..2], &[0x02, 0x01]);
+    assert_eq!(&log[1][..2], &[0x02, 0x04], "the forward, under the keys");
 }
 
 /// A, with no link, sends B one datagram at time 0 while its first contacts
@@ -230,8 +231,7 @@ fn first_contacts_to(world: &World<Open>, to: usize) -> (usize, usize) {
 
 /// Scenario: a late relay leaves the session working. The relay ignores A's
 /// first contacts for 5 s, while A's dial to B queues its attempts behind
-/// the relay session; B gets the attempt the wake carried and the newest,
-/// and A completes on keys B holds.
+/// the relay session; B gets the newest, and A completes on keys B holds.
 #[test]
 fn a_late_relay_leaves_the_session_working() {
     let world = wake_against_a_late_relay(|world| world.clients[0].handshakes_ignored = true);
@@ -241,17 +241,14 @@ fn a_late_relay_leaves_the_session_working() {
 
 /// Scenario: a slow relay that admits every first contact leaves the session
 /// working. Each retry of A's relay session reaches the relay 4 s late and is
-/// admitted; each carried the same attempt, so B sees at most two distinct
-/// attempts of A's dial.
+/// admitted; none carries an attempt, so B sees at most two distinct
+/// attempts of A's dial, each once.
 #[test]
 fn a_slow_relay_that_admits_every_first_contact_leaves_the_session_working() {
     let world = wake_against_a_late_relay(|world| world.clients[0].first_contacts_delayed = 4000);
     let (all, distinct) = first_contacts_to(&world, 1);
     assert!(distinct <= 2, "{distinct} distinct attempts");
-    assert!(
-        all > distinct,
-        "the carried attempt forwarded more than once"
-    );
+    assert_eq!(all, distinct, "no attempt forwarded twice");
 }
 
 /// Scenario: a live relay session forwards every attempt. A's relay session
@@ -708,44 +705,6 @@ fn the_relay_session_going_idle_is_not_reported() {
             .any(|e| matches!(e, Ev::Idle(_) | Ev::Connected(_))),
         "{events:?}"
     );
-}
-
-/// Early data through a late relay: the datagram A sends with no session
-/// reaches B in A's first contact, as an early datagram, while the relay
-/// ignores A's first contacts for 5 s; B sees at most two distinct attempts,
-/// and A's next datagram reaches B under the keys.
-#[test]
-fn early_data_crosses_a_late_relay() {
-    let mut world = World::new(Open, Config::default(), 2);
-    world.open_link(1);
-    world.run_for(1000);
-    let early = convesso_core::endpoint::Settings {
-        early_data: true,
-        ..Default::default()
-    };
-    for client in &mut world.clients {
-        client
-            .endpoint
-            .set_context_settings(SESSION, early)
-            .unwrap();
-    }
-    world.clients[0].handshakes_ignored = true;
-    world.send(0, 1, b"early").unwrap();
-    world.run_for(5000);
-    world.clients[0].handshakes_ignored = false;
-    world.run_for(10_000);
-    let payloads = world.clients[1]
-        .events
-        .iter()
-        .filter(|e| matches!(e, Ev::Payload))
-        .count();
-    assert!((1..=2).contains(&payloads), "{payloads} early datagrams");
-    assert!(world.clients[1].datagrams().is_empty(), "not sent again");
-    let (_, distinct) = first_contacts_to(&world, 1);
-    assert!(distinct <= 2, "{distinct} distinct attempts");
-    world.send(0, 1, b"then").unwrap();
-    world.run_for(1000);
-    assert_eq!(world.clients[1].datagrams(), vec![(b"then".to_vec(), true)]);
 }
 
 /// Scenario: a path that became faster changes nothing. A opens a session

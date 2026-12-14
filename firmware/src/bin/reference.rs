@@ -39,12 +39,12 @@ fn main() -> ! {
     black_box(answer_unknown_version(
         &packet,
         &key,
-        &[Version::V1],
+        &[Version::V2],
         &mut out,
     ));
     let _ = black_box(VersionNotSupported::decode(&packet));
 
-    // A complete version 1 handshake, initiator and responder both.
+    // A complete version 2 handshake, initiator and responder both.
     black_box(handshake::run());
     // The same responder under load: cookie reply and cookie (PROTOCOL.md §4).
     black_box(handshake::under_load());

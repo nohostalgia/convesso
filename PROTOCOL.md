@@ -353,7 +353,7 @@ sooner because of one.
 A responder also remembers the ephemeral key of each first contact it processed for 5 seconds, and
 drops one it has seen.
 
-Vectors: `dos-v1.json`.
+Vectors: `dos-v2.json`.
 
 ## 5. Sessions
 
@@ -417,7 +417,7 @@ Other values are reserved: such a packet is counted against replay, and its cont
   its current, live keys is unknown renews at once, if it knows the peer's address and is not
   dialling it; the signal changes no key by itself, so a forged one costs one renewal and nothing
   else. A renewal it started that is refused drops the session's keys, and the application is told
-  of the refusal, without an idle. Vectors: `transport-v1.json`.
+  of the refusal, without an idle. Vectors: `transport-v2.json`.
 - **Two key pairs.** A session sends with its current keys, and still receives with the previous
   ones, so packets in flight across a renewal are not lost.
 - **Dormancy.** A session with no keys left sends nothing and waits for nothing. The application
@@ -462,7 +462,7 @@ Other values are reserved: such a packet is counted against replay, and its cont
   renewals. It is forgotten, with what the session knew of its paths, when the session is told
   idle.
 
-Vectors: `transport-v1.json`.
+Vectors: `transport-v2.json`.
 
 ## 6. The relay
 
@@ -710,8 +710,8 @@ both embedded targets.
 | `crates/convesso-core/vectors/identity.json` | addresses, peer ids, refused encodings (§2) |
 | `crates/convesso-core/vectors/cacophony-ikpsk2.json` | the Noise layer, official vectors (§3) |
 | `crates/convesso-core/vectors/handshake-v1.json` | whole handshakes, checked against `snow` (§3) |
-| `crates/convesso-core/vectors/dos-v1.json` | cookies, `mac2`, the cookie reply (§4) |
-| `crates/convesso-core/vectors/transport-v1.json` | transport packets (§5) |
+| `crates/convesso-core/vectors/dos-v2.json` | cookies, `mac2`, the cookie reply (§4) |
+| `crates/convesso-core/vectors/transport-v2.json` | transport packets (§5) |
 | `crates/convesso-core/vectors/relay-v1.json` | relay frames and the TCP link (§6) |
 | `crates/convesso-core/vectors/paths-v1.json` | candidates, probes and answers (§7) |
 | `crates/convesso-stream/vectors/stream-v1.json` | stream frames (§8) |

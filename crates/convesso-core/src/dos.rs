@@ -32,7 +32,7 @@ use crate::handshake::{Entropy, INDEX_LEN, Index};
 use crate::identity::PeerId;
 use crate::storage::Table;
 use crate::time::Instant;
-use crate::wire::{MAC_LEN, Mac};
+use crate::wire::{MAC_LEN, Mac, VERSION_BYTE};
 
 /// A cookie: 16 bytes.
 pub type Cookie = [u8; COOKIE_LEN];
@@ -40,7 +40,7 @@ pub type Cookie = [u8; COOKIE_LEN];
 /// Length of a cookie.
 pub const COOKIE_LEN: usize = 16;
 
-/// Length of version 1's cookie reply.
+/// Length of version 2's cookie reply.
 pub const COOKIE_REPLY_LEN: usize = NONCE_AT + NONCE_LEN + COOKIE_LEN + 16;
 
 /// Where a cookie reply's nonce starts: after the version, the type and the
@@ -290,7 +290,7 @@ fn cookie_key(address: &[u8; 32]) -> Key {
     Key::from(key)
 }
 
-/// Writes a cookie reply: `0x01 | 0x03 | index | nonce | cookie encrypted`,
+/// Writes a cookie reply: `0x02 | 0x03 | index | nonce | cookie encrypted`,
 /// with the first contact's `mac1` as associated data.
 #[must_use]
 pub fn write_cookie_reply(
@@ -308,7 +308,7 @@ pub fn write_cookie_reply(
     let (header, rest) = packet.split_at_mut(NONCE_AT);
     header
         .get_mut(..2)?
-        .copy_from_slice(&[0x01, TYPE_COOKIE_REPLY]);
+        .copy_from_slice(&[VERSION_BYTE, TYPE_COOKIE_REPLY]);
     header
         .get_mut(2..NONCE_AT)?
         .copy_from_slice(&initiator_index.to_le_bytes());
@@ -335,17 +335,17 @@ pub struct CookieReply<'a> {
 ///
 /// # Errors
 ///
-/// A [`MessageError`] when it is not exactly a version 1 cookie reply.
+/// A [`MessageError`] when it is not exactly a version 2 cookie reply.
 pub fn parse_cookie_reply(packet: &[u8]) -> Result<CookieReply<'_>, MessageError> {
     match packet {
-        [0x01, TYPE_COOKIE_REPLY, ..] if packet.len() == COOKIE_REPLY_LEN => {}
-        [0x01, TYPE_COOKIE_REPLY, ..] => {
+        [VERSION_BYTE, TYPE_COOKIE_REPLY, ..] if packet.len() == COOKIE_REPLY_LEN => {}
+        [VERSION_BYTE, TYPE_COOKIE_REPLY, ..] => {
             return Err(MessageError::WrongLength {
                 expected: COOKIE_REPLY_LEN,
                 actual: packet.len(),
             });
         }
-        [0x01, ..] => return Err(MessageError::WrongType),
+        [VERSION_BYTE, ..] => return Err(MessageError::WrongType),
         _ => return Err(MessageError::WrongVersion),
     }
     let length = MessageError::WrongLength {

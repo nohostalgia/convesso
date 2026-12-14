@@ -217,7 +217,6 @@ async fn application(spawner: Spawner) {
                 #[cfg(feature = "stream")]
                 max_message: None,
                 passive_keepalive: false,
-                early_data: false,
             },
         )
         .await;

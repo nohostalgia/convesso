@@ -109,11 +109,13 @@ fn datagrams_cross_the_relay_over_tcp_when_udp_is_blocked() {
 
 // --- the wakes -------------------------------------------------------------------------
 
-/// Scenario: a wake reaches the peer in one round trip: with 20 ms on every
-/// hop, the peer's response reaches the sleeping client 80 ms (client, relay,
-/// peer, relay, client) after its first datagram left.
+/// Scenario: a wake reaches the peer once the relay session is open: with
+/// 20 ms on every hop, the sleeping client's first contact carries nothing,
+/// its relay session opens in one round trip (40 ms), and the peer's response
+/// reaches it 80 ms (client, relay, peer, relay, client) after the forward
+/// left: 120 ms in all.
 #[test]
-fn a_wake_reaches_the_peer_in_one_round_trip() {
+fn a_wake_reaches_the_peer_once_the_relay_session_is_open() {
     let mut world = World::new(Open, Config::default(), 2);
     world.open_link(1);
     world.run_for(1000);
@@ -122,8 +124,8 @@ fn a_wake_reaches_the_peer_in_one_round_trip() {
     world.run_for(1000);
     let b = world.clients[1].peer_id();
     let connected = world.when(0, &Ev::Connected(b)).unwrap();
-    assert_eq!(connected - start, 4 * world.delay);
-    assert_eq!(world.clients[0].udp_log[0].len(), 342);
+    assert_eq!(connected - start, 6 * world.delay);
+    assert_eq!(world.clients[0].udp_log[0].len(), 154);
     std::println!(
         "wake through the relay: the peer's response after {} ms, {} hops of {} ms",
         connected - start,
@@ -132,9 +134,10 @@ fn a_wake_reaches_the_peer_in_one_round_trip() {
     );
 }
 
-/// Scenario: a dormant client receives a first contact in one round trip: the
-/// relay's first packet to it after the wake is a first contact carrying the
-/// peer's first contact.
+/// Scenario: a dormant client receives the peer's first contact once its
+/// relay session is open: the relay's first packet to it after the wake is a
+/// first contact that carries nothing, and the deliver follows under the
+/// session's keys.
 #[test]
 fn a_dormant_client_is_woken_by_the_relay() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -156,9 +159,9 @@ fn a_dormant_client_is_woken_by_the_relay() {
     world.send(0, 1, b"wake up").unwrap();
     world.run_for(2000);
     let types = &world.relay_link_types[&b];
-    assert_eq!(
-        types[before], 0x05,
-        "a first contact with a payload, nothing before it"
+    assert!(
+        convesso_core::handshake::messages::is_first_contact_type(types[before]),
+        "a first contact, nothing before it"
     );
     assert_eq!(
         world.clients[1].datagrams(),

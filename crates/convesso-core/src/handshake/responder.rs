@@ -1,10 +1,10 @@
-//! The responder's side of version 1's handshake.
+//! The responder's side of version 2's handshake.
 //!
 //! Every check that can fail without a Diffie-Hellman comes first, and any
 //! failure before admission is met with silence and leaves no state:
 //!
 //! 1. byte 0: an unknown version is answered by the wire invariants, or not;
-//! 2. the first contact's length and type (a payload's length included);
+//! 2. the first contact's length and type;
 //! 3. `mac1`, for the cost of a hash;
 //! 4. the ephemeral key: an exact replay of a recent first contact stops here;
 //! 5. the load bucket: under load, `mac2` must be valid for the packet's
@@ -15,11 +15,8 @@
 //! 8. a context bound to one `PeerId` meets every other with silence;
 //! 9. the application's admission decision, by `PeerId`.
 //!
-//! A first contact with a payload (type `0x05`) is tried only under the
-//! contexts that accept one. Its payload reaches the application only after
-//! admission accepts, written after the response in the output buffer: it is
-//! authenticated as the initiator's, but unconfirmed, because Noise's first
-//! payload can be replayed.
+//! A first contact never carries a payload in version 2: version 1's type
+//! `0x05` is not a first contact, and meets silence.
 //!
 //! An accepted handshake becomes [`Pending`]: keys exist, no event is raised,
 //! and nothing replaces a confirmed session until the initiator's first
@@ -29,14 +26,10 @@
 use x25519_dalek::StaticSecret;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::messages::{
-    self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, TYPE_INITIATION_PAYLOAD,
-    WireDecision,
-};
+use super::messages::{self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
     Admission, ChannelBinding, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index,
-    MAX_PAYLOAD, NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN,
-    RefusalCode,
+    NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN, RefusalCode,
 };
 use crate::dos::{self, Bucket, CookieSecret, Source, SourceKey};
 use crate::identity::{Identity, PeerId};
@@ -98,18 +91,15 @@ pub enum Access {
     Bound(PeerId),
 }
 
-/// A context served: who may reach it, and whether a first contact may carry
-/// a payload in it.
+/// A context served: who may reach it.
 #[derive(Debug, Clone, Copy)]
 pub struct Served {
     access: Access,
-    accepts_payload: bool,
 }
 
 impl crate::storage::Empty for Served {
     const EMPTY: Self = Self {
         access: Access::Policy,
-        accepts_payload: false,
     };
 }
 
@@ -135,20 +125,6 @@ pub enum ResponderOutput {
     Silent,
     /// Send the first `n` bytes of the output buffer back to the sender.
     Send(usize),
-    /// Send the first `len` bytes of the output buffer back to the sender: an
-    /// acceptance. The admitted initiator's payload follows it in the buffer,
-    /// `payload` bytes from offset `len`. It is authenticated as `peer`'s, but
-    /// unconfirmed: a replay of the same first contact delivers it again.
-    Payload {
-        /// The response's length.
-        len: usize,
-        /// The payload's length.
-        payload: usize,
-        /// The initiator.
-        peer: PeerId,
-        /// The context.
-        context: Context,
-    },
 }
 
 /// An accepted handshake, not yet confirmed.
@@ -400,10 +376,7 @@ impl<C: Config> Responder<C> {
         if self.contexts.get(&context).is_some() {
             return Err(ResponderError::AlreadyServed);
         }
-        let served = Served {
-            access,
-            accepts_payload: false,
-        };
+        let served = Served { access };
         self.contexts
             .insert(context, served)
             .map(|_| ())
@@ -446,48 +419,11 @@ impl<C: Config> Responder<C> {
         self.contexts.remove(context).is_some()
     }
 
-    /// Accepts first contacts with a payload in `context`. None does unless
-    /// told so.
-    ///
-    /// # Errors
-    ///
-    /// [`ResponderError::NotServed`] for a context not served.
-    pub fn accept_payload(&mut self, context: &[u8]) -> Result<(), ResponderError> {
-        let context = Context::new(context).map_err(ResponderError::ContextTooLong)?;
-        self.set_accepts_payload(&context, true)
-    }
-
     /// Puts the responder under load at `now`: its load bucket empty, as
     /// after its burst of first contacts, without their Diffie-Hellmans.
     #[cfg(test)]
     pub(crate) fn overload(&mut self, now: Instant) {
         self.load = Some(Bucket::full(0, now));
-    }
-
-    /// Whether `context` is served and accepts first contacts with a payload.
-    #[cfg(test)]
-    pub(crate) fn accepts_payload(&self, context: &Context) -> bool {
-        self.contexts
-            .get(context)
-            .is_some_and(|served| served.accepts_payload)
-    }
-
-    /// Whether first contacts with a payload are accepted in `context`.
-    ///
-    /// # Errors
-    ///
-    /// [`ResponderError::NotServed`] for a context not served.
-    pub fn set_accepts_payload(
-        &mut self,
-        context: &Context,
-        on: bool,
-    ) -> Result<(), ResponderError> {
-        let served = self
-            .contexts
-            .get_mut(context)
-            .ok_or(ResponderError::NotServed)?;
-        served.accepts_payload = on;
-        Ok(())
     }
 
     /// How many contexts are served, the relay's included.
@@ -498,10 +434,7 @@ impl<C: Config> Responder<C> {
 
     /// Handles a packet received at `now` from `source`. When it says
     /// [`ResponderOutput::Send`], the answer is in `out`, which must hold at
-    /// least [`MAX_RESPONDER_OUTPUT`](super::MAX_RESPONDER_OUTPUT) bytes. A
-    /// first contact with a payload of `n` bytes is handled only when `out`
-    /// holds at least `RESPONSE_LEN + n`: room for the payload after the
-    /// response.
+    /// least [`MAX_RESPONDER_OUTPUT`](super::MAX_RESPONDER_OUTPUT) bytes.
     pub fn handle(
         &mut self,
         packet: &[u8],
@@ -541,11 +474,11 @@ impl<C: Config> Responder<C> {
             return ResponderOutput::Silent;
         }
         match wire::classify(packet) {
-            Classified::Version(Version::V1) => {
+            Classified::Version(Version::V2) => {
                 self.first_contact(packet, source, now, admission, standing, entropy, out)
             }
             Classified::Version(_) => {
-                match wire::answer_unknown_version(packet, &self.mac1_key, &[Version::V1], out) {
+                match wire::answer_unknown_version(packet, &self.mac1_key, &[Version::V2], out) {
                     Some(len) => ResponderOutput::Send(len),
                     None => ResponderOutput::Silent,
                 }
@@ -570,29 +503,8 @@ impl<C: Config> Responder<C> {
     ) -> ResponderOutput {
         use ResponderOutput::Silent;
 
-        let first = if packet.get(1) == Some(&TYPE_INITIATION_PAYLOAD) {
-            match messages::parse_payload_first_contact(packet) {
-                Ok(first)
-                    if self.any_accepts_payload()
-                        && out.len() >= RESPONSE_LEN + first.payload_len() =>
-                {
-                    Initiation {
-                        initiator_index: first.initiator_index,
-                        noise: first.noise,
-                        renewal: false,
-                    }
-                }
-                _ => return Silent,
-            }
-        } else {
-            match messages::parse_first_contact(packet) {
-                Ok(first) => Initiation {
-                    initiator_index: first.initiator_index,
-                    noise: first.noise,
-                    renewal: first.renewal,
-                },
-                Err(_) => return Silent,
-            }
+        let Ok(first) = messages::parse_first_contact(packet) else {
+            return Silent;
         };
         if !self.mac1_key.verify(packet) {
             return Silent;
@@ -650,11 +562,11 @@ impl<C: Config> Responder<C> {
         let Ok((re, es)) = noise::initiation_es(identity.secret(), first.noise) else {
             return Silent;
         };
-        // The initiator's static key and its payload, decrypted: erased
+        // The initiator's static key and its freshness, decrypted: erased
         // however the call returns.
-        let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD]);
+        let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN]);
         let kind = packet.get(1).copied().unwrap_or_default();
-        let Some((read, context, access, payload_len)) =
+        let Some((read, context, access)) =
             self.decrypt_under_a_context(kind, first.noise, &re, &es, &mut initiation)
         else {
             return Silent;
@@ -701,18 +613,12 @@ impl<C: Config> Responder<C> {
                 Room::Drop => return Silent,
             }
         }
-        if decision == WireDecision::Accept && !fresh && payload_len > 0 {
-            decision = WireDecision::AcceptNotTaken;
-        }
         // A renewal of keys this side does not hold opens a session, and the
         // initiator is told so (`PROTOCOL.md §3`).
         if decision == WireDecision::Accept && first.renewal && stands == Standing::NoKeys {
             decision = WireDecision::AcceptAsNew;
         }
-        let accepted = matches!(
-            decision,
-            WireDecision::Accept | WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken
-        );
+        let accepted = matches!(decision, WireDecision::Accept | WireDecision::AcceptAsNew);
 
         let mut ephemeral = [0u8; 32];
         entropy.fill(&mut ephemeral);
@@ -727,7 +633,7 @@ impl<C: Config> Responder<C> {
             return Silent;
         };
         let response = messages::write_response(responder_index, first.initiator_index, &noise_out);
-        let Some((out, out_payload)) = out.split_at_mut_checked(RESPONSE_LEN) else {
+        let Some(out) = out.get_mut(..RESPONSE_LEN) else {
             return Silent;
         };
 
@@ -750,23 +656,6 @@ impl<C: Config> Responder<C> {
             }
         }
         out.copy_from_slice(&response);
-        if accepted && fresh && payload_len > 0 {
-            // The plaintext follows `e`, the encrypted `s` and the freshness.
-            let at = 32 + 48 + FRESHNESS_LEN;
-            let (Some(field), Some(payload)) = (
-                out_payload.get_mut(..payload_len),
-                initiation.get(at..at + payload_len),
-            ) else {
-                return Silent;
-            };
-            field.copy_from_slice(payload);
-            return ResponderOutput::Payload {
-                len: RESPONSE_LEN,
-                payload: payload_len,
-                peer,
-                context,
-            };
-        }
         ResponderOutput::Send(RESPONSE_LEN)
     }
 
@@ -805,49 +694,36 @@ impl<C: Config> Responder<C> {
         ResponderOutput::Send(dos::COOKIE_REPLY_LEN)
     }
 
-    /// Whether some context served accepts a first contact with a payload.
-    fn any_accepts_payload(&self) -> bool {
-        let mut any = false;
-        self.contexts
-            .for_each(|_, served| any |= served.accepts_payload);
-        any
-    }
-
     /// Tries each served context with the one `es` result; the first that
-    /// decrypts wins. A message without a payload must decrypt to its
-    /// freshness alone; a message with a payload is tried only under the
-    /// contexts that accept one. Returns the context, its access and the
-    /// application payload's length, the plaintext (freshness, then payload)
-    /// left in `buffer`.
+    /// decrypts wins, and must decrypt to the freshness alone. Returns the
+    /// context and its access, the freshness left in `buffer`.
     ///
     /// A wrong context fails at the initiator's static key, before `ss`: each
     /// costs a hash and an AEAD, never a Diffie-Hellman.
     fn decrypt_under_a_context(
         &self,
         kind: u8,
-        message: &[u8],
+        message: &[u8; INITIATION_NOISE_LEN],
         re: &[u8; 32],
         es: &[u8; 32],
-        buffer: &mut [u8; INITIATION_NOISE_LEN + MAX_PAYLOAD],
-    ) -> Option<(noise::ResponderRead, Context, Access, usize)> {
+        buffer: &mut [u8; INITIATION_NOISE_LEN],
+    ) -> Option<(noise::ResponderRead, Context, Access)> {
         let identity = self.identity.as_ref()?;
-        let expected = message.len().checked_sub(INITIATION_NOISE_LEN)?;
-        let buffer = buffer.get_mut(..message.len())?;
         let mut found = None;
         let mut done = false;
         self.contexts.for_each(|context, served| {
-            if done || (expected > 0 && !served.accepts_payload) {
+            if done {
                 return;
             }
             let mut prologue = [0u8; PROLOGUE_MAX];
             let prologue = context.prologue(kind, &mut prologue);
             buffer.copy_from_slice(message);
             match noise::read_initiation(identity.secret(), prologue, re, es, buffer) {
-                Ok((read, len)) if len == FRESHNESS_LEN + expected => {
-                    found = Some((read, *context, served.access, expected));
+                Ok((read, FRESHNESS_LEN)) => {
+                    found = Some((read, *context, served.access));
                     done = true;
                 }
-                // A payload where there must be none: no context will do better.
+                // Anything but the freshness: no context will do better.
                 Ok(_) => done = true,
                 Err(_) => {}
             }
@@ -1083,13 +959,6 @@ enum Room {
     /// Nowhere, and silently: a stale first contact that would have to take
     /// a fresh one's place.
     Drop,
-}
-
-/// A first contact's fields the responder works on, of either type.
-struct Initiation<'a> {
-    initiator_index: Index,
-    noise: &'a [u8],
-    renewal: bool,
 }
 
 /// A new index issued by `identity`, or 0 without one, which answers nothing.

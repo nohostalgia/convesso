@@ -143,7 +143,6 @@ fn answer(
     let mut out = [0u8; 256];
     match responder.handle(packet, SOURCE, now, admission, entropy, &mut out) {
         ResponderOutput::Send(len) => Some(out[..len].to_vec()),
-        ResponderOutput::Payload { .. } => panic!("no context here accepts a payload"),
         ResponderOutput::Silent => None,
     }
 }
@@ -219,7 +218,7 @@ fn only_exact_messages_parse() {
     let mut entropy = TestEntropy(0);
     let (_, first) = dial(&mut entropy, None);
     assert_eq!(first.len(), FIRST_CONTACT_LEN);
-    assert_eq!(&first[..2], &[0x01, 0x01]);
+    assert_eq!(&first[..2], &[0x02, 0x01]);
     assert!(messages::parse_first_contact(&first).is_ok());
     assert_eq!(
         messages::parse_first_contact(&first[..FIRST_CONTACT_LEN - 1]),
@@ -253,7 +252,7 @@ fn only_exact_messages_parse() {
     // A response sent to a responder is not a first contact either.
     let response = answer(&mut responder, &first, t(0), &mut admission, &mut entropy).unwrap();
     assert_eq!(response.len(), 69);
-    assert_eq!(&response[..2], &[0x01, 0x02]);
+    assert_eq!(&response[..2], &[0x02, 0x02]);
     assert!(messages::parse_response(&response).is_ok());
     assert!(messages::parse_response(&response[..60]).is_err());
     assert_eq!(
@@ -283,9 +282,10 @@ fn decisions_decode_strictly() {
         decode_decision(&[1, 0x01, 0x00]),
         Ok(WireDecision::Refuse(RefusalCode::CAPACITY_EXHAUSTED))
     );
+    // Version 1's acceptance with the payload not taken is no decision.
     assert_eq!(
         decode_decision(&[0, 1, 0]),
-        Ok(WireDecision::AcceptNotTaken)
+        Err(DecisionError::AcceptWithCode)
     );
     assert_eq!(
         decode_decision(&[0, 2, 0]),
@@ -857,14 +857,15 @@ fn an_unknown_version_is_answered_and_reported() {
     let mut responder = responder();
     let mut admission = Fixed::accept();
 
-    let mut v2 = first.clone();
-    v2[0] = 0x02;
+    // A version 1 first contact: answered with the version spoken.
+    let mut v1 = first.clone();
+    v1[0] = 0x01;
     let mac1 =
-        Mac1Key::for_address(responder_address().as_bytes()).compute(&v2[..FIRST_CONTACT_LEN - 32]);
-    v2[FIRST_CONTACT_LEN - 32..FIRST_CONTACT_LEN - 16].copy_from_slice(&mac1);
-    let answer_bytes = answer(&mut responder, &v2, t(0), &mut admission, &mut entropy).unwrap();
+        Mac1Key::for_address(responder_address().as_bytes()).compute(&v1[..FIRST_CONTACT_LEN - 32]);
+    v1[FIRST_CONTACT_LEN - 32..FIRST_CONTACT_LEN - 16].copy_from_slice(&mac1);
+    let answer_bytes = answer(&mut responder, &v1, t(0), &mut admission, &mut entropy).unwrap();
     let decoded = VersionNotSupported::decode(&answer_bytes).unwrap();
-    assert_eq!(decoded.versions(), &[Version::V1]);
+    assert_eq!(decoded.versions(), &[Version::V2]);
     assert_eq!(admission.asked, 0);
 
     // Our own dial's first contact echoed back as "version not supported":
@@ -894,12 +895,12 @@ fn version_answer(versions: &[Version], echo: crate::wire::Mac) -> Vec<u8> {
 }
 
 /// Polls `dial` without an answer until it gives up; returns why, and checks
-/// every first contact it sent meanwhile is of version 1.
+/// every first contact it sent meanwhile is of version 2.
 fn give_up(dial: &mut Dial, entropy: &mut TestEntropy) -> DialError {
     let mut out = [0u8; 256];
     for now in (0..20_000).step_by(100) {
         match dial.poll(&identity(INITIATOR), t(now), entropy, &mut out) {
-            DialPoll::Send(_) => assert_eq!(out[0], 0x01, "version 1, never another"),
+            DialPoll::Send(_) => assert_eq!(out[0], 0x02, "version 2, never another"),
             DialPoll::Wait(_) => {}
             DialPoll::Failed(error) => {
                 assert_eq!(u128::from(now), GIVE_UP_AFTER.as_millis(), "at its time");
@@ -918,14 +919,14 @@ fn a_matching_version_answer_is_reported_at_give_up() {
     let mut entropy = TestEntropy(1510);
     let (mut dial, first) = dial(&mut entropy, None);
     let echo = crate::wire::carried_mac1(&first).unwrap();
-    let message = version_answer(&[Version::new(2).unwrap()], echo);
+    let message = version_answer(&[Version::new(3).unwrap()], echo);
     assert!(matches!(
         dial.handle(&identity(INITIATOR), &message, t(1)),
         DialEvent::Ignored
     ));
     match give_up(&mut dial, &mut entropy) {
         DialError::UnsupportedVersion(error) => {
-            assert_eq!(error.peer_versions(), &[Version::new(2).unwrap()]);
+            assert_eq!(error.peer_versions(), &[Version::new(3).unwrap()]);
         }
         other => panic!("expected an unsupported-version error, not {other}"),
     }
@@ -939,7 +940,7 @@ fn a_forged_version_answer_does_not_stop_a_working_dial() {
     let mut entropy = TestEntropy(1520);
     let (mut dial, first) = dial(&mut entropy, None);
     let echo = crate::wire::carried_mac1(&first).unwrap();
-    let forged = version_answer(&[Version::new(2).unwrap()], echo);
+    let forged = version_answer(&[Version::new(3).unwrap()], echo);
     assert!(matches!(
         dial.handle(&identity(INITIATOR), &forged, t(1)),
         DialEvent::Ignored
@@ -965,7 +966,7 @@ fn a_forged_version_answer_does_not_stop_a_working_dial() {
 fn a_version_answer_that_matches_no_attempt_is_ignored() {
     let mut entropy = TestEntropy(1530);
     let (mut dial, _) = dial(&mut entropy, None);
-    let message = version_answer(&[Version::new(2).unwrap()], [0x55; 16]);
+    let message = version_answer(&[Version::new(3).unwrap()], [0x55; 16]);
     assert!(matches!(
         dial.handle(&identity(INITIATOR), &message, t(1)),
         DialEvent::Ignored
@@ -1193,8 +1194,6 @@ struct Transcript {
     responder_index: u32,
     responder_ephemeral: [u8; 32],
     decision: Decision,
-    /// The length of the first contact's payload (`a_payload`), 0 for none.
-    payload: usize,
     /// For a renewal (type `0x06`), where the responder stands: with live
     /// keys, or none, which it answers `02 00 00`.
     renewal: Option<Standing>,
@@ -1213,7 +1212,6 @@ fn transcripts() -> Vec<Transcript> {
             responder_index: 0x0a0b_0c0d,
             responder_ephemeral: [0x22; 32],
             decision: Decision::Accept { psk: None },
-            payload: 0,
             renewal: None,
         },
         Transcript {
@@ -1229,7 +1227,6 @@ fn transcripts() -> Vec<Transcript> {
             decision: Decision::Accept {
                 psk: Some([0x5a; 32]),
             },
-            payload: 0,
             renewal: None,
         },
         Transcript {
@@ -1246,7 +1243,6 @@ fn transcripts() -> Vec<Transcript> {
                 code: RefusalCode::CAPACITY_EXHAUSTED,
                 psk: None,
             },
-            payload: 0,
             renewal: None,
         },
         Transcript {
@@ -1263,68 +1259,6 @@ fn transcripts() -> Vec<Transcript> {
                 code: RefusalCode::application(0x1234).unwrap(),
                 psk: None,
             },
-            payload: 0,
-            renewal: None,
-        },
-        Transcript {
-            name: "a payload of 1 byte, relay context",
-            initiator: 1,
-            responder: 0,
-            context: b"convesso-relay",
-            psk: None,
-            initiator_index: 0x0506_0708,
-            initiator_ephemeral: [0x99; 32],
-            responder_index: 0x1112_1314,
-            responder_ephemeral: [0xaa; 32],
-            decision: Decision::Accept { psk: None },
-            payload: 1,
-            renewal: None,
-        },
-        Transcript {
-            name: "a payload of 168 bytes under a PSK",
-            initiator: 2,
-            responder: 3,
-            context: b"convesso-relay",
-            psk: Some([0xa5; 32]),
-            initiator_index: 3,
-            initiator_ephemeral: [0xbb; 32],
-            responder_index: 4,
-            responder_ephemeral: [0xcc; 32],
-            decision: Decision::Accept {
-                psk: Some([0xa5; 32]),
-            },
-            payload: 168,
-            renewal: None,
-        },
-        Transcript {
-            name: "a payload of 1,200 bytes",
-            initiator: 4,
-            responder: 2,
-            context: b"convesso-relay",
-            psk: None,
-            initiator_index: 0x7fff_ffff,
-            initiator_ephemeral: [0xdd; 32],
-            responder_index: 0x8000_0000,
-            responder_ephemeral: [0xee; 32],
-            decision: Decision::Accept { psk: None },
-            payload: 1200,
-            renewal: None,
-        },
-        Transcript {
-            name: "a payload of 168 bytes, refused",
-            initiator: 3,
-            responder: 1,
-            context: b"convesso-relay",
-            psk: None,
-            initiator_index: 9,
-            initiator_ephemeral: [0x12; 32],
-            responder_index: 10,
-            responder_ephemeral: [0x34; 32],
-            decision: Decision::Refuse {
-                code: RefusalCode::application(0x0100).unwrap(),
-                psk: None,
-            },
-            payload: 168,
             renewal: None,
         },
         Transcript {
@@ -1338,7 +1272,6 @@ fn transcripts() -> Vec<Transcript> {
             responder_index: 0x3132_3334,
             responder_ephemeral: [0x78; 32],
             decision: Decision::Accept { psk: None },
-            payload: 0,
             renewal: Some(Standing::LiveKeys),
         },
         Transcript {
@@ -1354,7 +1287,6 @@ fn transcripts() -> Vec<Transcript> {
             decision: Decision::Accept {
                 psk: Some([0x3c; 32]),
             },
-            payload: 0,
             renewal: Some(Standing::NoKeys),
         },
     ]
@@ -1376,8 +1308,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
     initiator.set_boot_epoch(TRANSCRIPT_EPOCH).unwrap();
     let mut script = transcript.initiator_index.to_le_bytes().to_vec();
     script.extend_from_slice(&transcript.initiator_ephemeral);
-    let payload = a_payload(transcript.payload);
-    let mut out = [0u8; MAX_FIRST_CONTACT_LEN];
+    let mut out = [0u8; FIRST_CONTACT_LEN];
     let (mut dial, len) = if transcript.renewal.is_some() {
         Dial::renew(
             &initiator,
@@ -1389,12 +1320,11 @@ fn run_transcript(transcript: &Transcript) -> Value {
             &mut out,
         )
     } else {
-        Dial::start_with_payload(
+        Dial::start(
             &initiator,
             &address,
             transcript.context,
             transcript.psk,
-            &payload,
             t(0),
             &mut Scripted(script),
             &mut out,
@@ -1402,7 +1332,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
     }
     .unwrap();
     let first = out[..len].to_vec();
-    assert_eq!(first.len(), FIRST_CONTACT_LEN + payload.len());
+    assert_eq!(first.len(), FIRST_CONTACT_LEN);
 
     let accept = matches!(transcript.decision, Decision::Accept { .. });
     // The responder draws an index, a second one when it accepts, then its ephemeral.
@@ -1413,10 +1343,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
     script.extend_from_slice(&transcript.responder_ephemeral);
     let mut responder: Responder<Mcu> =
         Responder::new(responder_identity, &[transcript.context]).unwrap();
-    if !payload.is_empty() {
-        responder.accept_payload(transcript.context).unwrap();
-    }
-    let mut response_out = [0u8; RESPONSE_LEN + MAX_PAYLOAD];
+    let mut response_out = [0u8; RESPONSE_LEN];
     let stands = transcript.renewal.unwrap_or(Standing::NoKeys);
     let len = match responder.handle_with(
         &first,
@@ -1427,30 +1354,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
         &mut Scripted(script),
         &mut response_out,
     ) {
-        ResponderOutput::Send(len) => {
-            assert!(
-                !accept || payload.is_empty(),
-                "{}: payload not handed over",
-                transcript.name
-            );
-            len
-        }
-        ResponderOutput::Payload {
-            len, payload: n, ..
-        } => {
-            assert!(
-                accept,
-                "{}: a refused payload was handed over",
-                transcript.name
-            );
-            assert_eq!(
-                response_out[len..len + n],
-                payload[..],
-                "{}",
-                transcript.name
-            );
-            len
-        }
+        ResponderOutput::Send(len) => len,
         ResponderOutput::Silent => panic!("{}: the responder stayed silent", transcript.name),
     };
     let response = response_out[..len].to_vec();
@@ -1470,10 +1374,10 @@ fn run_transcript(transcript: &Transcript) -> Value {
     // The same handshake through `snow`, with the same keys and ephemerals.
     let params: snow::params::NoiseParams =
         "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
-    let kind = match (transcript.renewal.is_some(), payload.is_empty()) {
-        (true, _) => messages::TYPE_RENEWAL,
-        (false, true) => messages::TYPE_INITIATION,
-        (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+    let kind = if transcript.renewal.is_some() {
+        messages::TYPE_RENEWAL
+    } else {
+        messages::TYPE_INITIATION
     };
     let mut prologue = [0u8; PROLOGUE_MAX];
     let prologue = Context::new(transcript.context)
@@ -1508,9 +1412,9 @@ fn run_transcript(transcript: &Transcript) -> Value {
         .unwrap();
     let mut buffer = [0u8; 2048];
     let mut read = [0u8; 2048];
-    // The Noise payload: the freshness, then the application's payload.
+    // The Noise payload: the freshness alone.
     let freshness = transcript_freshness();
-    let plaintext = [&freshness[..], &payload[..]].concat();
+    let plaintext = freshness.to_vec();
     let n = snow_init.write_message(&plaintext, &mut buffer).unwrap();
     assert_eq!(
         &buffer[..n],
@@ -1522,7 +1426,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
     assert_eq!(
         read[..read_len],
         plaintext[..],
-        "{}: snow reads another freshness or payload",
+        "{}: snow reads another freshness",
         transcript.name
     );
     let n = snow_resp
@@ -1552,11 +1456,8 @@ fn run_transcript(transcript: &Transcript) -> Value {
         "freshness": to_hex(&freshness),
         "first_contact": to_hex(&first),
         "response": to_hex(&response),
-        "channel_binding": binding.map(|b| to_hex(&b)),
+        "noise_handshake_hash": binding.map(|b| to_hex(&b)),
     });
-    if !payload.is_empty() {
-        record["payload"] = Value::from(to_hex(&payload));
-    }
     if transcript.renewal.is_some() {
         record["renewal"] = Value::from(true);
     }
@@ -1576,22 +1477,20 @@ fn transcript_freshness() -> [u8; crate::handshake::FRESHNESS_LEN] {
 }
 
 /// Every committed transcript is rebuilt byte for byte, and `snow` agrees with
-/// each message. With `CONVESSO_REGENERATE=1`, the file is rewritten instead, and
-/// only once `snow` has agreed with every transcript.
+/// each message. The file is written by `generate_pq.py`, an implementation of
+/// its own: the Rust handshake and the generator agree on every byte.
 #[test]
 fn the_committed_transcripts_rebuild_byte_for_byte() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/handshake-v1.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/handshake-v2.json");
     let rebuilt = serde_json::json!({
-        "description": "Version 1 handshake transcripts (PROTOCOL.md, section 3). Keys are \
-            indices into identity.json. Each first contact and response was checked against \
-            snow's bytes for the same inputs when generated; do not edit.",
+        "description": "Version 2 handshake transcripts (PROTOCOL.md, section 3): the first \
+            round trip, before the upgrade of pq-v2.json. Keys are indices into identity.json. \
+            Written by generate_pq.py and rebuilt byte for byte by convesso-core's tests, which \
+            check each message against snow; do not edit.",
         "transcripts": transcripts().iter().map(run_transcript).collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&rebuilt).unwrap() + "\n";
-    if std::env::var_os("CONVESSO_REGENERATE").is_some() {
-        std::fs::write(&path, &text).unwrap();
-    }
-    let committed = std::fs::read_to_string(&path).expect("vectors/handshake-v1.json is committed");
+    let committed = std::fs::read_to_string(&path).expect("vectors/handshake-v2.json is committed");
     assert_eq!(committed.replace("\r\n", "\n"), text);
 }
 
@@ -1658,7 +1557,6 @@ fn answer_from<C: Config>(
     let mut out = [0u8; MAX_RESPONDER_OUTPUT];
     match responder.handle(packet, source, now, admission, entropy, &mut out) {
         ResponderOutput::Send(len) => Some(out[..len].to_vec()),
-        ResponderOutput::Payload { .. } => panic!("no context here accepts a payload"),
         ResponderOutput::Silent => None,
     }
 }
@@ -1736,7 +1634,7 @@ fn beyond_the_rate_a_cookie_reply_and_no_diffie_hellman() {
     for packet in [zeros, wrong] {
         let reply = answer(&mut responder, &packet, t(0), &mut admission, &mut entropy).unwrap();
         assert_eq!(reply.len(), 66);
-        assert_eq!(&reply[..2], &[0x01, 0x03]);
+        assert_eq!(&reply[..2], &[0x02, 0x03]);
         assert_eq!(
             &reply[2..10],
             &packet[2..10],
@@ -2285,349 +2183,72 @@ fn under_load_time() {
     );
 }
 
-// --- first contacts with a payload -----------------------------------------------------
+// --- no payload in version 2 -------------------------------------------------------------
 
 const RELAY_CONTEXT: &[u8] = b"convesso-relay";
 
-/// A responder serving `CONTEXT`, and `RELAY_CONTEXT` with payloads.
-fn payload_responder() -> Responder<Mcu> {
-    let mut responder: Responder<Mcu> =
-        Responder::new(identity(RESPONDER), &[CONTEXT, RELAY_CONTEXT]).unwrap();
-    responder.accept_payload(RELAY_CONTEXT).unwrap();
-    responder
+/// A responder serving `CONTEXT` and `RELAY_CONTEXT`.
+fn two_context_responder() -> Responder<Mcu> {
+    Responder::new(identity(RESPONDER), &[CONTEXT, RELAY_CONTEXT]).unwrap()
 }
 
-fn a_payload(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 13 + 5) as u8).collect()
-}
-
-/// Starts a dial carrying `payload` in `context`; returns it and its first contact.
-fn dial_with(entropy: &mut TestEntropy, context: &[u8], payload: &[u8]) -> (Dial, Vec<u8>) {
-    let mut out = [0u8; MAX_FIRST_CONTACT_LEN];
-    let (dial, len) = Dial::start_with_payload(
-        &identity(INITIATOR),
-        &responder_address(),
-        context,
-        None,
-        payload,
-        t(0),
-        entropy,
-        &mut out,
+/// A first contact of type `kind` to the responder in `context`, whose Noise
+/// payload is the freshness and then `extra` bytes, under a valid `mac1`: what
+/// version 1 sent as type `0x05`, written as version 2.
+fn first_contact_with_payload(kind: u8, context: &[u8], extra: usize) -> Vec<u8> {
+    let initiator = identity(INITIATOR);
+    let mut prologue = [0u8; PROLOGUE_MAX];
+    let prologue = Context::new(context)
+        .unwrap()
+        .prologue(kind, &mut prologue)
+        .to_vec();
+    let payload = vec![0x5a; extra];
+    let mut noise_out = vec![0u8; INITIATION_NOISE_LEN + extra];
+    let (_, len) = noise::write_initiation_with_head(
+        initiator.secret(),
+        responder_address().peer_id().as_bytes(),
+        StaticSecret::from([0x42; 32]),
+        &prologue,
+        &[0x11; crate::handshake::FRESHNESS_LEN],
+        &payload,
+        &mut noise_out,
     )
     .unwrap();
-    (dial, out[..len].to_vec())
+    let mut packet = vec![0x02, kind];
+    packet.extend_from_slice(&7u64.to_le_bytes());
+    packet.extend_from_slice(&noise_out[..len]);
+    let mac1 = Mac1Key::for_address(responder_address().as_bytes()).compute(&packet);
+    packet.extend_from_slice(&mac1);
+    packet.extend_from_slice(&[0; 16]);
+    packet
 }
 
-/// A payload handed over, with its peer and context.
-type Handed = (Vec<u8>, PeerId, Context);
-
-/// What a responder answers, with the payload it hands over, if any.
-fn answer_payload(
-    responder: &mut Responder<Mcu>,
-    packet: &[u8],
-    now: Instant,
-    admission: &mut Fixed,
-    entropy: &mut TestEntropy,
-) -> (Option<Vec<u8>>, Option<Handed>) {
-    let mut out = [0u8; RESPONSE_LEN + MAX_PAYLOAD];
-    match responder.handle(packet, SOURCE, now, admission, entropy, &mut out) {
-        ResponderOutput::Send(len) => (Some(out[..len].to_vec()), None),
-        ResponderOutput::Payload {
-            len,
-            payload,
-            peer,
-            context,
-        } => {
-            assert!(len + payload <= out.len());
-            (
-                Some(out[..len].to_vec()),
-                Some((out[len..len + payload].to_vec(), peer, context)),
-            )
-        }
-        ResponderOutput::Silent => (None, None),
-    }
-}
-
-/// Scenario: an admitted payload is handed over, marked unconfirmed — and the
-/// handshake completes as any other.
+/// Scenarios: the former payload type is dropped; a first contact of type
+/// `0x01`, or a renewal, with a payload is dropped. Each meets silence before
+/// any Diffie-Hellman, and admission is not asked.
 #[test]
-fn an_admitted_payload_is_handed_over() {
-    let mut entropy = TestEntropy(5000);
-    let payload = a_payload(168);
-    let (mut dial, first) = dial_with(&mut entropy, RELAY_CONTEXT, &payload);
-    assert_eq!(first.len(), FIRST_CONTACT_LEN + 168);
-    assert_eq!(&first[..2], &[0x01, 0x05]);
-    let parsed = messages::parse_payload_first_contact(&first).unwrap();
-    assert_eq!(parsed.payload_len(), 168);
-
-    let mut responder = payload_responder();
-    let mut admission = Fixed::accept();
-    let (response, handed) =
-        answer_payload(&mut responder, &first, t(5), &mut admission, &mut entropy);
-    let response = response.unwrap();
-    assert_eq!(response.len(), RESPONSE_LEN);
-    let (data, peer, context) = handed.unwrap();
-    assert_eq!(data, payload);
-    assert_eq!(peer, identity(INITIATOR).peer_id());
-    assert_eq!(context.as_bytes(), RELAY_CONTEXT);
-    assert_eq!(admission.asked, 1);
-    assert_eq!(responder.pending_count(), 1);
-
-    let established = established(dial.handle(&identity(INITIATOR), &response, t(10)));
-    assert_eq!(established.context().as_bytes(), RELAY_CONTEXT);
-}
-
-/// The payload limits: 1 and 1,200 bytes travel; 1,201 cannot be dialled.
-#[test]
-fn payloads_of_1_to_1200_bytes_travel() {
-    let mut entropy = TestEntropy(5100);
-    let mut responder = payload_responder();
-    for len in [1, MAX_PAYLOAD] {
-        let payload = a_payload(len);
-        let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, &payload);
-        assert_eq!(first.len(), FIRST_CONTACT_LEN + len);
-        let (_, handed) = answer_payload(
-            &mut responder,
-            &first,
-            t(0),
-            &mut Fixed::accept(),
-            &mut entropy,
-        );
-        assert_eq!(handed.unwrap().0, payload);
-    }
-    let mut out = [0u8; MAX_FIRST_CONTACT_LEN + 1];
-    assert!(matches!(
-        Dial::start_with_payload(
-            &identity(INITIATOR),
-            &responder_address(),
-            RELAY_CONTEXT,
-            None,
-            &a_payload(MAX_PAYLOAD + 1),
-            t(0),
-            &mut entropy,
-            &mut out,
-        ),
-        Err(DialError::PayloadTooLong)
-    ));
-}
-
-/// Scenario: a context that does not accept a payload is silent — even when the
-/// responder accepts payloads in another context. A responder accepting none
-/// drops the packet on its type, before any Diffie-Hellman.
-#[test]
-fn a_context_that_does_not_accept_a_payload_is_silent() {
-    let mut entropy = TestEntropy(5200);
-    let (_, first) = dial_with(&mut entropy, CONTEXT, &a_payload(40));
-    let mut accepting = payload_responder();
-    let mut admission = Fixed::accept();
-    assert_eq!(
-        answer_payload(&mut accepting, &first, t(0), &mut admission, &mut entropy),
-        (None, None)
-    );
-    assert_eq!(admission.asked, 0);
-    assert_eq!(accepting.pending_count(), 0);
-
-    let (_, first) = dial_with(&mut entropy, CONTEXT, &a_payload(40));
-    let mut plain = responder();
-    assert_eq!(
-        answer_payload(&mut plain, &first, t(0), &mut admission, &mut entropy),
-        (None, None)
-    );
-    assert_eq!(plain.diffie_hellmans, 0);
-    assert_eq!(admission.asked, 0);
-}
-
-/// Scenario: a refused payload is never handed over.
-#[test]
-fn a_refused_payload_is_never_handed_over() {
-    let mut entropy = TestEntropy(5300);
-    let (mut dial, first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(50));
-    let mut responder = payload_responder();
-    let code = RefusalCode::application(0x0100).unwrap();
-    let mut admission = Fixed::with(Decision::Refuse { code, psk: None });
-    let (response, handed) =
-        answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy);
-    assert!(handed.is_none());
-    assert_eq!(responder.pending_count(), 0);
-    assert!(matches!(
-        dial.handle(&identity(INITIATOR), &response.unwrap(), t(1)),
-        DialEvent::Failed(DialError::Refused(c)) if c == code
-    ));
-}
-
-/// Scenario: an empty or oversized payload is dropped, with no Diffie-Hellman;
-/// and a first contact of type 0x01 with a payload is dropped.
-#[test]
-fn an_empty_or_oversized_payload_is_dropped() {
-    let mut entropy = TestEntropy(5400);
-    let mut responder = payload_responder();
-    let mut admission = Fixed::accept();
-
-    // Type 0x05, 154 bytes: a valid 0x01 first contact relabelled.
-    let (_, mut first) = dial_with(&mut entropy, RELAY_CONTEXT, &[]);
-    assert_eq!(first[1], 0x01);
-    first[1] = 0x05;
-    assert!(matches!(
-        messages::parse_payload_first_contact(&first),
-        Err(MessageError::WrongLength {
-            actual: FIRST_CONTACT_LEN,
-            ..
-        })
-    ));
-    assert_eq!(
-        answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy),
-        (None, None)
-    );
-
-    // Type 0x05, 1,335 bytes.
-    let (_, mut first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(MAX_PAYLOAD));
-    first.push(0);
-    assert!(messages::parse_payload_first_contact(&first).is_err());
-    assert_eq!(
-        answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy),
-        (None, None)
-    );
-
-    // A payload first contact relabelled 0x01: not 154 bytes, dropped.
-    let (_, mut first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(10));
-    first[1] = 0x01;
-    assert_eq!(
-        answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy),
-        (None, None)
-    );
-    assert_eq!(responder.diffie_hellmans, 0);
-    assert_eq!(admission.asked, 0);
-}
-
-/// Scenarios: a replayed payload is not delivered again: within 5 seconds the
-/// replay is dropped before any Diffie-Hellman, and later it is stale,
-/// answered `00 01 00` and handed over to no one. To a responder that
-/// restarted since, it is delivered again, and never becomes a connection.
-#[test]
-fn a_replayed_payload_is_delivered_again() {
-    let mut entropy = TestEntropy(5500);
-    let payload = a_payload(100);
-    let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, &payload);
-    let mut responder = payload_responder();
-    let mut admission = Fixed::accept();
-    assert!(
-        answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy)
-            .1
-            .is_some()
-    );
-    assert_eq!(
-        answer_payload(
-            &mut responder,
-            &first,
-            t(1000),
-            &mut admission,
-            &mut entropy
-        ),
-        (None, None)
-    );
-    let (response, again) = answer_payload(
-        &mut responder,
-        &first,
-        t(6000),
-        &mut admission,
-        &mut entropy,
-    );
-    assert!(response.is_some(), "a stale first contact is answered");
-    assert_eq!(again, None, "and its payload handed over to no one");
-    assert_eq!(responder.diffie_hellmans, 2);
-    responder.expire(t(11_000));
-    assert_eq!(responder.pending_count(), 0);
-    // A responder that restarted remembers nothing: delivered again.
-    let mut restarted = payload_responder();
-    let (_, again) = answer_payload(
-        &mut restarted,
-        &first,
-        t(12_000),
-        &mut admission,
-        &mut entropy,
-    );
-    assert_eq!(again.unwrap().0, payload);
-    restarted.expire(t(18_000));
-    assert_eq!(restarted.pending_count(), 0);
-}
-
-/// Every retry carries the same payload, under a fresh ephemeral key and index.
-#[test]
-fn retries_carry_the_same_payload() {
-    let mut entropy = TestEntropy(5600);
-    let payload = a_payload(168);
-    let (mut dial, first) = dial_with(&mut entropy, RELAY_CONTEXT, &payload);
-    let mut out = [0u8; MAX_FIRST_CONTACT_LEN];
-    let DialPoll::Send(len) = dial.poll_with_payload(
-        &identity(INITIATOR),
-        &payload,
-        t(1000),
-        &mut entropy,
-        &mut out,
-    ) else {
-        panic!("a retry is due at 1 s");
-    };
-    let retry = out[..len].to_vec();
-    assert_eq!(retry.len(), first.len());
-    assert_ne!(
-        retry[2..42],
-        first[2..42],
-        "a fresh index and ephemeral key"
-    );
-    let mut responder = payload_responder();
-    for packet in [&first, &retry] {
-        let (_, handed) = answer_payload(
-            &mut responder,
-            packet,
-            t(1000),
-            &mut Fixed::accept(),
-            &mut entropy,
-        );
-        assert_eq!(handed.unwrap().0, payload);
-    }
-}
-
-/// mac2 and the cookie apply to a first contact with a payload as to any: under
-/// load, one without a valid mac2 gets a cookie reply and no Diffie-Hellman.
-#[test]
-fn under_load_a_payload_first_contact_gets_a_cookie() {
-    let mut entropy = TestEntropy(5700);
-    let mut responder = payload_responder();
-    exhaust(&mut responder, t(0), &mut entropy);
-    let before = responder.diffie_hellmans;
-    let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(168));
-    let (reply, handed) = answer_payload(
-        &mut responder,
-        &first,
-        t(0),
-        &mut Fixed::accept(),
-        &mut entropy,
-    );
-    assert!(handed.is_none());
-    assert_eq!(reply.unwrap().len(), crate::dos::COOKIE_REPLY_LEN);
-    assert_eq!(responder.diffie_hellmans, before);
-}
-
-/// A first contact with a payload is handled only with room for the payload
-/// after the response; with less, it is dropped before any Diffie-Hellman.
-#[test]
-fn a_payload_needs_room_in_the_output() {
+fn a_first_contact_with_a_payload_meets_silence() {
     let mut entropy = TestEntropy(5800);
-    let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(168));
-    let mut responder = payload_responder();
-    let mut out = [0u8; RESPONSE_LEN + 167];
-    assert_eq!(
-        responder.handle(
-            &first,
-            SOURCE,
-            t(0),
-            &mut Fixed::accept(),
-            &mut entropy,
-            &mut out
-        ),
-        ResponderOutput::Silent
-    );
+    let mut responder = two_context_responder();
+    let mut admission = Fixed::accept();
+    for (kind, extra) in [(0x05, 1), (0x05, 168), (0x01, 1), (0x01, 168), (0x06, 8)] {
+        for context in [CONTEXT, RELAY_CONTEXT] {
+            let packet = first_contact_with_payload(kind, context, extra);
+            assert_eq!(packet.len(), FIRST_CONTACT_LEN + extra);
+            assert!(
+                answer(&mut responder, &packet, t(0), &mut admission, &mut entropy).is_none(),
+                "type {kind:#04x} with {extra} bytes"
+            );
+        }
+    }
+    // Of the first contact's length, type `0x05` is no first contact either.
+    let mut packet = first_contact_with_payload(0x01, CONTEXT, 0);
+    packet[1] = 0x05;
+    assert!(answer(&mut responder, &packet, t(0), &mut admission, &mut entropy).is_none());
     assert_eq!(responder.diffie_hellmans, 0);
+    assert_eq!(admission.asked, 0);
+    assert_eq!(responder.pending_count(), 0);
+    assert!(!messages::is_first_contact_type(0x05));
 }
 
 // --- contexts bound to one peer --------------------------------------------------------
@@ -2636,27 +2257,26 @@ fn a_payload_needs_room_in_the_output() {
 #[test]
 fn the_bound_peer_is_admitted() {
     let mut entropy = TestEntropy(5900);
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     responder
         .set_access(
             &Context::new(RELAY_CONTEXT).unwrap(),
             Access::Bound(identity(INITIATOR).peer_id()),
         )
         .unwrap();
-    let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, &a_payload(20));
+    let (mut dial, first) = dial_from(&identity(INITIATOR), RELAY_CONTEXT, t(0), &mut entropy);
     let mut admission = Fixed::accept();
-    let (_, handed) = answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy);
-    assert_eq!(handed.unwrap().0, a_payload(20));
+    let response = answer(&mut responder, &first, t(0), &mut admission, &mut entropy).unwrap();
     assert_eq!(admission.asked, 1);
+    established(dial.handle(&identity(INITIATOR), &response, t(1)));
 }
 
-/// Scenario: any other peer meets silence — with or without a payload, whatever
-/// admission would say, and never with a refusal. The other contexts are not
-/// affected.
+/// Scenario: any other peer meets silence, whatever admission would say, and
+/// never with a refusal. The other contexts are not affected.
 #[test]
 fn any_other_peer_meets_silence_in_a_bound_context() {
     let mut entropy = TestEntropy(6000);
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     responder
         .set_access(
             &Context::new(RELAY_CONTEXT).unwrap(),
@@ -2669,13 +2289,11 @@ fn any_other_peer_meets_silence_in_a_bound_context() {
         Decision::Refuse { code, psk: None },
     ] {
         let mut admission = Fixed::with(decision);
-        for payload in [&[][..], &a_payload(30)[..]] {
-            let (_, first) = dial_with(&mut entropy, RELAY_CONTEXT, payload);
-            assert_eq!(
-                answer_payload(&mut responder, &first, t(0), &mut admission, &mut entropy),
-                (None, None)
-            );
-        }
+        let (_, first) = dial_from(&identity(INITIATOR), RELAY_CONTEXT, t(0), &mut entropy);
+        assert_eq!(
+            answer(&mut responder, &first, t(0), &mut admission, &mut entropy),
+            None
+        );
         assert_eq!(admission.asked, 0);
         assert_eq!(responder.pending_count(), 0);
     }
@@ -2692,8 +2310,8 @@ fn any_other_peer_meets_silence_in_a_bound_context() {
     );
 }
 
-/// Binding or accepting payloads in a context not served is an error; serving
-/// one twice, or one more than the profile holds, is refused.
+/// Binding a context not served is an error; serving one twice, or one more
+/// than the profile holds, is refused.
 #[test]
 fn only_served_contexts_can_be_bound() {
     let mut served = responder();
@@ -2702,16 +2320,11 @@ fn only_served_contexts_can_be_bound() {
         served.set_access(&relay, Access::Bound(identity(2).peer_id())),
         Err(ResponderError::NotServed)
     );
-    assert_eq!(
-        served.accept_payload(RELAY_CONTEXT),
-        Err(ResponderError::NotServed)
-    );
     served.serve(RELAY_CONTEXT, Access::Policy).unwrap();
     assert_eq!(
         served.serve(RELAY_CONTEXT, Access::Policy),
         Err(ResponderError::AlreadyServed)
     );
-    assert!(served.accept_payload(RELAY_CONTEXT).is_ok());
     for extra in [&b"a"[..], b"b"] {
         served.serve(extra, Access::Policy).unwrap();
     }
@@ -2725,29 +2338,25 @@ fn only_served_contexts_can_be_bound() {
 }
 
 /// A renewal is the 154 bytes of a first contact with byte 1 `0x06`: it
-/// parses as a renewal, refuses a payload and any other length, and `mac1`
-/// fails when byte 1 is changed in transit.
+/// parses as a renewal, refuses any other length, and `mac1` fails when byte
+/// 1 is changed in transit.
 #[test]
 fn a_renewal_is_a_first_contact_of_its_own_type() {
     let mut entropy = TestEntropy(0);
     let (_, opening) = dial(&mut entropy, None);
-    let noise = &opening[10..10 + messages::INITIATION_NOISE_LEN];
+    let noise: &[u8; messages::INITIATION_NOISE_LEN] = opening
+        [10..10 + messages::INITIATION_NOISE_LEN]
+        .try_into()
+        .unwrap();
     let key = Mac1Key::for_address(identity(0).address().as_bytes());
     let mut renewal = vec![0u8; FIRST_CONTACT_LEN];
     let len = messages::write_first_contact_into(&mut renewal, 7, noise, true, &key, None).unwrap();
     assert_eq!(len, FIRST_CONTACT_LEN);
-    assert_eq!(&renewal[..2], &[0x01, 0x06]);
+    assert_eq!(&renewal[..2], &[0x02, 0x06]);
     let parsed = messages::parse_first_contact(&renewal).unwrap();
     assert!(parsed.renewal);
     assert!(!messages::parse_first_contact(&opening).unwrap().renewal);
-    // No payload, and no other length.
-    let mut with_payload = vec![0u8; FIRST_CONTACT_LEN + 8];
-    let mut longer_noise = noise.to_vec();
-    longer_noise.extend_from_slice(&[0; 8]);
-    assert_eq!(
-        messages::write_first_contact_into(&mut with_payload, 7, &longer_noise, true, &key, None),
-        None
-    );
+    // No other length.
     let mut longer = renewal.clone();
     longer.push(0);
     assert!(messages::parse_first_contact(&longer).is_err());
@@ -2946,21 +2555,19 @@ fn an_endpoint_recognises_the_indices_it_issued() {
 
 // --- freshness -----------------------------------------------------------------------
 
-/// A dial from `initiator` carrying `payload` in `context`, at `now`.
+/// A dial from `initiator` in `context`, at `now`.
 fn dial_from(
     initiator: &Identity,
     context: &[u8],
-    payload: &[u8],
     now: Instant,
     entropy: &mut TestEntropy,
 ) -> (Dial, Vec<u8>) {
-    let mut out = [0u8; MAX_FIRST_CONTACT_LEN];
-    let (dial, len) = Dial::start_with_payload(
+    let mut out = [0u8; FIRST_CONTACT_LEN];
+    let (dial, len) = Dial::start(
         initiator,
         &responder_address(),
         context,
         None,
-        payload,
         now,
         entropy,
         &mut out,
@@ -2987,21 +2594,14 @@ fn a_stamp_only_grows() {
     assert_eq!(first[..8], second[..8], "one boot");
     let stamp = |f: &[u8]| u64::from_le_bytes(f[8..16].try_into().unwrap());
     assert!(stamp(&second) > stamp(&first));
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     let mut admission = Fixed::accept();
-    let (_, a) = dial_from(&initiator, CONTEXT, &[], t(5), &mut entropy);
-    let (_, b) = dial_from(
-        &initiator,
-        RELAY_CONTEXT,
-        &a_payload(10),
-        t(5),
-        &mut entropy,
-    );
+    let (_, a) = dial_from(&initiator, CONTEXT, t(5), &mut entropy);
+    let (_, b) = dial_from(&initiator, RELAY_CONTEXT, t(5), &mut entropy);
     let ra = answer(&mut responder, &a, t(5), &mut admission, &mut entropy).unwrap();
-    let (rb, handed) = answer_payload(&mut responder, &b, t(5), &mut admission, &mut entropy);
+    let rb = answer(&mut responder, &b, t(5), &mut admission, &mut entropy).unwrap();
     assert_eq!(pending_fresh(&responder, &ra), Some(true));
-    assert_eq!(pending_fresh(&responder, &rb.unwrap()), Some(true));
-    assert!(handed.is_some(), "the second one's payload is handed over");
+    assert_eq!(pending_fresh(&responder, &rb), Some(true));
 }
 
 /// Scenario: an exact replay later than 5 seconds is stale. It is answered,
@@ -3013,7 +2613,7 @@ fn an_exact_replay_later_than_5_seconds_is_stale() {
     let initiator = identity(INITIATOR);
     let mut responder = responder();
     let mut admission = Fixed::accept();
-    let (_, first) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let (_, first) = dial_from(&initiator, CONTEXT, t(0), &mut entropy);
     let response = answer(&mut responder, &first, t(0), &mut admission, &mut entropy).unwrap();
     assert_eq!(pending_fresh(&responder, &response), Some(true));
     let again = answer(
@@ -3025,7 +2625,7 @@ fn an_exact_replay_later_than_5_seconds_is_stale() {
     )
     .expect("a stale first contact is answered");
     assert_eq!(pending_fresh(&responder, &again), Some(false));
-    let (_, next) = dial_from(&initiator, CONTEXT, &[], t(11_000), &mut entropy);
+    let (_, next) = dial_from(&initiator, CONTEXT, t(11_000), &mut entropy);
     let fresh = answer(
         &mut responder,
         &next,
@@ -3038,88 +2638,74 @@ fn an_exact_replay_later_than_5_seconds_is_stale() {
 }
 
 /// Scenario: a restarted initiator with a random boot is fresh at once. A new
-/// identity of the same key draws another boot id: its early payload is
-/// handed over, though the responder remembers newer stamps of the old boot.
+/// identity of the same key draws another boot id: its first contact is
+/// fresh, though the responder remembers newer stamps of the old boot.
 #[test]
 fn a_restarted_initiator_with_a_random_boot_is_fresh_at_once() {
     let mut entropy = TestEntropy(6300);
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     let mut admission = Fixed::accept();
     let before = identity(INITIATOR);
-    let (_, old) = dial_from(
-        &before,
-        RELAY_CONTEXT,
-        &a_payload(10),
+    let (_, old) = dial_from(&before, RELAY_CONTEXT, t(50_000), &mut entropy);
+    let response = answer(
+        &mut responder,
+        &old,
         t(50_000),
+        &mut admission,
         &mut entropy,
-    );
-    assert!(
-        answer_payload(
-            &mut responder,
-            &old,
-            t(50_000),
-            &mut admission,
-            &mut entropy
-        )
-        .1
-        .is_some()
-    );
+    )
+    .unwrap();
+    assert_eq!(pending_fresh(&responder, &response), Some(true));
     // The restart: a new identity, whose clock starts again at 0.
     let after = identity(INITIATOR);
-    let (_, new) = dial_from(&after, RELAY_CONTEXT, &a_payload(10), t(100), &mut entropy);
-    assert!(
-        answer_payload(
-            &mut responder,
-            &new,
-            t(50_100),
-            &mut admission,
-            &mut entropy
-        )
-        .1
-        .is_some(),
+    let (_, new) = dial_from(&after, RELAY_CONTEXT, t(100), &mut entropy);
+    let response = answer(
+        &mut responder,
+        &new,
+        t(50_100),
+        &mut admission,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(
+        pending_fresh(&responder, &response),
+        Some(true),
         "fresh: another boot"
     );
 }
 
-/// Scenario: an epoch that goes back costs one round trip, never a
-/// connection. The responder answers `00 01 00`, hands nothing over, and the
-/// initiator completes, told its payload was not taken.
+/// Scenario: an epoch that goes back never costs a connection. The responder
+/// answers `00 00 00`, its pending handshake stale until the initiator's
+/// first packet under the keys confirms it, and the initiator completes.
 #[test]
-fn an_epoch_that_goes_back_costs_a_round_trip_never_a_connection() {
+fn an_epoch_that_goes_back_never_costs_a_connection() {
     let mut entropy = TestEntropy(6400);
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     let mut admission = Fixed::accept();
     let before = identity(INITIATOR);
     before.set_boot_epoch(2_000).unwrap();
-    let (_, old) = dial_from(&before, RELAY_CONTEXT, &a_payload(10), t(0), &mut entropy);
-    assert!(
-        answer_payload(&mut responder, &old, t(0), &mut admission, &mut entropy)
-            .1
-            .is_some()
-    );
+    let (_, old) = dial_from(&before, RELAY_CONTEXT, t(0), &mut entropy);
+    let response = answer(&mut responder, &old, t(0), &mut admission, &mut entropy).unwrap();
+    assert_eq!(pending_fresh(&responder, &response), Some(true));
     let after = identity(INITIATOR);
     after.set_boot_epoch(1_000).unwrap();
-    let (mut dial, new) = dial_from(&after, RELAY_CONTEXT, &a_payload(10), t(0), &mut entropy);
-    let (response, handed) =
-        answer_payload(&mut responder, &new, t(1), &mut admission, &mut entropy);
-    assert!(handed.is_none(), "a stale payload is not handed over");
-    let response = response.expect("but the first contact is answered");
+    let (mut dial, new) = dial_from(&after, RELAY_CONTEXT, t(0), &mut entropy);
+    let response = answer(&mut responder, &new, t(1), &mut admission, &mut entropy)
+        .expect("a stale first contact is answered");
+    assert_eq!(pending_fresh(&responder, &response), Some(false));
     match dial.handle(&after, &response, t(2)) {
-        DialEvent::Established(established) => {
-            assert!(!established.payload_taken(), "told it was not taken");
-            assert!(established.opens());
-        }
+        DialEvent::Established(established) => assert!(established.opens()),
         _ => panic!("the handshake completes"),
     }
 }
 
-/// `00 01 00` answers only a first contact that carried a payload: to one
-/// that carried none it is malformed, and the dial goes on.
+/// Scenario: the former acceptance without a payload is malformed. Version
+/// 1's `00 01 00`, under the right keys, is ignored, and the dial goes on.
 #[test]
-fn not_taken_answers_only_a_payload() {
+fn the_former_not_taken_decision_is_malformed() {
     let mut entropy = TestEntropy(6450);
     let initiator = identity(INITIATOR);
-    let (mut dial, first) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let (mut dial, first) = dial_from(&initiator, CONTEXT, t(0), &mut entropy);
     let responder_identity = identity(RESPONDER);
     let parsed = messages::parse_first_contact(&first).unwrap();
     let (re, es) = noise::initiation_es(responder_identity.secret(), parsed.noise).unwrap();
@@ -3159,42 +2745,32 @@ fn not_taken_answers_only_a_payload() {
 #[test]
 fn a_responder_that_forgot_the_peer_takes_it_as_fresh() {
     let mut entropy = TestEntropy(6500);
-    let mut responder = payload_responder();
+    let mut responder = two_context_responder();
     let mut admission = Fixed::accept();
     let first_peer = identity(INITIATOR);
-    let (_, recorded) = dial_from(
-        &first_peer,
-        RELAY_CONTEXT,
-        &a_payload(10),
-        t(0),
-        &mut entropy,
-    );
-    assert!(
-        answer_payload(
-            &mut responder,
-            &recorded,
-            t(0),
-            &mut admission,
-            &mut entropy
-        )
-        .1
-        .is_some()
-    );
+    let (_, recorded) = dial_from(&first_peer, RELAY_CONTEXT, t(0), &mut entropy);
+    let response = answer(&mut responder, &recorded, t(0), &mut admission, &mut entropy).unwrap();
+    assert_eq!(pending_fresh(&responder, &response), Some(true));
     for i in 0..16u8 {
         let now = t(6_000 * (u64::from(i) + 1));
         responder.expire(now);
         let other = Identity::from_ed25519_seed(&[i + 1; 32]).unwrap();
-        let (_, first) = dial_from(&other, CONTEXT, &[], now, &mut entropy);
+        let (_, first) = dial_from(&other, CONTEXT, now, &mut entropy);
         assert!(answer(&mut responder, &first, now, &mut admission, &mut entropy).is_some());
     }
-    let (_, handed) = answer_payload(
+    let again = answer(
         &mut responder,
         &recorded,
         t(200_000),
         &mut admission,
         &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(
+        pending_fresh(&responder, &again),
+        Some(true),
+        "forgotten, so taken as fresh"
     );
-    assert!(handed.is_some(), "forgotten, so taken as fresh");
 }
 
 /// Scenario: replays cannot crowd out a fresh handshake. An `Mcu` responder
@@ -3209,7 +2785,7 @@ fn replays_cannot_crowd_out_a_fresh_handshake() {
     for seed in [41u8, 42] {
         let peer = Identity::from_ed25519_seed(&[seed; 32]).unwrap();
         for attempt in 0..2u64 {
-            let (_, first) = dial_from(&peer, CONTEXT, &[], t(attempt * 10), &mut entropy);
+            let (_, first) = dial_from(&peer, CONTEXT, t(attempt * 10), &mut entropy);
             assert!(
                 answer(
                     &mut responder,
@@ -3237,7 +2813,7 @@ fn replays_cannot_crowd_out_a_fresh_handshake() {
     }
     assert_eq!(responder.pending_count(), 4, "full of replays");
     let honest = Identity::from_ed25519_seed(&[43; 32]).unwrap();
-    let (mut dial, first) = dial_from(&honest, CONTEXT, &[], t(10_000), &mut entropy);
+    let (mut dial, first) = dial_from(&honest, CONTEXT, t(10_000), &mut entropy);
     let response = answer(
         &mut responder,
         &first,
@@ -3262,7 +2838,7 @@ fn a_late_attempt_never_ends_its_own_dial() {
     let initiator = identity(INITIATOR);
     let mut responder = responder();
     let mut admission = Fixed::accept();
-    let (mut dial, at_0) = dial_from(&initiator, CONTEXT, &[], t(0), &mut entropy);
+    let (mut dial, at_0) = dial_from(&initiator, CONTEXT, t(0), &mut entropy);
     let mut out = [0u8; 256];
     let mut attempts = Vec::new();
     for now in [1_000, 3_000] {

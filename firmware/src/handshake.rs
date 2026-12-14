@@ -1,4 +1,4 @@
-//! One complete version 1 handshake, in memory, shared by the reference and
+//! One complete version 2 handshake, in memory, shared by the reference and
 //! the vectors firmware.
 
 use core::hint::black_box;

@@ -125,7 +125,11 @@ fn byte_zero_classifies_the_packet() {
     assert_eq!(classify(&[]), Classified::Drop);
     assert_eq!(classify(&[0xFF, 1, 2]), Classified::Drop);
     assert_eq!(classify(&[0x00, 1]), Classified::VersionNotSupported);
-    assert_eq!(classify(&[0x01]), Classified::Version(Version::V1));
+    assert_eq!(classify(&[0x02]), Classified::Version(Version::V2));
+    assert_eq!(
+        classify(&[0x01]),
+        Classified::Version(Version::new(0x01).unwrap())
+    );
     assert_eq!(
         classify(&[0xFE]),
         Classified::Version(Version::new(0xFE).unwrap())
@@ -136,20 +140,20 @@ fn byte_zero_classifies_the_packet() {
 
 // --- answering an unknown version -----------------------------------------
 
-const SPOKEN: &[Version] = &[Version::V1];
+const SPOKEN: &[Version] = &[Version::V2];
 
 /// Scenario: an unknown version with a valid mac1 is answered with
-/// `00 01 01 || mac1`.
+/// `00 01 02 || mac1`: version 1 among them.
 #[test]
 fn an_unknown_version_with_a_valid_mac1_is_answered() {
     let key = Mac1Key::for_address(&address(1));
-    let packet = first_contact(0x02, 0, &address(1), [0; 16]);
+    let packet = first_contact(0x01, 0, &address(1), [0; 16]);
     assert_eq!(packet.len(), MIN_FIRST_CONTACT_LEN);
     let mut out = [0u8; 64];
 
     let len = answer_unknown_version(&packet, &key, SPOKEN, &mut out).unwrap();
 
-    let mut expected = vec![0x00, 0x01, 0x01];
+    let mut expected = vec![0x00, 0x01, 0x02];
     expected.extend_from_slice(&carried_mac1(&packet).unwrap());
     assert_eq!(&out[..len], expected.as_slice());
 }
@@ -158,7 +162,7 @@ fn an_unknown_version_with_a_valid_mac1_is_answered() {
 #[test]
 fn an_unknown_version_with_an_invalid_mac1_is_not_answered() {
     let key = Mac1Key::for_address(&address(1));
-    let packet = first_contact(0x02, 10, &address(2), [0; 16]);
+    let packet = first_contact(0x01, 10, &address(2), [0; 16]);
     assert_eq!(
         answer_unknown_version(&packet, &key, SPOKEN, &mut [0u8; 64]),
         None
@@ -171,8 +175,8 @@ fn an_unknown_version_with_an_invalid_mac1_is_not_answered() {
 fn nothing_else_is_answered() {
     let key = Mac1Key::for_address(&address(1));
     let mut out = [0u8; 64];
-    let known = first_contact(0x01, 10, &address(1), [0; 16]);
-    let mut reserved = first_contact(0x02, 10, &address(1), [0; 16]);
+    let known = first_contact(0x02, 10, &address(1), [0; 16]);
+    let mut reserved = first_contact(0x01, 10, &address(1), [0; 16]);
     reserved[0] = 0xFF;
 
     assert_eq!(answer_unknown_version(&known, &key, SPOKEN, &mut out), None);
@@ -182,7 +186,7 @@ fn nothing_else_is_answered() {
     );
     assert_eq!(answer_unknown_version(&[], &key, SPOKEN, &mut out), None);
     for len in 1..MIN_FIRST_CONTACT_LEN {
-        let short = vec![0x02; len];
+        let short = vec![0x01; len];
         assert_eq!(answer_unknown_version(&short, &key, SPOKEN, &mut out), None);
     }
 }
@@ -321,7 +325,7 @@ fn a_matching_answer_ends_the_attempt_with_a_named_error() {
 
     assert_eq!(index, 1);
     assert_eq!(error.attempted, v2);
-    assert_eq!(error.peer_versions(), &[Version::V1]);
+    assert_eq!(error.peer_versions(), &[Version::new(1).unwrap()]);
     assert_eq!(
         error.to_string(),
         "peer does not speak version 2; it speaks 1"
@@ -343,8 +347,8 @@ fn an_answer_matching_no_attempt_is_ignored() {
 #[test]
 fn an_answer_listing_the_attempted_version_is_ignored() {
     let pending = [PendingFirstContact {
-        version: Version::V1,
+        version: Version::V2,
         mac1: [5; 16],
     }];
-    assert_eq!(match_answer(&answer(&[1, 3], [5; 16]), &pending), None);
+    assert_eq!(match_answer(&answer(&[2, 3], [5; 16]), &pending), None);
 }

@@ -92,7 +92,6 @@ pub(crate) enum Ev {
     Observed(Link, SocketAddr),
     RelayUnavailable(RelayError),
     RelayAvailable,
-    Payload,
     PathChanged(PeerId, PathKind),
     Frame {
         peer: PeerId,
@@ -148,7 +147,6 @@ fn own(event: Event<'_>) -> (Ev, bool) {
         Event::ObservedAddress { link, address } => Ev::Observed(link, address),
         Event::RelayUnavailable { error } => Ev::RelayUnavailable(error),
         Event::RelayAvailable => Ev::RelayAvailable,
-        Event::Payload { .. } => Ev::Payload,
         Event::PathChanged { peer, path, .. } => Ev::PathChanged(peer, path),
     };
     (event, opens)

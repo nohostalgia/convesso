@@ -1,5 +1,5 @@
 //! The cookie, mac2, cookie-reply and state scenarios of protection under
-//! load (`PROTOCOL.md §4`), against `vectors/dos-v1.json`, which an
+//! load (`PROTOCOL.md §4`), against `vectors/dos-v2.json`, which an
 //! implementation independent of the RustCrypto crates computed.
 
 #![allow(
@@ -19,7 +19,7 @@ use super::*;
 use crate::storage::FixedTable;
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../../vectors/dos-v1.json")).unwrap()
+    serde_json::from_str(include_str!("../../vectors/dos-v2.json")).unwrap()
 }
 
 fn hex(value: &Value) -> Vec<u8> {
@@ -174,7 +174,7 @@ fn only_66_byte_cookie_replies_parse() {
         let mut bytes = packet.to_vec();
         bytes.resize(len, 0);
         if len >= 2 {
-            bytes[..2].copy_from_slice(&[0x01, 0x03]);
+            bytes[..2].copy_from_slice(&[0x02, 0x03]);
         }
         assert!(parse_cookie_reply(&bytes).is_err(), "length {len}");
     }
@@ -185,7 +185,7 @@ fn only_66_byte_cookie_replies_parse() {
         Err(MessageError::WrongType)
     );
     let mut wrong_version = packet;
-    wrong_version[0] = 0x02;
+    wrong_version[0] = 0x01;
     assert_eq!(
         parse_cookie_reply(&wrong_version),
         Err(MessageError::WrongVersion)

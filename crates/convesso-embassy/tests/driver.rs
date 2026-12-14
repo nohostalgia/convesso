@@ -180,7 +180,6 @@ async fn open(node: TestNode, name: &[u8], events: usize) -> (TestContext, TestE
             #[cfg(feature = "stream")]
             max_message: None,
             passive_keepalive: false,
-            early_data: false,
         },
     )
     .await
@@ -783,10 +782,10 @@ async fn the_embedded_driver_moves_too() {
 
 // --- the core's session controls -------------------------------------------------------
 
-/// Opens `early` on `node`, carrying early data.
-async fn open_early(node: TestNode) -> (TestContext, TestEvents) {
+/// Opens `plain` on `node`, with every option left out.
+async fn open_plain(node: TestNode) -> (TestContext, TestEvents) {
     node.context(
-        b"early",
+        b"plain",
         ContextOptions {
             access: convesso_embassy::Access::Everyone,
             events: leak(vec![0u8; 8192]).as_mut_slice(),
@@ -796,7 +795,6 @@ async fn open_early(node: TestNode) -> (TestContext, TestEvents) {
             #[cfg(feature = "stream")]
             max_message: None,
             passive_keepalive: false,
-            early_data: true,
         },
     )
     .await
@@ -871,35 +869,34 @@ async fn the_controls_return_the_cores_errors() {
     .await;
 }
 
-/// Scenario: early data between two embedded nodes: the first datagram
-/// arrives as an early datagram, before the connection, and the next one as
-/// a datagram.
+/// Scenario: no early data between two embedded nodes: the first datagram
+/// waits for the session, and arrives as a datagram after the connection,
+/// then the next one.
 #[tokio::test(flavor = "current_thread")]
-async fn early_data_between_two_nodes() {
+async fn no_early_data_between_two_nodes() {
     local(async {
         let (net, relay) = world();
         let (a, _a_events) = node(&net, 1, &[ip("10.0.0.1")], 7500, &relay, 8192).await;
         let (b, _b_events) = node(&net, 2, &[ip("10.0.1.1")], 7500, &relay, 8192).await;
-        let (a_early, _a_early_events) = open_early(a.node).await;
-        let (_b_early, mut b_early_events) = open_early(b.node).await;
+        let (a_plain, _a_plain_events) = open_plain(a.node).await;
+        let (_b_plain, mut b_plain_events) = open_plain(b.node).await;
         let b_address = b.address().await;
         a.set_hint(b_address.peer_id(), SocketAddr::new(ip("10.0.1.1"), 7500))
             .await
             .unwrap();
-        a_early.send(&b_address, b"early").await.unwrap();
-        a_early.send(&b_address, b"then").await.unwrap();
+        a_plain.send(&b_address, b"first").await.unwrap();
+        a_plain.send(&b_address, b"then").await.unwrap();
         let seen = timeout(Duration::from_secs(5), async {
             let mut seen = Vec::new();
             let mut buf = [0u8; 1500];
             loop {
-                match b_early_events.next(&mut buf).await {
-                    Some(ContextEvent::EarlyDatagram { data, .. }) => {
-                        seen.push(("early", data.to_vec()));
-                    }
+                match b_plain_events.next(&mut buf).await {
                     Some(ContextEvent::Connected { .. }) => seen.push(("connected", Vec::new())),
                     Some(ContextEvent::Datagram { data, .. }) => {
                         seen.push(("datagram", data.to_vec()));
-                        return seen;
+                        if data == b"then" {
+                            return seen;
+                        }
                     }
                     _ => {}
                 }
@@ -907,8 +904,14 @@ async fn early_data_between_two_nodes() {
         })
         .await
         .expect("both datagrams");
-        assert_eq!(seen[0], ("early", b"early".to_vec()), "{seen:?}");
-        assert_eq!(seen.last().unwrap(), &("datagram", b"then".to_vec()));
+        assert_eq!(
+            seen,
+            [
+                ("connected", Vec::new()),
+                ("datagram", b"first".to_vec()),
+                ("datagram", b"then".to_vec()),
+            ]
+        );
     })
     .await;
 }
@@ -955,8 +958,7 @@ async fn contexts_opened<T: convesso_core::storage::Config + 'static>(
                     #[cfg(feature = "stream")]
                     max_message: None,
                     passive_keepalive: false,
-                    early_data: false,
-                },
+                        },
             )
             .await;
         opened.push(result.is_ok());

@@ -281,7 +281,7 @@ fn a_register_for_another_key_is_refused() {
     .unwrap();
     let now = world.instant();
     let from = crate::Dest::Udp(world.clients[0].nat);
-    world.relay.frame(a, &bytes[..len], false, from, now);
+    world.relay.frame(a, &bytes[..len], from, now);
     assert_eq!(world.relay.clients[a.as_bytes()].address, None);
 }
 
@@ -397,8 +397,8 @@ fn a_recipient_is_shielded_from_a_handshake_flood() {
             .iter()
             .filter(|(to, _)| *to == world.clients[1].nat)
             .count();
-    let mut first = vec![0x01, 0x01];
-    first.extend_from_slice(&[0x44; 132]);
+    let mut first = vec![0x02, 0x01];
+    first.extend_from_slice(&[0x44; 152]);
     for _ in 0..30 {
         forward_raw(&mut world, 0, b, &first);
     }
@@ -608,7 +608,7 @@ fn a_question_about_the_observed_address_is_answered() {
     world.relay.reported = false;
     world
         .relay
-        .frame(a, &bytes[..len], false, from, world.instant());
+        .frame(a, &bytes[..len], from, world.instant());
     world.relay_actions();
     world.run_for(500);
     assert_eq!(observed(&world), before + 1);

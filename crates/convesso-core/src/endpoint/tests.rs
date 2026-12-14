@@ -87,7 +87,6 @@ enum Ev {
     Datagram(Vec<u8>, Vec<u8>, bool),
     Closed(Vec<u8>, u16, bool),
     ReopenFailed(Vec<u8>, DialError),
-    Payload(Vec<u8>, Vec<u8>),
     /// A datagram that arrived through the relay.
     Relayed(Vec<u8>, Vec<u8>, bool),
     NotAtRelay(PeerId),
@@ -125,9 +124,6 @@ fn own(event: Event<'_>) -> Ev {
         } => Ev::Closed(context.as_bytes().to_vec(), code, by_peer),
         Event::ReopenFailed { context, error, .. } => {
             Ev::ReopenFailed(context.as_bytes().to_vec(), error)
-        }
-        Event::Payload { context, data, .. } => {
-            Ev::Payload(context.as_bytes().to_vec(), data.to_vec())
         }
         Event::PeerNotAtRelay { peer } => Ev::NotAtRelay(peer),
         Event::ObservedAddress { link, address } => Ev::Observed(link, address),
@@ -181,7 +177,7 @@ impl Node {
     fn first_contacts_sent(&self) -> usize {
         self.sent
             .iter()
-            .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+            .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
             .count()
     }
 }
@@ -2256,8 +2252,7 @@ fn the_relay_context_and_a_duplicate_are_refused() {
         endpoint.set_context_settings(
             crate::relay::CONTEXT,
             Settings {
-                early_data: true,
-                ..Settings::default()
+                passive_keepalive: true,
             }
         ),
         Err(ResponderError::RelayContext)
@@ -2359,7 +2354,7 @@ fn fifty_contexts_on_the_server_profile() {
             matches!(
                 output,
                 Output::Transmit {
-                    len: RESPONSE_LEN,
+                    len: crate::handshake::RESPONSE_LEN,
                     ..
                 }
             ),
@@ -3021,7 +3016,7 @@ fn a_response_to_an_attempt_no_longer_kept_is_ignored() {
         .a
         .sent
         .iter()
-        .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+        .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
         .cloned()
         .collect();
     assert_eq!(attempts.len(), 5);
@@ -3628,10 +3623,6 @@ impl<C: Config> Waiting<C> {
         }
     }
 
-    fn relay_session(&mut self) -> &mut SessionOf<C> {
-        self.endpoint.sessions.get_mut(&Self::relay_key()).unwrap()
-    }
-
     fn relay_key() -> Key {
         (
             identity(4).peer_id(),
@@ -3673,7 +3664,7 @@ fn queued(frame: &[u8]) -> Queued {
     assert_eq!(frame[0], crate::relay::frame_type::FORWARD);
     let peer: [u8; 32] = frame[2..34].try_into().unwrap();
     match frame[34..36] {
-        [0x01, 0x01 | 0x05] => Queued::Attempt(peer, frame[40..72].try_into().unwrap()),
+        [0x02, 0x01] => Queued::Attempt(peer, frame[40..72].try_into().unwrap()),
         _ => Queued::Other(peer),
     }
 }
@@ -3682,38 +3673,32 @@ fn kinds(frames: &[Vec<u8>]) -> Vec<Queued> {
     frames.iter().map(|frame| queued(frame)).collect()
 }
 
-/// Scenario: the queue keeps the carried attempt and the newest. A dial to B
+/// Scenario: a dial's newer attempt replaces its earlier ones. A dial to B
 /// makes its attempts at 0, 1 and 3 s while the relay session has no keys:
-/// the attempt the relay session carries stays at the head, every first
-/// contact of the relay session carrying it, and only the newest of the
-/// others is behind it.
+/// the queue holds only the newest, in the place of the one before.
 #[test]
-fn the_queue_keeps_the_carried_attempt_and_the_newest() {
+fn a_dials_newer_attempt_replaces_its_earlier_ones() {
     let mut a: Waiting<Mcu> = Waiting::new(&[b"session"]);
     let b = *identity(2).peer_id().as_bytes();
     a.send(2, b"session", 0);
-    let first = a.queued();
-    assert!(a.relay_session().carried, "the wake carries it");
-    assert!(matches!(kinds(&first)[..], [Queued::Attempt(peer, _)] if peer == b));
+    let first = kinds(&a.queued());
+    assert!(matches!(first[..], [Queued::Attempt(peer, _)] if peer == b));
 
-    let mut seen = vec![kinds(&first)[0]];
+    let mut seen = vec![first[0]];
     for now in [1000, 3000] {
         a.poll(now);
-        let frames = a.queued();
-        assert!(a.relay_session().carried);
-        assert_eq!(frames[0], first[0], "the carried head stays, at {now} ms");
-        let kinds = kinds(&frames);
-        assert_eq!(kinds.len(), 2, "{kinds:?} at {now} ms");
-        assert!(matches!(kinds[1], Queued::Attempt(peer, _) if peer == b));
-        assert!(!seen.contains(&kinds[1]), "a new attempt at {now} ms");
-        seen.push(kinds[1]);
+        let kinds = kinds(&a.queued());
+        assert_eq!(kinds.len(), 1, "{kinds:?} at {now} ms");
+        assert!(matches!(kinds[0], Queued::Attempt(peer, _) if peer == b));
+        assert!(!seen.contains(&kinds[0]), "a new attempt at {now} ms");
+        seen.push(kinds[0]);
     }
 }
 
-/// Scenario: datagrams and other dials' attempts stay in the queue. Behind
-/// the carried head: a dial to C, a dial to B in another context, and a
-/// datagram for C. Each dial's new attempt takes its earlier one's place;
-/// the datagram, and the order, stay.
+/// Scenario: datagrams and other dials' attempts stay in the queue. A dial to
+/// B, a dial to C, a dial to B in another context, and a datagram for C. Each
+/// dial's new attempt takes its earlier one's place; the datagram, and the
+/// order, stay.
 #[test]
 fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     use crate::storage::Server;
@@ -3729,12 +3714,12 @@ fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     // A datagram for C, as a session with keys through the relay queues it.
     let mut datagram = vec![crate::relay::frame_type::FORWARD, 0x01];
     datagram.extend_from_slice(&c);
-    datagram.extend_from_slice(&[0x01, 0x04, 0, 0, 0, 0]);
+    datagram.extend_from_slice(&[0x02, 0x04, 0, 0, 0, 0]);
     datagram.extend_from_slice(&[0; 40]);
     a.queue_relay_frame(&datagram);
     let before = kinds(&a.queued());
     let [
-        head @ Queued::Attempt(..),
+        to_b @ Queued::Attempt(..),
         to_c @ Queued::Attempt(..),
         other @ Queued::Attempt(..),
         Queued::Other(_),
@@ -3746,26 +3731,11 @@ fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     a.poll(1000);
     let frames = a.queued();
     let after = kinds(&frames);
-    assert_eq!(after.len(), 5, "{after:?}");
-    assert_eq!(after[0], head, "the carried head stays");
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert!(matches!(after[0], Queued::Attempt(peer, _) if peer == b) && after[0] != to_b);
     assert!(matches!(after[1], Queued::Attempt(peer, _) if peer == c) && after[1] != to_c);
     assert!(matches!(after[2], Queued::Attempt(peer, _) if peer == b) && after[2] != other);
     assert_eq!(frames[3], datagram, "the datagram stays, in its place");
-    assert!(matches!(after[4], Queued::Attempt(peer, _) if peer == b) && after[4] != head);
-}
-
-/// With no carried head, the newest attempt takes the earliest one's place,
-/// the head included.
-#[test]
-fn with_no_carried_head_the_newest_takes_the_heads_place() {
-    let mut a: Waiting<Mcu> = Waiting::new(&[b"session"]);
-    a.send(2, b"session", 0);
-    let first = kinds(&a.queued());
-    a.relay_session().carried = false;
-    a.poll(1000);
-    let after = kinds(&a.queued());
-    assert_eq!(after.len(), 1, "{after:?}");
-    assert!(matches!(after[0], Queued::Attempt(..)) && after[0] != first[0]);
 }
 
 // --- peers met and gone -------------------------------------------------------------
@@ -4186,42 +4156,41 @@ fn a_send_at_a_known_source_dials_there() {
 
 // --- context settings ------------------------------------------------------------------
 
-/// Settings given before a context is served, or after, make it accept a
-/// payload alike; the default takes it back; and a table full of settings
-/// refuses one more context.
+/// Settings given before a context is served, or after, hold alike; the
+/// default takes them back; and a table full of settings refuses one more
+/// context.
 #[test]
 fn context_settings_apply_whenever_given() {
-    let early = Settings {
-        early_data: true,
-        ..Settings::default()
+    let on = Settings {
+        passive_keepalive: true,
     };
     let mut endpoint: Endpoint<Mcu> = Endpoint::new(identity(0), &[]).unwrap();
     let name = |c: &[u8]| Context::new(c).unwrap();
 
-    endpoint.set_context_settings(b"before", early).unwrap();
+    endpoint.set_context_settings(b"before", on).unwrap();
     endpoint.serve(b"before", Access::Policy).unwrap();
-    assert!(endpoint.responder.accepts_payload(&name(b"before")));
+    assert_eq!(endpoint.settings_of(&name(b"before")), on);
 
     endpoint.serve(b"after", Access::Policy).unwrap();
-    assert!(!endpoint.responder.accepts_payload(&name(b"after")));
-    endpoint.set_context_settings(b"after", early).unwrap();
-    assert!(endpoint.responder.accepts_payload(&name(b"after")));
+    assert_eq!(endpoint.settings_of(&name(b"after")), Settings::default());
+    endpoint.set_context_settings(b"after", on).unwrap();
+    assert_eq!(endpoint.settings_of(&name(b"after")), on);
     endpoint
         .set_context_settings(b"after", Settings::default())
         .unwrap();
-    assert!(!endpoint.responder.accepts_payload(&name(b"after")));
+    assert_eq!(endpoint.settings_of(&name(b"after")), Settings::default());
 
     // A dial-only context keeps its settings too; the profile holds four.
-    endpoint.set_context_settings(b"dial-a", early).unwrap();
-    endpoint.set_context_settings(b"dial-b", early).unwrap();
-    endpoint.set_context_settings(b"dial-c", early).unwrap();
+    endpoint.set_context_settings(b"dial-a", on).unwrap();
+    endpoint.set_context_settings(b"dial-b", on).unwrap();
+    endpoint.set_context_settings(b"dial-c", on).unwrap();
     assert_eq!(
-        endpoint.set_context_settings(b"dial-d", early),
+        endpoint.set_context_settings(b"dial-d", on),
         Err(ResponderError::TooManyContexts { capacity: 4 })
     );
     // Closing a context frees its settings.
     endpoint.close_context(b"before", 1).unwrap();
-    endpoint.set_context_settings(b"dial-d", early).unwrap();
+    endpoint.set_context_settings(b"dial-d", on).unwrap();
 }
 
 /// How many keepalives (35-byte transport packets) `node` sends at `now`.
@@ -4294,45 +4263,23 @@ fn an_override_lasts_for_its_session_only() {
     assert_eq!(net.b.sent.len(), sent + 1, "the default again");
 }
 
-// --- early data ------------------------------------------------------------------------
+// --- no early data -----------------------------------------------------------------------
 
-fn early_data(net: &mut Net) {
-    let early = Settings {
-        early_data: true,
-        ..Settings::default()
-    };
-    for node in [&mut net.a, &mut net.b] {
-        node.endpoint
-            .set_context_settings(b"session", early)
-            .unwrap();
-    }
-}
-
-fn payloads(node: &Node) -> Vec<Vec<u8>> {
-    node.events
-        .iter()
-        .filter_map(|e| match e {
-            Ev::Payload(_, data) => Some(data.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Scenario: early data reaches the peer in the first contact, before the
-/// connection, and is not sent again under the keys.
+/// Scenario: a first contact carries nothing but the handshake. The first
+/// datagram to a peer waits in the queue, and arrives once, under the keys,
+/// after the connection.
 #[test]
-fn early_data_reaches_the_peer_in_the_first_contact() {
+fn the_first_datagram_leaves_under_the_keys() {
     let mut net = Net::new();
-    early_data(&mut net);
     net.a_sends(b"hello").unwrap();
-    assert_eq!(net.a.sent[0][..2], [0x01, 0x05]);
-    assert_eq!(payloads(&net.b), vec![b"hello".to_vec()]);
-    assert!(net.b_datagrams().is_empty(), "not sent again");
-    let payload = net
+    assert_eq!(net.a.sent[0][..2], [0x02, 0x01]);
+    assert_eq!(net.a.sent[0].len(), crate::handshake::FIRST_CONTACT_LEN);
+    assert_eq!(net.b_datagrams(), vec![b"hello".to_vec()]);
+    let datagram = net
         .b
         .events
         .iter()
-        .position(|e| matches!(e, Ev::Payload(..)))
+        .position(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"hello"))
         .unwrap();
     let connected = net
         .b
@@ -4340,66 +4287,7 @@ fn early_data_reaches_the_peer_in_the_first_contact() {
         .iter()
         .position(|e| matches!(e, Ev::Connected(_) | Ev::Datagram(_, _, true)))
         .unwrap();
-    assert!(payload < connected, "{:?}", net.b.events);
-    // The next datagram goes under the keys.
-    net.a_sends(b"next").unwrap();
-    assert_eq!(net.b_datagrams(), vec![b"next".to_vec()]);
-}
-
-/// Scenario: without the declaration, no payload is sent.
-#[test]
-fn without_early_data_no_payload_is_sent() {
-    let mut net = Net::new();
-    net.a_sends(b"hello").unwrap();
-    assert_eq!(net.a.sent[0][..2], [0x01, 0x01]);
-    assert!(payloads(&net.b).is_empty());
-    assert_eq!(net.b_datagrams(), vec![b"hello".to_vec()]);
-}
-
-/// Scenario: a datagram too large for a first contact waits for the keys.
-#[test]
-fn a_datagram_too_large_for_a_first_contact_waits() {
-    let mut net = Net::new();
-    early_data(&mut net);
-    // A 1,000-byte path: 900 bytes fit a transport packet, not a first contact.
-    let large = vec![7u8; 900];
-    let address = net.b.address();
-    let mut out = [0u8; 2048];
-    let Ok(Output::Transmit { len, .. }) = net.a.endpoint.send(
-        Target::Address(&address),
-        b"session",
-        &large,
-        1_000,
-        net.t(),
-        &mut net.a.policy,
-        &mut net.a.entropy,
-        &mut out,
-    ) else {
-        panic!("a first contact");
-    };
-    assert_eq!(out[..2], [0x01, 0x01]);
-    net.settle_with(VecDeque::from([(true, out[..len].to_vec())]));
-    assert!(payloads(&net.b).is_empty());
-    assert_eq!(net.b_datagrams(), vec![large]);
-}
-
-/// A dial whose first five attempts are all admitted hands the payload over at
-/// most once per attempt, and the datagram is never sent again.
-#[test]
-fn early_data_arrives_at_most_once_per_attempt() {
-    let mut net = Net::new();
-    early_data(&mut net);
-    net.drop_to_a = true;
-    net.a_sends(b"hello").unwrap();
-    net.at(1);
-    net.at(3);
-    net.at(5);
-    net.drop_to_a = false;
-    net.at(7);
-    let delivered = payloads(&net.b).len();
-    assert!((1..=5).contains(&delivered), "{delivered}");
-    assert!(net.b_datagrams().is_empty());
-    assert!(net.a.events.iter().any(|e| matches!(e, Ev::Connected(_))));
+    assert!(connected <= datagram, "{:?}", net.b.events);
 }
 
 #[cfg(feature = "ed25519-seed")]
@@ -4946,14 +4834,13 @@ fn an_opening_turned_into_a_renewal_in_transit_is_silent() {
 
 // --- freshness, end to end --------------------------------------------------------------
 
-/// Scenario: a stale initiator's datagram is not lost. A sends early data
-/// under an ordered epoch; A restarts with a lower epoch and sends again
-/// while B remembers the newer one. B answers `00 01 00` and hands nothing
-/// over unconfirmed; the datagram arrives once, under the session's keys.
+/// Scenario: a stale initiator's datagram is not lost. A sends under an
+/// ordered epoch; A restarts with a lower epoch and sends again while B
+/// remembers the newer one. B's pending handshake is stale until A confirms
+/// it; the datagram arrives once, under the session's keys.
 #[test]
 fn a_stale_initiators_datagram_is_not_lost() {
     let mut net = Net::new();
-    early_data(&mut net);
     net.a
         .endpoint
         .identity()
@@ -4961,11 +4848,7 @@ fn a_stale_initiators_datagram_is_not_lost() {
         .set_boot_epoch(2_000)
         .unwrap();
     net.a_sends(b"first").unwrap();
-    assert!(
-        net.b
-            .events
-            .contains(&Ev::Payload(b"session".to_vec(), b"first".to_vec()))
-    );
+    assert!(net.b_datagrams().contains(&b"first".to_vec()));
     // A restarts, its epoch set back, while B's session is gone.
     net.at(400);
     let source = net.a.source;
@@ -4980,17 +4863,7 @@ fn a_stale_initiators_datagram_is_not_lost() {
         .unwrap()
         .set_boot_epoch(1_000)
         .unwrap();
-    early_data(&mut net);
-    let payloads = |net: &Net| {
-        net.b
-            .events
-            .iter()
-            .filter(|e| matches!(e, Ev::Payload(..)))
-            .count()
-    };
-    let before = payloads(&net);
     net.a_sends(b"second").unwrap();
-    assert_eq!(payloads(&net), before, "no unconfirmed hand-over");
     let delivered = net
         .b
         .events

@@ -1,7 +1,7 @@
 //! Transport packets (`PROTOCOL.md §5`).
 //!
 //! ```text
-//! 0x01 | 0x04 | receiver index (8, LE) | counter (8, LE) | AEAD( inner type (1) | data ) | tag (16)
+//! 0x02 | 0x04 | receiver index (8, LE) | counter (8, LE) | AEAD( inner type (1) | data ) | tag (16)
 //! ```
 //!
 //! Datagrams arrive late, lost or twice, so the counter travels with each
@@ -18,6 +18,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 
 use crate::handshake::messages::{MessageError, index_at};
 use crate::handshake::{INDEX_LEN, Index};
+use crate::wire::VERSION_BYTE;
 
 /// Byte 1 of a transport packet.
 pub const TYPE_TRANSPORT: u8 = 0x04;
@@ -29,12 +30,12 @@ pub const TYPE_UNKNOWN_INDEX: u8 = 0x07;
 pub const UNKNOWN_INDEX_LEN: usize = 2 + INDEX_LEN;
 
 /// The unknown-index signal answering a transport packet whose receiver index
-/// was `index`: `0x01 | 0x07 | index (8, LE)`, smaller than any packet it
+/// was `index`: `0x02 | 0x07 | index (8, LE)`, smaller than any packet it
 /// answers.
 #[must_use]
 pub fn write_unknown_index(index: Index) -> [u8; UNKNOWN_INDEX_LEN] {
     let mut packet = [0u8; UNKNOWN_INDEX_LEN];
-    packet[0] = 0x01;
+    packet[0] = VERSION_BYTE;
     packet[1] = TYPE_UNKNOWN_INDEX;
     packet[2..].copy_from_slice(&index.to_le_bytes());
     packet
@@ -44,17 +45,17 @@ pub fn write_unknown_index(index: Index) -> [u8; UNKNOWN_INDEX_LEN] {
 ///
 /// # Errors
 ///
-/// [`MessageError`] when it is not exactly a version 1 unknown-index signal.
+/// [`MessageError`] when it is not exactly a version 2 unknown-index signal.
 pub fn parse_unknown_index(packet: &[u8]) -> Result<Index, MessageError> {
     match packet {
-        [0x01, TYPE_UNKNOWN_INDEX, ..] if packet.len() == UNKNOWN_INDEX_LEN => {}
-        [0x01, TYPE_UNKNOWN_INDEX, ..] => {
+        [VERSION_BYTE, TYPE_UNKNOWN_INDEX, ..] if packet.len() == UNKNOWN_INDEX_LEN => {}
+        [VERSION_BYTE, TYPE_UNKNOWN_INDEX, ..] => {
             return Err(MessageError::WrongLength {
                 expected: UNKNOWN_INDEX_LEN,
                 actual: packet.len(),
             });
         }
-        [0x01, ..] => return Err(MessageError::WrongType),
+        [VERSION_BYTE, ..] => return Err(MessageError::WrongType),
         _ => return Err(MessageError::WrongVersion),
     }
     index_at(packet, 2).ok_or(MessageError::WrongLength {
@@ -106,7 +107,7 @@ pub mod inner {
 /// Why a transport packet could not be sealed or opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
-    /// Not a version 1 transport packet of at least [`OVERHEAD`] bytes.
+    /// Not a version 2 transport packet of at least [`OVERHEAD`] bytes.
     Malformed(MessageError),
     /// It did not authenticate under the key.
     Decrypt,
@@ -132,18 +133,18 @@ pub struct Header {
 ///
 /// # Errors
 ///
-/// [`MessageError`] when it is not a version 1 transport packet of at least
+/// [`MessageError`] when it is not a version 2 transport packet of at least
 /// [`OVERHEAD`] bytes.
 pub fn parse_header(packet: &[u8]) -> Result<Header, MessageError> {
     match packet {
-        [0x01, TYPE_TRANSPORT, ..] if packet.len() >= OVERHEAD => {}
-        [0x01, TYPE_TRANSPORT, ..] => {
+        [VERSION_BYTE, TYPE_TRANSPORT, ..] if packet.len() >= OVERHEAD => {}
+        [VERSION_BYTE, TYPE_TRANSPORT, ..] => {
             return Err(MessageError::WrongLength {
                 expected: OVERHEAD,
                 actual: packet.len(),
             });
         }
-        [0x01, ..] => return Err(MessageError::WrongType),
+        [VERSION_BYTE, ..] => return Err(MessageError::WrongType),
         _ => return Err(MessageError::WrongVersion),
     }
     let short = MessageError::WrongLength {
@@ -215,7 +216,7 @@ pub fn seal_in_place(
         .get_mut(..len)
         .ok_or(TransportError::BufferTooSmall { needed: len })?;
     let mut fields = [0u8; HEADER_LEN];
-    fields[0] = 0x01;
+    fields[0] = VERSION_BYTE;
     fields[1] = TYPE_TRANSPORT;
     fields[2..COUNTER_AT].copy_from_slice(&receiver_index.to_le_bytes());
     fields[COUNTER_AT..].copy_from_slice(&counter.to_le_bytes());

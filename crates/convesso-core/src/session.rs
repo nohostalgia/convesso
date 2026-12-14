@@ -408,9 +408,6 @@ pub(crate) struct Session<W> {
     /// Whether this side answered the handshake that gave the current keys:
     /// admission was asked for it, and a change of access judges it again.
     pub(crate) accepted: bool,
-    /// Whether the dial in progress carries the head of the queue in its first
-    /// contacts (the relay context): established, the head was delivered.
-    pub(crate) carried: bool,
     /// The peer's candidates, and what it was told of ours
     /// (`PROTOCOL.md §7`). Forgotten with the keys.
     pub(crate) paths: PeerPaths,
@@ -441,7 +438,6 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         last_heard: None,
         connected: false,
         accepted: false,
-        carried: false,
         paths: PeerPaths::new(),
         binding: None,
         deadline: None,
