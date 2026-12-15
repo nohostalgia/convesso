@@ -222,7 +222,7 @@ fn drain(
 ) -> bool {
     loop {
         let mut out = vec![0u8; 1500];
-        match side.next(now, false, &mut out) {
+        match side.next(now, false, &mut || Ok(()), &mut out) {
             Next::Kem(request) => {
                 let input = side.kem_input(request.handle.op).map(<[u8]>::to_vec);
                 let mut frame = vec![0u8; 1500];
@@ -248,7 +248,7 @@ fn deliver(packet: &[u8], side: &mut Upgrade<Window<5>>) {
     let mut packet = packet.to_vec();
     let opened = transport::open(&side.classical.recv, &mut packet).unwrap();
     assert_eq!(
-        side.receive(opened.inner_type, opened.data, t(0)),
+        side.receive(opened.inner_type, opened.data, t(0), &mut || true),
         Received::Nothing
     );
 }
@@ -564,7 +564,7 @@ fn the_upgrade_state_is_bounded() {
     let whole = core::mem::size_of::<Upgrade<W>>();
     let slot = core::mem::size_of::<KemSlot>();
     assert!(slot <= EK_LEN + 16, "the slot: {slot} bytes");
-    assert!(whole - slot <= 1184, "the rest: {} bytes", whole - slot);
+    assert!(whole - slot <= 1200, "the rest: {} bytes", whole - slot);
     let in_flight = Mcu::SIZES.upgrades * core::mem::size_of::<Maybe<Upgrade<W>>>();
     assert!(in_flight <= 5 * 1024, "{in_flight} bytes in flight");
 }

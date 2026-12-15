@@ -577,6 +577,8 @@ pub struct Endpoint<C: Config> {
     settings: C::Contexts<Context, Settings>,
     /// The post-quantum upgrades in flight, by session (`PROTOCOL.md §3`).
     upgrades: C::Upgrades<Key, UpgradeOf<C>>,
+    /// The rate of the KEM operations the upgrades run (`PROTOCOL.md §4`).
+    kem_rates: crate::dos::KemRates<C::KemRates<PeerId, crate::dos::Bucket>>,
     /// The `pq_key_hash` of this node's static KEM key, which its driver
     /// keeps.
     pq_key: Maybe<[u8; 32]>,
@@ -626,6 +628,7 @@ impl<C: Config> Endpoint<C> {
         excluded: <C::Excluded<(IpAddr, u8), ()> as Table<(IpAddr, u8), ()>>::EMPTY,
         settings: <C::Contexts<Context, Settings> as Table<Context, Settings>>::EMPTY,
         upgrades: <C::Upgrades<Key, UpgradeOf<C>> as Table<Key, UpgradeOf<C>>>::EMPTY,
+        kem_rates: crate::dos::KemRates::EMPTY,
         pq_key: Maybe::None,
         link_ready: true,
         #[cfg(any(test, feature = "testing"))]
@@ -644,6 +647,7 @@ impl<C: Config> Endpoint<C> {
         self.responder.reserve(sizes);
         self.dials.reserve(sizes.dials);
         self.upgrades.reserve(sizes.upgrades);
+        self.kem_rates.reserve(sizes.kem_rates);
         self.fans.reserve(sizes.dials);
         self.sessions.reserve(sizes.sessions);
         self.queues.reserve(sizes.queues);
@@ -1366,7 +1370,9 @@ impl<C: Config> Endpoint<C> {
             return None;
         };
         let responder = upgrade.is_responder();
-        match upgrade.next(now, busy, out) {
+        let peer = upgrade.peer;
+        let rates = &mut self.kem_rates;
+        match upgrade.next(now, busy, &mut || rates.take::<C>(peer, now), out) {
             Next::Kem(request) => Some(Poll::Kem(request)),
             Next::Send(len) => Some(Poll::Transmit { to, len }),
             Next::Complete => self.complete_upgrade(key, now, out),
@@ -1620,9 +1626,14 @@ impl<C: Config> Endpoint<C> {
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return;
         };
+        let rates = &mut self.kem_rates;
+        // An object whose operation finds no token is dropped, as if lost
+        // (`PROTOCOL.md §4`).
+        let mut token = || rates.take::<C>(key.0, now).is_ok();
         match (inner_type, data) {
             (inner::UPGRADE_OBJECT | inner::UPGRADE_STATE, data) => {
-                if let Received::Failed(error) = upgrade.receive(inner_type, data, now) {
+                if let Received::Failed(error) = upgrade.receive(inner_type, data, now, &mut token)
+                {
                     upgrade.fail(error, true);
                 }
             }
@@ -3224,6 +3235,10 @@ impl<C: Config> Endpoint<C> {
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return Output::Nothing;
         };
+        // An encapsulation to a key the driver does not hold ran no KEM.
+        if matches!(result, KemResult::NotHeld) && upgrade.awaits(handle.op) {
+            self.kem_rates.refund::<C>(key.0);
+        }
         let output = match upgrade.kem_done(handle.op, result, frame) {
             Ok(Some(len)) => Output::Transmit { to, len },
             Ok(None) => Output::Nothing,

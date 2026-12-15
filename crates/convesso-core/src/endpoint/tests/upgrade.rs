@@ -1602,3 +1602,193 @@ fn a_dormant_session_reopens_with_the_whole_upgrade() {
     assert_eq!(pair.b.datagrams(), [b"one".to_vec(), b"two".to_vec()]);
     assert!(resumption(&pair, true).is_some());
 }
+
+// --- the rate of upgrades ---------------------------------------------------
+
+/// Scenario: a peer's retransmissions draw on its bucket. A's ephemeral key
+/// reaches B twenty more times at once, as a peer asking again and again
+/// for the same ciphertext: B rebuilds it only while A's bucket holds
+/// tokens, 8 operations in all, and drops the other copies with no answer.
+#[test]
+fn a_peers_retransmissions_draw_on_its_bucket() {
+    let mut pair = authenticated();
+    let mut copied = false;
+    let mut ciphertexts = 0;
+    pair.a_sends(b"hello", &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        match object(sender, receiver, &packet) {
+            Some((kind::EPHEMERAL_KEY, bytes)) if !copied => {
+                copied = true;
+                // Each copy sealed anew, as A sends one again.
+                let mut data = vec![kind::EPHEMERAL_KEY];
+                data.extend_from_slice(&bytes);
+                let mut copies = vec![packet];
+                for _ in 0..20 {
+                    copies.push(sender.forge(receiver, inner::UPGRADE_OBJECT, &data));
+                }
+                return copies;
+            }
+            Some((kind::TO_EPHEMERAL, _)) => ciphertexts += 1,
+            _ => {}
+        }
+        vec![packet]
+    });
+    assert!(copied);
+    assert_eq!(pair.b.kem.operations, 8, "A's burst on B");
+    assert_eq!(ciphertexts, 8, "one for each token, none for the rest");
+    assert!(pair.b.endpoint.kem_rates.refused > 0);
+}
+
+crate::profile! {
+    /// A board with room for eight peers at once.
+    Board: Mcu { sessions: 8, dials: 8, upgrades: 8, hints: 8, queues: 8 }
+}
+
+/// The peer that `to`, a direct address, names among `peers`.
+fn route(peers: &[super::Peer<Mcu>], to: To) -> usize {
+    match to {
+        To::Direct(key) => peers
+            .iter()
+            .position(|peer| key.as_direct() == Some(&peer.source[..]))
+            .unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Carries packets between `board` and `peers` at `now`, from `queue` on,
+/// until nothing moves: each packet with whether the board sent it, and
+/// which peer sent or receives it. Returns the renewals the board sent.
+fn settle_star(
+    board: &mut super::Peer<Board>,
+    peers: &mut [super::Peer<Mcu>],
+    mut queue: VecDeque<(bool, usize, Vec<u8>)>,
+    now: Instant,
+) -> usize {
+    let mut renewals = 0;
+    for _ in 0..100_000 {
+        loop {
+            let mut out = [0u8; 2048];
+            match poll_kem(
+                &mut board.endpoint,
+                now,
+                &mut board.policy,
+                &mut board.entropy,
+                &mut out,
+            ) {
+                Poll::Transmit { to, len } => {
+                    queue.push_back((true, route(peers, to), out[..len].to_vec()));
+                }
+                Poll::Event(event) => board.events.push(own(event)),
+                _ => break,
+            }
+        }
+        for (i, peer) in peers.iter_mut().enumerate() {
+            queue.extend(peer.drain(now).into_iter().map(|p| (false, i, p)));
+        }
+        let Some((from_board, i, packet)) = queue.pop_front() else {
+            return renewals;
+        };
+        if from_board {
+            if first_contact(&packet) == Some(crate::handshake::messages::TYPE_RENEWAL) {
+                renewals += 1;
+            }
+            if let Some(answer) = peers[i].take(&packet, board.source, now) {
+                queue.push_back((false, i, answer));
+            }
+        } else if let Some(answer) = board.take(&packet, peers[i].source, now) {
+            queue.push_back((true, i, answer));
+        }
+    }
+    panic!("the star never settled");
+}
+
+/// Scenario: ordinary upgrades are never limited. A board of the `Mcu`
+/// rates, with room for eight sessions, opens sessions with 8 peers at once,
+/// each side authenticating the other with the full static exchange (four
+/// operations each), and sends to each every 10 seconds for 10 minutes,
+/// renewing every 120 seconds: no operation ever waits for a token, and
+/// every datagram is delivered.
+#[cfg(feature = "ed25519-seed")]
+#[test]
+fn ordinary_upgrades_are_never_limited() {
+    let key = ToyKem::new([0; SEED_LEN]).key_hash();
+    let authenticating = |policy: &mut Policy| {
+        policy.pq = BoundPq::VerifyUpperLayer;
+        policy.decision = Decision::Accept {
+            psk: None,
+            pq: BoundPq::VerifyUpperLayer,
+        };
+    };
+    let board_source = [10, 0, 0, 1, 0, 1];
+    let mut board: super::Peer<Board> = super::Peer::new(seeded(1000), board_source, 100);
+    board.endpoint.set_pq_key(Some(key));
+    authenticating(&mut board.policy);
+    let board_id = board.endpoint.identity().unwrap().peer_id();
+    let mut peers: Vec<super::Peer<Mcu>> = (0..8u8)
+        .map(|i| {
+            let mut peer = super::Peer::new(
+                seeded(u32::from(i)),
+                [10, 0, 1, i, 0, 1],
+                200 + u64::from(i),
+            );
+            peer.endpoint.set_pq_key(Some(key));
+            authenticating(&mut peer.policy);
+            peer.endpoint
+                .set_hints(board_id, &[&board_source], Instant::from_millis(0))
+                .unwrap();
+            peer
+        })
+        .collect();
+    for peer in &peers {
+        let id = peer.endpoint.identity().unwrap().peer_id();
+        board
+            .endpoint
+            .set_hints(id, &[&peer.source], Instant::from_millis(0))
+            .unwrap();
+    }
+    let mut renewals = 0;
+    for second in (0..=600u64).step_by(10) {
+        let now = Instant::from_millis(second * 1000);
+        let mut queue = VecDeque::new();
+        for i in 0..peers.len() {
+            let address = peers[i].address();
+            let mut out = [0u8; 2048];
+            let output = board
+                .endpoint
+                .send(
+                    Target::Address(&address),
+                    b"session",
+                    format!("t{second}").as_bytes(),
+                    PATH,
+                    now,
+                    &mut board.policy,
+                    &mut board.entropy,
+                    &mut out,
+                )
+                .unwrap();
+            if let Output::Transmit { to, len } = output {
+                queue.push_back((true, route(&peers, to), out[..len].to_vec()));
+            }
+        }
+        renewals += settle_star(&mut board, &mut peers, queue, now);
+    }
+    assert_eq!(board.endpoint.kem_rates.refused, 0);
+    for peer in &peers {
+        assert_eq!(peer.endpoint.kem_rates.refused, 0);
+        let datagrams = peer
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, Ev::Datagram(..)))
+            .count();
+        assert_eq!(datagrams, 61);
+    }
+    assert!(renewals >= 8 * 4, "{renewals} renewals");
+    assert!(
+        !board
+            .events
+            .iter()
+            .any(|ev| matches!(ev, Ev::ReopenFailed(..))),
+        "{:?}",
+        board.events
+    );
+}

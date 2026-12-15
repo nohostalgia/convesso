@@ -593,6 +593,12 @@ impl Op {
         )
     }
 
+    /// Whether it is a KEM operation, which draws on the rate of upgrades
+    /// (`PROTOCOL.md §4`): all but writing this node's static key.
+    const fn costs(self) -> bool {
+        !matches!(self, Self::OwnKey)
+    }
+
     /// Whether its input waits in the upgrade's slot.
     const fn takes_input(self) -> bool {
         matches!(
@@ -642,6 +648,11 @@ impl KemSlot {
     }
 
     /// Frees the slot, erasing what it held.
+    /// Whether it holds no object.
+    const fn is_free(&self) -> bool {
+        self.op.is_none()
+    }
+
     fn release(&mut self) {
         if self.op.is_some() {
             self.bytes.zeroize();
@@ -785,6 +796,8 @@ pub(crate) struct Upgrade<W> {
     /// The operation whose input waits in the slot.
     waiting: Option<Op>,
     slot: KemSlot,
+    /// An operation of this side's own found no token: it waits until then.
+    throttled: Option<Instant>,
     pub(crate) deadline: Instant,
     /// The session keys, derived, until the first packet under them.
     pub(crate) derived: Option<KeyPair<W>>,
@@ -857,6 +870,7 @@ impl<W: ReplayWindow> Upgrade<W> {
             operation_due: start.deadline,
             waiting: None,
             slot: KemSlot::EMPTY,
+            throttled: None,
             deadline: start.deadline,
             derived: None,
             done: false,
@@ -871,6 +885,11 @@ impl<W: ReplayWindow> Upgrade<W> {
         self.classical.local_index
     }
 
+    /// Whether the operation `op` is in flight, its answer awaited.
+    pub(crate) fn awaits(&self, op: Op) -> bool {
+        self.in_flight == Some(op)
+    }
+
     /// The object waiting for the operation `op`, when it has one.
     pub(crate) fn kem_input(&self, op: Op) -> Option<&[u8]> {
         self.slot.input(op)
@@ -882,9 +901,10 @@ impl<W: ReplayWindow> Upgrade<W> {
     }
 
     /// When the upgrade has something to do with no packet arriving: its
-    /// deadline, the operation in flight's, or the initiator's next retry.
+    /// deadline, the operation in flight's, the initiator's next retry, or
+    /// the token an operation waits for.
     pub(crate) fn wakes_at(&self) -> Instant {
-        if self.failure.is_some() {
+        let at = if self.failure.is_some() {
             self.deadline
         } else if self.in_flight.is_some() {
             self.deadline.min(self.operation_due)
@@ -892,6 +912,10 @@ impl<W: ReplayWindow> Upgrade<W> {
             self.deadline.min(self.retry_at)
         } else {
             self.deadline
+        };
+        match self.throttled {
+            Some(token) if self.failure.is_none() => at.min(token),
+            _ => at,
         }
     }
 
@@ -957,10 +981,18 @@ impl<W: ReplayWindow> Upgrade<W> {
     }
 
     /// An object or a state opened under the classical keys. A close ends the
-    /// upgrade as it ends a session: the caller handles it before.
-    pub(crate) fn receive(&mut self, inner_type: u8, data: &[u8], now: Instant) -> Received {
+    /// upgrade as it ends a session: the caller handles it before. An object
+    /// whose operation `token` refuses is dropped, the upgrade unchanged, for
+    /// the peer to send again (`PROTOCOL.md §4`).
+    pub(crate) fn receive(
+        &mut self,
+        inner_type: u8,
+        data: &[u8],
+        now: Instant,
+        token: &mut impl FnMut() -> bool,
+    ) -> Received {
         let outcome = match inner_type {
-            inner::UPGRADE_OBJECT => self.object(data, now),
+            inner::UPGRADE_OBJECT => self.object(data, now, token),
             inner::UPGRADE_STATE => self.state(data, now),
             _ => Ok(()),
         };
@@ -985,7 +1017,7 @@ impl<W: ReplayWindow> Upgrade<W> {
     /// whose hash equals the one kept, and a side rebuilds its ciphertext to
     /// a static key no longer held when the peer sends that key again. Each
     /// rebuild uses the coins of the first, so it gives the same bytes.
-    fn again(&mut self, part: Part, object: &[u8]) {
+    fn again(&mut self, part: Part, object: &[u8], token: &mut impl FnMut() -> bool) {
         let op = match part {
             Part::Ephemeral if self.responder && self.sent & Part::Ephemeral.bit() != 0 => {
                 Op::EncapsEphemeral
@@ -993,7 +1025,7 @@ impl<W: ReplayWindow> Upgrade<W> {
             Part::StaticKey if self.rekey => Op::EncapsGiven,
             _ => return,
         };
-        if !self.slot.take(op, object) {
+        if !self.admit(op, object, token) {
             return;
         }
         if op == Op::EncapsGiven {
@@ -1002,7 +1034,18 @@ impl<W: ReplayWindow> Upgrade<W> {
         self.waiting = Some(op);
     }
 
-    fn object(&mut self, data: &[u8], now: Instant) -> Result<(), UpgradeError> {
+    /// Takes `object` into the slot for `op`: false, and nothing taken, when
+    /// the slot holds another or the operation finds no token.
+    fn admit(&mut self, op: Op, object: &[u8], token: &mut impl FnMut() -> bool) -> bool {
+        self.slot.is_free() && (!op.costs() || token()) && self.slot.take(op, object)
+    }
+
+    fn object(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+        token: &mut impl FnMut() -> bool,
+    ) -> Result<(), UpgradeError> {
         let Ok((kind, object)) = decode_object(data) else {
             return Ok(());
         };
@@ -1028,7 +1071,7 @@ impl<W: ReplayWindow> Upgrade<W> {
             if held != hash {
                 return Err(UpgradeError::Violation);
             }
-            self.again(part, object);
+            self.again(part, object, token);
             return Ok(());
         }
         if part != Part::StaticKey
@@ -1062,9 +1105,9 @@ impl<W: ReplayWindow> Upgrade<W> {
                 Op::EncapsGiven
             }
         };
-        // One object waits for its operation at a time; another is dropped
-        // and sent again by the peer.
-        if !self.slot.take(op, object) {
+        // One object waits for its operation at a time, and only with a
+        // token for it; another is dropped and sent again by the peer.
+        if !self.admit(op, object, token) {
             return Ok(());
         }
         match part {
@@ -1169,6 +1212,14 @@ impl<W: ReplayWindow> Upgrade<W> {
     /// burst one at a time, and each is computed only once the last has left.
     pub(crate) fn step(&self, now: Instant, link_busy: bool) -> Step {
         let step = self.due(now);
+        // An operation of this side's own waits for its token.
+        if let Step::Ask(op) = step
+            && op.costs()
+            && !op.takes_input()
+            && self.throttled.is_some_and(|token| now < token)
+        {
+            return Step::Wait;
+        }
         let sends = match step {
             Step::Ask(op) => op.sends(),
             Step::State | Step::Confirm => true,
@@ -1268,10 +1319,25 @@ impl<W: ReplayWindow> Upgrade<W> {
     }
 
     /// The next step: an operation to ask for, a state or a confirmation to
-    /// send (sealed into `out`), completion, or nothing yet.
-    pub(crate) fn next(&mut self, now: Instant, link_busy: bool, out: &mut [u8]) -> Next {
+    /// send (sealed into `out`), completion, or nothing yet. An operation of
+    /// this side's own takes a token from `token`, or waits until the time it
+    /// says (`PROTOCOL.md §4`); one on an object received took it then.
+    pub(crate) fn next(
+        &mut self,
+        now: Instant,
+        link_busy: bool,
+        token: &mut impl FnMut() -> Result<(), Instant>,
+        out: &mut [u8],
+    ) -> Next {
         match self.step(now, link_busy) {
             Step::Ask(op) => {
+                if op.costs() && !op.takes_input() {
+                    if let Err(at) = token() {
+                        self.throttled = Some(at);
+                        return Next::Wait;
+                    }
+                    self.throttled = None;
+                }
                 self.waiting = None;
                 self.ask(op, now)
             }
@@ -1316,7 +1382,7 @@ impl<W: ReplayWindow> Upgrade<W> {
                     self.resend |= Part::Ephemeral.bit();
                 }
                 self.owe_state = true;
-                self.next(now, link_busy, out)
+                self.next(now, link_busy, token, out)
             }
             Step::Complete => Next::Complete,
             Step::Wait => Next::Wait,

@@ -778,6 +778,20 @@ pub trait Config {
     const SIGNAL_RATE_PER_SECOND: u32;
     /// How many such signals may leave at once.
     const SIGNAL_BURST: u32;
+    /// Where an endpoint keeps the rate of each peer's upgrades. Bounded:
+    /// a full table forgets the peer with the most tokens, and the new one
+    /// starts with as many.
+    type KemRates<K: Ord, V: Empty>: Table<K, V> + Default;
+    /// KEM operations an endpoint runs a second for its upgrades, over all
+    /// peers (`PROTOCOL.md §4`).
+    const KEM_RATE_PER_SECOND: u32;
+    /// How many such operations at once over all peers.
+    const KEM_BURST: u32;
+    /// KEM operations a second for one peer's upgrades, over all its
+    /// sessions, in thousandths: 200 is one every 5 seconds.
+    const PEER_KEM_MILLIRATE: u32;
+    /// How many such operations at once for one peer.
+    const PEER_KEM_BURST: u32;
 }
 
 /// Every size of a configuration: how many entries each table holds, or for a
@@ -834,6 +848,16 @@ pub struct Sizes {
     pub signal_rate_per_second: u32,
     /// Unknown-index signals that may leave at once.
     pub signal_burst: u32,
+    /// Peers whose upgrade rate is kept.
+    pub kem_rates: usize,
+    /// KEM operations a second for upgrades, over all peers.
+    pub kem_rate_per_second: u32,
+    /// Such operations at once, over all peers.
+    pub kem_burst: u32,
+    /// KEM operations a second for one peer's upgrades, in thousandths.
+    pub peer_kem_millirate: u32,
+    /// Such operations at once, for one peer.
+    pub peer_kem_burst: u32,
 }
 
 /// Derives a configuration from [`Mcu`] or [`Server`], naming only the sizes
@@ -924,6 +948,12 @@ macro_rules! __fixed_config {
                 $crate::storage::FixedTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
             const SIGNAL_BURST: u32 = $name::SIZES.signal_burst;
+            type KemRates<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::FixedTable<K, V, { $name::SIZES.kem_rates }>;
+            const KEM_RATE_PER_SECOND: u32 = $name::SIZES.kem_rate_per_second;
+            const KEM_BURST: u32 = $name::SIZES.kem_burst;
+            const PEER_KEM_MILLIRATE: u32 = $name::SIZES.peer_kem_millirate;
+            const PEER_KEM_BURST: u32 = $name::SIZES.peer_kem_burst;
         }
     };
 }
@@ -970,6 +1000,12 @@ macro_rules! __growable_config {
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
             const SIGNAL_BURST: u32 = $name::SIZES.signal_burst;
+            type KemRates<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::GrowableTable<K, V, { $name::SIZES.kem_rates }>;
+            const KEM_RATE_PER_SECOND: u32 = $name::SIZES.kem_rate_per_second;
+            const KEM_BURST: u32 = $name::SIZES.kem_burst;
+            const PEER_KEM_MILLIRATE: u32 = $name::SIZES.peer_kem_millirate;
+            const PEER_KEM_BURST: u32 = $name::SIZES.peer_kem_burst;
         }
     };
 }
@@ -1019,6 +1055,17 @@ impl Mcu {
         // within a round trip, and a board reflects little.
         signal_rate_per_second: 20,
         signal_burst: 5,
+        // 8: the peers of a board's sessions and dials, and a few more.
+        kem_rates: 8,
+        // 10 a second keeps a C3's KEM time under 10% of its CPU; 32 at
+        // once lets 8 peers open with static keys on both sides, four
+        // operations each. One peer: 8 at once, an opening with each of its
+        // operations done again for a loss, then one every 5 seconds, ample
+        // for a renewal every 120 (`PROTOCOL.md §4`).
+        kem_rate_per_second: 10,
+        kem_burst: 32,
+        peer_kem_millirate: 200,
+        peer_kem_burst: 8,
     };
 }
 
@@ -1028,8 +1075,8 @@ crate::__fixed_config!(Mcu);
 /// (`Endpoint::reserve`), not when it is built: every table a
 /// [`BootTable`], allocated once then and never grown or freed, so that a
 /// library shipped built lets its integrator choose them. The queue's bound,
-/// the replay window, the load rate and the rate of unknown-index signals are
-/// [`Mcu`]'s, fixed when it is built.
+/// the replay window, the load rate, the rate of unknown-index signals and
+/// the rates of KEM operations are [`Mcu`]'s, fixed when it is built.
 /// Only with `alloc`.
 #[cfg(feature = "alloc")]
 pub struct Boot;
@@ -1037,8 +1084,9 @@ pub struct Boot;
 #[cfg(feature = "alloc")]
 impl Boot {
     /// The sizes a `Boot` endpoint is usually given: [`Mcu`]'s. Of these,
-    /// `queue_bytes`, `replay_words`, the load rate and the signal rate are
-    /// fixed when it is built; every other one is read when it starts.
+    /// `queue_bytes`, `replay_words`, the load rate, the signal rate and the
+    /// KEM rates are fixed when it is built; every other one is read when it
+    /// starts.
     pub const SIZES: Sizes = Mcu::SIZES;
 }
 
@@ -1068,6 +1116,11 @@ impl Config for Boot {
     type Farewells<K: Ord, V: Empty> = BootTable<K, V>;
     const SIGNAL_RATE_PER_SECOND: u32 = Mcu::SIZES.signal_rate_per_second;
     const SIGNAL_BURST: u32 = Mcu::SIZES.signal_burst;
+    type KemRates<K: Ord, V: Empty> = BootTable<K, V>;
+    const KEM_RATE_PER_SECOND: u32 = Mcu::SIZES.kem_rate_per_second;
+    const KEM_BURST: u32 = Mcu::SIZES.kem_burst;
+    const PEER_KEM_MILLIRATE: u32 = Mcu::SIZES.peer_kem_millirate;
+    const PEER_KEM_BURST: u32 = Mcu::SIZES.peer_kem_burst;
 }
 
 /// A server: tables that grow with what they hold, contexts and sessions as
@@ -1112,6 +1165,13 @@ impl Server {
         // A server restarted under thousands of sessions tells them fast.
         signal_rate_per_second: 1000,
         signal_burst: 1000,
+        kem_rates: 4096,
+        // A server's cores take thousands a second; one peer opens at once
+        // with room for its retransmissions, then one a second.
+        kem_rate_per_second: 2000,
+        kem_burst: 2000,
+        peer_kem_millirate: 1000,
+        peer_kem_burst: 8,
     };
 }
 
