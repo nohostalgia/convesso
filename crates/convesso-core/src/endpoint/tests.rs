@@ -1234,15 +1234,25 @@ fn malformed_closes_and_keepalives_are_ignored() {
     assert!(!net.b.events.iter().any(|e| matches!(e, Ev::Closed(..))));
 }
 
-/// Scenario: a reserved inner type is ignored, and refused as a replay.
+/// Scenario: a reserved inner type is ignored, and refused as a replay; so
+/// are an upgrade's object and state under the session keys, where no
+/// upgrade travels.
 #[test]
 fn a_reserved_inner_type_is_ignored_and_not_replayable() {
+    use crate::transport::ReplayWindow as _;
     let mut net = Net::new();
     net.a_sends(b"hello").unwrap();
     let events = net.b.events.len();
-    let packet = crafted(&mut net, 0x09, b"later");
-    assert_eq!(net.deliver(true, &packet), None);
-    assert_eq!(net.deliver(true, &packet), None);
+    let key = (net.a.peer_id(), ctx());
+    for inner_type in [inner::UPGRADE_OBJECT, inner::UPGRADE_STATE, 0x0B] {
+        let packet = crafted(&mut net, inner_type, b"later");
+        assert_eq!(net.deliver(true, &packet), None);
+        assert_eq!(net.deliver(true, &packet), None);
+        let session = net.b.endpoint.sessions.get(&key).unwrap();
+        let window = &session.current.as_ref().unwrap().window;
+        let counter = u64::from_le_bytes(packet[10..18].try_into().unwrap());
+        assert!(!window.may_accept(counter), "{inner_type:#x} accepted");
+    }
     assert_eq!(net.b.events.len(), events);
     // Scenario: a duplicate is refused (a datagram, delivered once).
     let datagram = crafted(&mut net, inner::DATAGRAM, b"once");

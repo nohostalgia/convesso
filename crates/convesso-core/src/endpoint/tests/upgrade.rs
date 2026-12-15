@@ -171,6 +171,9 @@ struct Pair {
     a: Side,
     b: Side,
     now: u64,
+    /// The packets on the wire in [`Self::run_for`], kept from one call to
+    /// the next: when each arrives, whether A sent it, and the packet.
+    flying: Vec<(u64, bool, Vec<u8>)>,
 }
 
 impl Pair {
@@ -179,6 +182,7 @@ impl Pair {
             a: Side::new(1, [10, 0, 0, 1, 0, 1], 100),
             b: Side::new(0, [10, 0, 0, 2, 0, 2], 200),
             now: 0,
+            flying: Vec::new(),
         };
         let (a, b) = (pair.a.peer_id(), pair.b.peer_id());
         let (a_source, b_source) = (pair.a.source, pair.b.source);
@@ -390,7 +394,7 @@ impl Pair {
         until: u64,
         wire: Wire,
     ) {
-        let mut flying: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+        let mut flying = core::mem::take(&mut self.flying);
         loop {
             for a in [true, false] {
                 let now = self.now;
@@ -440,6 +444,7 @@ impl Pair {
                 Some(next) if next <= until => self.now = next,
                 _ => {
                     self.now = until;
+                    self.flying = flying;
                     return;
                 }
             }
@@ -704,6 +709,12 @@ fn a_wrong_static_key_closes_the_session() {
             .get(&(b, ctx()))
             .is_none_or(|session| session.current.is_none())
     );
+    // The datagram that waited is gone with the dial: a later opening
+    // carries only what is sent then.
+    pair.a.authenticates(BoundPq::EphemeralUnauthenticated);
+    pair.now = 1_000;
+    pair.a_sends(b"later", &mut clean);
+    assert_eq!(pair.b.datagrams(), [b"later".to_vec()]);
 }
 
 /// Scenario: a peer that withholds its static key is closed. A asks for
@@ -1791,4 +1802,150 @@ fn ordinary_upgrades_are_never_limited() {
         "{:?}",
         board.events
     );
+}
+
+// --- the session's transport around the upgrade ------------------------------
+
+/// B's upgrade with A, while it runs.
+fn b_upgrade(pair: &Pair) -> &crate::upgrade::Upgrade<<Mcu as Config>::ReplayWindow> {
+    let (a, _) = pair.ids();
+    match pair.b.endpoint.upgrades.get(&(a, ctx())) {
+        Some(Maybe::Some(upgrade)) => upgrade,
+        _ => panic!("B runs no upgrade"),
+    }
+}
+
+/// Scenarios: an address and a datagram under the classical keys are not
+/// taken, and are refused as replays: each counts for anti-replay.
+#[test]
+fn packets_of_other_types_under_the_classical_keys_are_not_replayable() {
+    use crate::transport::ReplayWindow as _;
+    let mut pair = Pair::new();
+    let impostor = *identity(3).address();
+    let mut checked = false;
+    pair.a_sends(b"hello", &mut |pair, to_b, packet| {
+        let (_, b) = pair.ids();
+        if !checked
+            && to_b
+            && matches!(
+                pair.a.open_sent(b, &packet),
+                Some((inner::UPGRADE_STATE, _))
+            )
+        {
+            checked = true;
+            for (inner_type, data) in [
+                (inner::ADDRESS, impostor.as_bytes().as_slice()),
+                (inner::DATAGRAM, b"forged".as_slice()),
+            ] {
+                let counter = pair.a.classical(b).unwrap().next_counter;
+                let forged = pair.a.forge(b, inner_type, data);
+                assert!(pair.deliver(true, &forged).is_none());
+                assert!(pair.deliver(true, &forged).is_none());
+                let window = &b_upgrade(pair).classical.window;
+                assert!(!window.may_accept(counter), "{inner_type:#x} accepted");
+            }
+        }
+        vec![packet]
+    });
+    assert!(checked);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    let (a, _) = pair.ids();
+    let session = pair.b.endpoint.sessions.get(&(a, ctx())).unwrap();
+    assert_eq!(
+        session.address,
+        Some(*pair.a.endpoint.identity().unwrap().address())
+    );
+}
+
+/// Scenario: the queue is sent when the keys arrive. Three datagrams sent
+/// while the upgrade waits for A's operations are held, and delivered in
+/// order under the session keys once it completes.
+#[test]
+fn datagrams_sent_during_the_upgrade_wait_for_its_keys() {
+    let mut pair = Pair::new();
+    pair.a.hold = true;
+    let queue = pair.a_dials(b"session", b"one");
+    pair.run(queue, &mut clean);
+    assert!(!pair.a.requests.is_empty(), "the upgrade waits for A");
+    for data in [b"two", b"six"] {
+        assert!(pair.a_dials(b"session", data).is_empty(), "queued, no dial");
+    }
+    assert!(pair.b.datagrams().is_empty());
+    pair.answer_all(true);
+    assert_eq!(
+        pair.b.datagrams(),
+        [b"one".to_vec(), b"two".to_vec(), b"six".to_vec()]
+    );
+}
+
+/// Scenario: a packet under the classical keys confirms nothing. Every
+/// packet A sends under its session keys is lost: B, which receives only
+/// upgrade messages, never promotes the handshake, and its upgrade expires
+/// without an event.
+#[test]
+fn packets_under_the_classical_keys_confirm_nothing() {
+    let mut pair = Pair::new();
+    let mut upgrade_messages = 0;
+    let mut lost = 0;
+    let mut wire = |pair: &mut Pair, to_b: bool, packet: Vec<u8>| {
+        if !to_b {
+            return vec![packet];
+        }
+        let (_, b) = pair.ids();
+        if pair.a.open_sent(b, &packet).is_some() {
+            upgrade_messages += 1;
+            vec![packet]
+        } else if packet[1] == crate::transport::TYPE_TRANSPORT {
+            lost += 1;
+            vec![]
+        } else {
+            vec![packet]
+        }
+    };
+    pair.a_sends(b"hello", &mut wire);
+    pair.at(PAST_THE_DEADLINE, &mut wire);
+    assert!(upgrade_messages > 0 && lost > 0);
+    assert!(pair.b.events.is_empty(), "{:?}", pair.b.events);
+    let (a, _) = pair.ids();
+    assert!(pair.b.endpoint.upgrades.get(&(a, ctx())).is_none());
+    assert!(
+        pair.b
+            .endpoint
+            .sessions
+            .get(&(a, ctx()))
+            .is_none_or(|session| session.current.is_none())
+    );
+}
+
+/// Scenario: traffic keeps flowing during a renewal's upgrade. A sends a
+/// datagram every 10 ms from 120 s, past its renewal, its operations taking
+/// 9 ms each and the wire 10 ms: each leaves at once under the keys it has,
+/// none waits for the renewal nor is lost to it, and the renewal completes.
+#[test]
+fn traffic_keeps_flowing_during_a_renewal() {
+    let mut pair = authenticated();
+    pair.a_sends(b"first", &mut clean);
+    let resumed = resumption(&pair, true);
+    pair.a.kem_delay = 9;
+    pair.b.kem_delay = 9;
+    let mut sent = 0;
+    for at in (120_000..121_000).step_by(10) {
+        pair.now = at;
+        let queue = pair.a_dials(b"session", format!("{at}").as_bytes());
+        assert_eq!(queue.len(), 1, "sent at once at {at}");
+        sent += 1;
+        pair.run_for(queue, LATENCY, at + 10, &mut clean);
+    }
+    pair.run_for(VecDeque::new(), LATENCY, 122_000, &mut clean);
+    let renewals = pair
+        .a
+        .sent
+        .iter()
+        .filter(|(_, p)| first_contact(p) == Some(crate::handshake::messages::TYPE_RENEWAL))
+        .count();
+    assert_eq!(renewals, 1, "one renewal, not one per send");
+    assert_eq!(pair.b.datagrams().len(), 1 + sent);
+    let renewed = resumption(&pair, true);
+    assert!(renewed.is_some() && renewed != resumed, "renewed");
+    assert_eq!(renewed, resumption(&pair, false));
 }

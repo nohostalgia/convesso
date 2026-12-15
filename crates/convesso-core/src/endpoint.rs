@@ -2002,7 +2002,8 @@ impl<C: Config> Endpoint<C> {
             }
         };
         let key = (peer, context);
-        let dialling = self.dials.get(&key).is_some();
+        // A dial in progress, or its upgrade: the keys are coming.
+        let dialling = self.dials.get(&key).is_some() || self.upgrades.get(&key).is_some();
 
         if let Some(session) = self.sessions.get_mut(&key) {
             if address.is_some() {
@@ -2027,7 +2028,7 @@ impl<C: Config> Endpoint<C> {
         let Some(address) = address.or(known) else {
             // Keys, or a handshake about to give them: the queue drains
             // without a dial.
-            if !pending && !live {
+            if !pending && !live && !dialling {
                 return Err(SendError::AddressUnknown);
             }
             self.session_for(key, now).ok_or(SendError::Capacity)?;
@@ -2201,7 +2202,10 @@ impl<C: Config> Endpoint<C> {
         let context = Context::new(context).map_err(SendError::ContextTooLong)?;
         self.expire(now);
         let key = (address.peer_id(), context);
-        if self.dials.get(&key).is_some() || self.is_live(&key.0, context.as_bytes(), now) {
+        if self.dials.get(&key).is_some()
+            || self.upgrades.get(&key).is_some()
+            || self.is_live(&key.0, context.as_bytes(), now)
+        {
             return Ok(Output::Nothing);
         }
         let session = self.session_for(key, now).ok_or(SendError::Capacity)?;

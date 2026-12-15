@@ -389,6 +389,25 @@ sooner because of one.
 A responder also remembers the ephemeral key of each first contact it processed for 5 seconds, and
 drops one it has seen.
 
+**The rate of upgrades.** Whoever computes X25519 passes the handshake, and can then make a side
+run KEM operations (§3), each about 7–9 ms on a 32-bit microcontroller. A side counts every KEM
+operation it runs for an upgrade, each one rebuilt for a retransmission included, in two token
+buckets: one per peer, over all its sessions, and one over all peers. Writing its own static key
+is not a KEM operation; an encapsulation to a key the driver does not hold gives its token back.
+
+| Profile | Per peer | Over all peers |
+|---|---|---|
+| `Mcu` | 8 at once, then one every 5 seconds | 10 a second, burst 32 |
+| `Server` | 8 at once, then one a second | 2,000 a second, burst 2,000 |
+
+An object received whose operation finds no token is dropped, the upgrade unchanged, as if lost:
+the peer sends it again (§3). An operation of the side's own waits for its token, and nothing it
+would send after it leaves before. On `Mcu`, a peer's 8 are an opening with static keys on both
+sides, four operations, each done again once for a loss; the 32 over all let 8 peers open so at
+once; and a flood gets at most 42 operations in its first second and 632 in a minute. A peer first seen while the table of peers is
+full takes the place, and the tokens, of the one with the most, so that peers rotating through it
+gain nothing.
+
 Vectors: `dos-v2.json`.
 
 ## 5. Sessions
@@ -462,7 +481,9 @@ Other values are reserved: such a packet is counted against replay, and its cont
   is told it went *idle*, and, with nothing in progress (no dial, no queued datagram, no close),
   the session is forgotten: an endpoint holds the sessions in use, whatever the peers it met. The
   next datagram starts a handshake and waits in a bounded queue (1,024 bytes on a microcontroller,
-  65,536 on a server); a datagram that does not fit is refused. When the handshake completes, the
+  65,536 on a server) for the session keys of its upgrade (§3); a datagram that does not fit is
+  refused. One sent while the handshake or its upgrade runs joins the queue and starts no other
+  handshake; when either fails, the queue is discarded. When the upgrade completes, the
   application is told of a connection again: connection and idle alternate for each session, and
   a renewal raises neither. A session whose renewal is in flight is not told idle until the
   renewal ends without keys.
