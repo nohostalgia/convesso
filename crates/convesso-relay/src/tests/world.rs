@@ -542,6 +542,13 @@ pub(crate) struct World<P: Policy> {
     pub(crate) relay_link_sent: BTreeMap<LinkId, usize>,
     /// Packets the relay wrote on each link, by their byte 1, in order.
     pub(crate) relay_link_types: BTreeMap<LinkId, Vec<u8>>,
+    /// The clients' keys the relay's driver holds written: each client's
+    /// last `Remember`, with when, until its `Forget`.
+    pub(crate) relay_keys: BTreeMap<PeerId, ([u8; 32], u64)>,
+    /// How many `Remember` and `Forget` the relay asked for.
+    pub(crate) relay_key_writes: usize,
+    /// The conflicts the relay reported: the client, the hash kept.
+    pub(crate) relay_conflicts: Vec<(PeerId, [u8; 32])>,
     /// Whether direct paths between clients carry packets. A direct address
     /// in this world is one byte: the client's index.
     pub(crate) direct: bool,
@@ -630,6 +637,9 @@ impl<P: Policy> World<P> {
             relay_udp_sent: Vec::new(),
             relay_link_sent: BTreeMap::new(),
             relay_link_types: BTreeMap::new(),
+            relay_keys: BTreeMap::new(),
+            relay_key_writes: 0,
+            relay_conflicts: Vec::new(),
             direct: true,
             chaos: None,
             direct_log: Vec::new(),
@@ -835,6 +845,29 @@ impl<P: Policy> World<P> {
     pub(crate) fn replace_relay(&mut self, relay: Relay<P, TestEntropy>) {
         let kem = relay_kem(&relay.address());
         self.replace_relay_keyed(relay, kem);
+    }
+
+    /// The relay restarts, with the same key, policy and configuration, and
+    /// its driver gives back the clients' keys it wrote, each with its age.
+    pub(crate) fn restart_relay(&mut self)
+    where
+        P: Clone,
+    {
+        let now = self.instant();
+        let mut relay = Relay::new(
+            identity(0),
+            relay_pq_key(&identity(0)),
+            self.relay.policy.clone(),
+            TestEntropy(7),
+            self.relay.config,
+            now,
+        )
+        .unwrap();
+        for (peer, (hash, at)) in self.relay_keys.clone() {
+            let age = std::time::Duration::from_millis(self.now - at);
+            relay.restore_key(peer, hash, age, now);
+        }
+        self.replace_relay(relay);
     }
 
     /// As [`Self::replace_relay`], the new relay's driver holding `kem`.
@@ -1584,6 +1617,15 @@ impl<P: Policy> World<P> {
                     }
                 }
                 Action::Kem(request) => self.answer_relay_kem(&request),
+                Action::Remember { peer, hash } => {
+                    self.relay_key_writes += 1;
+                    self.relay_keys.insert(peer, (hash, self.now));
+                }
+                Action::Forget { peer } => {
+                    self.relay_key_writes += 1;
+                    self.relay_keys.remove(&peer);
+                }
+                Action::Conflict { peer, kept } => self.relay_conflicts.push((peer, kept)),
             }
         }
     }

@@ -197,7 +197,7 @@ fn a_wake_opens_the_relay_session_first() {
     assert_eq!(log[1].len(), 1220, "A's ephemeral key");
     let a = world.clients[0].peer_id();
     assert_eq!(
-        world.relay.clients[a.as_bytes()].pq_hash,
+        world.relay.tofu.kept(&a, world.instant()),
         Some(world.clients[0].kem.key_hash()),
         "the relay took A's key"
     );

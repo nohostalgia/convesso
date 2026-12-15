@@ -47,6 +47,9 @@ use convesso_core::wire::VERSION_BYTE;
 
 mod asked;
 use asked::Asked;
+mod tofu;
+pub use tofu::{PROBATION_FOR, PROMOTE_AFTER, STABLE_FOR};
+use tofu::{Proof, Tofu, Write};
 
 /// The driver's name for a TCP link.
 pub type LinkId = u64;
@@ -136,6 +139,17 @@ pub struct Config {
     /// Pairs of sender and recipient remembered over all senders, about 500
     /// bytes each: the most recently asked are kept. At least 1.
     pub asked_total: usize,
+    /// Client keys on probation, first seen within [`PROBATION_FOR`], in
+    /// memory only, about 150 bytes each: the oldest goes first. At least 1.
+    pub tofu_probation: usize,
+    /// Stable client keys, present within [`STABLE_FOR`] and written through
+    /// the driver ([`Action::Remember`]), about 100 bytes each: an expired
+    /// one goes first, else the least recently present. At least 1.
+    pub tofu_stable: usize,
+    /// Keys first seen an hour that one prefix (an IPv4 address, an IPv6
+    /// /64) may put on probation. A client beyond it is served unrecorded,
+    /// and its key taken at a later proof, once the prefix has room again.
+    pub tofu_new_per_prefix_hour: u64,
 }
 
 impl Default for Config {
@@ -164,6 +178,10 @@ impl Default for Config {
             asked_per_sender: 64,
             // About 100 MB.
             asked_total: 200_000,
+            // About 15 MB and 10 MB.
+            tofu_probation: 100_000,
+            tofu_stable: 100_000,
+            tofu_new_per_prefix_hour: 16,
         }
     }
 }
@@ -239,6 +257,31 @@ pub enum Action {
     /// with [`Relay::kem_done`]; its input is [`Relay::kem_input`]. The relay
     /// goes on meanwhile.
     Kem(KemRequest),
+    /// Write this client's stable key, with the time it is written: the
+    /// client was present then. Given back with [`Relay::restore_key`] at
+    /// start, it keeps the client's key across restarts.
+    Remember {
+        /// The client.
+        peer: PeerId,
+        /// The `pq_key_hash` of its static KEM key.
+        hash: [u8; 32],
+    },
+    /// Delete what was written for this client: its entry expired or made
+    /// room.
+    Forget {
+        /// The client.
+        peer: PeerId,
+    },
+    /// A relay session of this client presented another static key than
+    /// the one kept, and was closed: for the operator's log. A session that
+    /// could not open what the relay encapsulated to the kept key fails as a
+    /// lost one does, and is not reported.
+    Conflict {
+        /// The client.
+        peer: PeerId,
+        /// The hash kept.
+        kept: [u8; 32],
+    },
 }
 
 /// A token bucket in thousandths of a token, refilled from the time given.
@@ -361,10 +404,6 @@ struct Client {
     udp6: Option<Udp>,
     /// When the client last handshook or authenticated a packet.
     seen: Instant,
-    /// The `pq_key_hash` of the static KEM key its first upgrade proved: a
-    /// later session must prove the same, for as long as the relay keeps the
-    /// client (`PROTOCOL.md §6`).
-    pq_hash: Option<[u8; 32]>,
     bytes: Bucket,
     packets: Bucket,
     first_contacts: Bucket,
@@ -380,7 +419,6 @@ impl Client {
             udp4: None,
             udp6: None,
             seen: now,
-            pq_hash: None,
             bytes: Bucket::full(limits.bytes_burst, now),
             packets: Bucket::full(limits.packets_burst, now),
             first_contacts: Bucket::full(config.first_contacts_burst, now),
@@ -488,6 +526,7 @@ fn prefix_of(ip: IpAddr) -> IpAddr {
 struct Admitting<'a, P> {
     policy: &'a mut P,
     clients: &'a mut HashMap<[u8; 32], Client>,
+    tofu: &'a Tofu,
     config: &'a Config,
     now: Instant,
 }
@@ -526,15 +565,11 @@ impl<P: Policy> Admission for Admitting<'_, P> {
 }
 
 impl<P> Admitting<'_, P> {
-    /// How the upgrade authenticates `peer`: by the key it first proved, or,
-    /// for a client the relay holds no key of, by whichever it proves, kept
+    /// How the upgrade authenticates `peer`: by the key the relay keeps for
+    /// it, or, for a client it keeps none of, by whichever it proves, taken
     /// on its first authenticated packet.
     fn bound(&self, peer: &PeerId) -> BoundPq {
-        match self
-            .clients
-            .get(peer.as_bytes())
-            .and_then(|client| client.pq_hash)
-        {
+        match self.tofu.kept(peer, self.now) {
             Some(hash) => BoundPq::ExpectedHash(hash),
             None => BoundPq::VerifyUpperLayer,
         }
@@ -550,6 +585,8 @@ pub struct Relay<P, E> {
     entropy: E,
     config: Config,
     clients: HashMap<[u8; 32], Client>,
+    /// The clients' static KEM keys, trusted on first use.
+    tofu: Tofu,
     /// The client each confirmed UDP address or bound link belongs to: where
     /// the endpoint's packets for a session go back to its client.
     owners: HashMap<Dest, [u8; 32]>,
@@ -627,6 +664,11 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             crowded: std::collections::BTreeSet::new(),
             new_links: Bucket::full(config.new_links_burst, now),
             asked: Asked::default(),
+            tofu: Tofu::new(
+                config.tofu_probation,
+                config.tofu_stable,
+                config.tofu_new_per_prefix_hour,
+            ),
             actions: VecDeque::new(),
             out: vec![0; MAX_OUT],
             #[cfg(test)]
@@ -684,6 +726,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let mut admission = Admitting {
             policy: &mut self.policy,
             clients: &mut self.clients,
+            tofu: &self.tofu,
             config: &self.config,
             now,
         };
@@ -943,8 +986,11 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
     }
 
     /// Forgets what no longer matters: clients nothing could reach, idle IP
-    /// addresses, forwards asked for too long ago.
+    /// addresses, forwards asked for too long ago, client keys past their
+    /// time.
     fn prune(&mut self, now: Instant) {
+        self.tofu.sweep(now);
+        self.tofu_writes();
         let endpoint = &self.endpoint;
         self.clients.retain(|_, client| {
             client.link.is_some()
@@ -972,6 +1018,20 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 )
                 || !new_links.take(link_burst, config.new_links_per_prefix, link_burst, now)
         });
+    }
+
+    /// A client's stable key, written with [`Action::Remember`] before a
+    /// restart, given back at start: `age` is the time since it was written.
+    /// One older than [`STABLE_FOR`] is forgotten, with [`Action::Forget`].
+    pub fn restore_key(&mut self, peer: PeerId, hash: [u8; 32], age: Duration, now: Instant) {
+        self.tofu.restore(peer, hash, age, now);
+        self.tofu_writes();
+    }
+
+    /// How many client keys the relay keeps on probation and stable.
+    #[must_use]
+    pub fn key_sizes(&self) -> (usize, usize) {
+        self.tofu.sizes()
     }
 
     /// How many clients, links, addresses, and pairs of sender and recipient
@@ -1048,9 +1108,11 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             self.unconfirmed.entry(from).or_default().1 += packet.len();
         }
         let (label, label_len) = from.label();
+        let source = self.source_prefix(from);
         let mut admission = Admitting {
             policy: &mut self.policy,
             clients: &mut self.clients,
+            tofu: &self.tofu,
             config: &self.config,
             now,
         };
@@ -1071,7 +1133,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             Output::Event(_) | Output::Nothing => (None, None),
         };
         if let Some(authenticated) = self.endpoint.last_authenticated() {
-            if !self.proven(authenticated.peer, now) {
+            if !self.proven(authenticated.peer, source, now) {
                 let close = self.endpoint.close(
                     authenticated.peer,
                     relay::CONTEXT,
@@ -1097,35 +1159,69 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         self.drain_from(Some(from), now);
     }
 
-    /// Whether the session of `peer`, which authenticated a packet, proved
-    /// the static KEM key the relay knows the client by. The first key a
-    /// client proves is the one the relay keeps: a session admitted before
-    /// it knew one, and proving another, is closed before anything it
-    /// carries is acted on.
-    fn proven(&mut self, peer: PeerId, now: Instant) -> bool {
-        let proved = self.endpoint.peer_pq_hash(&peer, relay::CONTEXT);
-        let kept = match self.clients.get_mut(peer.as_bytes()) {
-            None => true,
-            Some(client) => match (client.pq_hash, proved) {
-                (_, None) => false,
-                (None, Some(hash)) => {
-                    client.pq_hash = Some(hash);
-                    true
-                }
-                (Some(kept), Some(hash)) => kept == hash,
-            },
+    /// Whether the session of `peer`, which authenticated a packet from the
+    /// prefix `source`, proved the static KEM key the relay keeps for the
+    /// client (`PROTOCOL.md §6`). A key first seen goes on probation; one
+    /// proved again 2 hours later is stable, and written. A key first seen
+    /// from a prefix out of new entries is served unrecorded. A session
+    /// proving another key than the one kept is closed before anything it
+    /// carries is acted on, and the conflict reported.
+    fn proven(&mut self, peer: PeerId, source: Option<IpAddr>, now: Instant) -> bool {
+        let Some(proved) = self.endpoint.peer_pq_hash(&peer, relay::CONTEXT) else {
+            return false;
         };
+        let Some(source) = source else {
+            return self.tofu.kept(&peer, now) == Some(proved);
+        };
+        let kept = match self.tofu.prove(peer, proved, source, now) {
+            Proof::Kept => true,
+            Proof::Conflict { kept } => {
+                self.actions.push_back(Action::Conflict { peer, kept });
+                false
+            }
+            Proof::Unrecorded => true,
+        };
+        self.tofu_writes();
         // The relay verified the client's key as an application does under
         // `VerifyUpperLayer`: it vouches for the session, which is then never
         // closed for want of a vouch.
         if kept
-            && proved.is_some()
             && !self.endpoint.is_vouched(&peer, relay::CONTEXT)
             && let Some(binding) = self.endpoint.channel_binding(&peer, relay::CONTEXT)
         {
             self.endpoint.vouch(&peer, relay::CONTEXT, &binding, now);
         }
         kept
+    }
+
+    /// A relay session's upgrade refused the static key its client
+    /// presented, another than the one kept: reported.
+    fn refused_key(&mut self, now: Instant) {
+        if let Some((peer, context)) = self.endpoint.take_refused_key()
+            && context.as_bytes() == relay::CONTEXT
+            && let Some(kept) = self.tofu.kept(&peer, now)
+        {
+            self.actions.push_back(Action::Conflict { peer, kept });
+        }
+    }
+
+    /// The prefix a packet from `from` came from.
+    fn source_prefix(&self, from: Dest) -> Option<IpAddr> {
+        let ip = match from {
+            Dest::Udp(address) => address.ip(),
+            Dest::Link(id) => self.links.get(&id)?.from.ip(),
+        };
+        Some(prefix_of(ip))
+    }
+
+    /// Moves what the trust on first use wrote onto the actions.
+    fn tofu_writes(&mut self) {
+        while let Some(write) = self.tofu.next_write() {
+            self.actions.push_back(match write {
+                Write::Remember(peer, hash) => Action::Remember { peer, hash },
+                Write::Forget(peer) => Action::Forget { peer },
+            });
+        }
     }
 
     /// `peer` authenticated a packet from `from`: `newest` when its counter
@@ -1413,6 +1509,7 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         let mut admission = Admitting {
             policy: &mut self.policy,
             clients: &mut self.clients,
+            tofu: &self.tofu,
             config: &self.config,
             now,
         };
@@ -1494,13 +1591,15 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
             let mut admission = Admitting {
                 policy: &mut self.policy,
                 clients: &mut self.clients,
+                tofu: &self.tofu,
                 config: &self.config,
                 now,
             };
-            match self
+            let polled = self
                 .endpoint
-                .poll(now, &mut admission, &mut self.entropy, &mut self.out)
-            {
+                .poll(now, &mut admission, &mut self.entropy, &mut self.out);
+            self.refused_key(now);
+            match polled {
                 Poll::Transmit { to, len } => self.emit(to, len, answer, now),
                 Poll::Kem(request) => self.actions.push_back(Action::Kem(request)),
                 // A relay pins no relay: no link commands come from its endpoint.

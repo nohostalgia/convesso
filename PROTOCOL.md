@@ -563,10 +563,16 @@ static KEM key:
 - **the client authenticates the relay** by the `pq_key_hash` of the relay's static key, given
   with its address: a relay that cannot prove that key gets no frame;
 - **the relay authenticates each client on first use.** It keeps the `pq_key_hash` of the first
-  static key a client's upgrade proved, for as long as it keeps the client. A later relay session
-  of that client must prove the same key: one whose upgrade proves another is closed, before the
-  relay acts on anything it carries. A client whose key changed is taken again once the relay has
-  forgotten it.
+  static key a client's upgrade proved, apart from the client's other state. A later relay session
+  of that client must prove the same key: one whose upgrade presents another is closed, before the
+  relay acts on anything it carries, and reported to the operator. The keys are kept on two tiers.
+  A key first seen is on probation, in memory only, for 6 hours. A client that proves it again at
+  least 2 hours after its first proof is stable: its key is written through the relay's driver,
+  given back at start, and kept 30 days from the client's last presence. Each tier is bounded: the
+  oldest key on probation makes room, and a stable key only for another stable one, an expired key
+  first, else the least recently present. One prefix (an IPv4 address, an IPv6 /64) puts at most
+  16 keys first seen an hour on probation; a client beyond that is served, and its key taken at a
+  later session. A client whose key changed is taken again once its entry has expired.
 
 Without the second, whoever breaks a client's X25519 key could register as that client and learn
 who seeks it; what the peers exchange stays end to end either way.

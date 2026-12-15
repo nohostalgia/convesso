@@ -1260,7 +1260,9 @@ impl<C: Config> Endpoint<C> {
             Output::Nothing => Step::Done(Output::Nothing),
         };
         if link == Link::Udp
-            && self.last_opened.is_some_and(|(key, _)| key == relay_key)
+            && self.last_opened.is_some_and(|(key, last)| {
+                key == relay_key && matches!(last, super::Last::Opened(_))
+            })
             && let Some(relay) = self.relay.as_mut()
         {
             relay.udp_proven = Some(now);

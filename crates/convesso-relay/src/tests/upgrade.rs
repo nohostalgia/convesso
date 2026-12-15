@@ -67,7 +67,7 @@ fn no_forward_before_the_upgrade() {
     assert!(received_at(&world, 1, b"wake").is_some());
     let key = world.clients[0].kem.key_hash();
     assert_eq!(proved(&world, &a), Some(key));
-    assert_eq!(world.relay.clients[a.as_bytes()].pq_hash, Some(key));
+    assert_eq!(world.relay.tofu.kept(&a, world.instant()), Some(key));
 }
 
 /// Scenario: a client posing with another key is closed. B keeps a link and
@@ -87,7 +87,11 @@ fn a_client_posing_with_another_key_is_closed() {
     let b = world.clients[1].peer_id();
     let kept = |world: &World<Open>| {
         let client = &world.relay.clients[b.as_bytes()];
-        (client.pq_hash, client.link, client.address)
+        (
+            world.relay.tofu.kept(&b, world.instant()),
+            client.link,
+            client.address,
+        )
     };
     let before = kept(&world);
     assert_eq!(before.0, Some(world.clients[1].kem.key_hash()));
@@ -124,11 +128,12 @@ fn a_client_posing_with_another_key_is_closed() {
     );
 }
 
-/// Scenario: a forgotten client is taken anew. A's KEM key changes while the
-/// relay remembers A: its relay session is closed. Once the relay has
-/// forgotten A, the new key is taken.
+/// Scenario: an entry on probation expires and frees the `PeerId`. A's KEM
+/// key changes while the relay keeps A's first key on probation: its relay
+/// session is closed. Once the 6 hours of probation are over, the new key is
+/// taken, though the relay forgot A's other state long before.
 #[test]
-fn a_forgotten_client_is_taken_anew() {
+fn an_entry_on_probation_expires_and_frees_the_peer_id() {
     let mut world = through_relay();
     world.send(0, 1, b"first").unwrap();
     world.run_for(2000);
@@ -145,14 +150,15 @@ fn a_forgotten_client_is_taken_anew() {
     world.run_for(5000);
     assert_eq!(received_at(&world, 1, b"new key"), None);
     assert_eq!(
-        world.relay.clients[a.as_bytes()].pq_hash,
+        world.relay.tofu.kept(&a, world.instant()),
         kept,
         "A's key kept"
     );
 
-    // A silent long enough for the relay to forget it.
+    // A silent past its probation; the relay forgets its other state after
+    // 10 minutes, its key only now.
     world.clients[0].udp_blocked = true;
-    world.run_for(700_000);
+    world.run_for(u64::try_from(crate::PROBATION_FOR.as_millis()).unwrap());
     let now = world.instant();
     world.relay.poll(now);
     world.relay_actions();
@@ -160,11 +166,72 @@ fn a_forgotten_client_is_taken_anew() {
         !world.relay.clients.contains_key(a.as_bytes()),
         "A forgotten"
     );
+    assert_eq!(world.relay.tofu.kept(&a, now), None, "its key too");
     world.clients[0].udp_blocked = false;
     world.send(0, 1, b"anew").unwrap();
     world.run_for(5000);
     assert!(received_at(&world, 1, b"anew").is_some());
-    assert_eq!(world.relay.clients[a.as_bytes()].pq_hash, Some(other_key));
+    assert_eq!(world.relay.tofu.kept(&a, world.instant()), Some(other_key));
+    assert_eq!(
+        world.relay_key_writes, 0,
+        "nothing written for a key on probation"
+    );
+}
+
+/// Scenario: a stable entry survives the relay's restart. A proves its key
+/// twice, 2 hours apart: the relay writes it. After a restart that gives the
+/// written keys back, someone with A's X25519 key and another KEM key is
+/// closed, and A itself is served.
+#[test]
+fn a_stable_entry_survives_the_relays_restart() {
+    let mut world = World::new(Open, Config::default(), 3);
+    world.direct = false;
+    world.open_link(1);
+    world.run_for(1000);
+    world.send(0, 1, b"first").unwrap();
+    world.run_for(2000);
+    assert!(received_at(&world, 1, b"first").is_some());
+    world.run_for(u64::try_from(crate::PROMOTE_AFTER.as_millis()).unwrap());
+    world.send(0, 1, b"again").unwrap();
+    world.run_for(2000);
+    assert!(received_at(&world, 1, b"again").is_some());
+    let a = world.clients[0].peer_id();
+    let key = world.clients[0].kem.key_hash();
+    assert_eq!(world.relay_keys.get(&a).map(|(hash, _)| *hash), Some(key));
+
+    world.restart_relay();
+    assert_eq!(world.relay.tofu.kept(&a, world.instant()), Some(key));
+    // A's and B's, linked all along: both present at moments 2 hours apart.
+    assert_eq!(world.relay.key_sizes(), (0, 2));
+
+    // Client 2 becomes the impostor: A's identity, another KEM key.
+    let other = client_kem(99);
+    let mut endpoint = convesso_core::endpoint::Endpoint::new(identity(1), &[SESSION]).unwrap();
+    endpoint.set_pq_key(Some(other.key_hash()));
+    endpoint
+        .pin_relay(world.relay.address(), world.relay_pq(), world.instant())
+        .unwrap();
+    let conflicts = world.relay_conflicts.len();
+    world.clients[2].endpoint = endpoint;
+    world.clients[2].kem = other;
+    world.send(2, 1, b"posing").unwrap();
+    world.run_for(5000);
+    assert_eq!(received_at(&world, 1, b"posing"), None);
+    // The restarted relay's driver holds no key of A's: the relay asks the
+    // impostor for its key, and refuses it.
+    assert!(
+        world.relay_conflicts.len() > conflicts,
+        "the conflict reported"
+    );
+    assert!(
+        world.relay_conflicts[conflicts..]
+            .iter()
+            .all(|c| *c == (a, key))
+    );
+
+    world.send(0, 1, b"after the restart").unwrap();
+    world.run_for(5000);
+    assert!(received_at(&world, 1, b"after the restart").is_some());
 }
 
 /// Scenario: a relay that cannot prove its key gets no forward. Someone

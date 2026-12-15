@@ -436,6 +436,16 @@ pub struct Authenticated {
     pub newest: bool,
 }
 
+/// What last happened to a session that a caller asks about after a packet
+/// or a poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// A transport packet opened, its counter the newest or not.
+    Opened(bool),
+    /// Its upgrade, as responder, refused the peer's static key.
+    KeyRefused,
+}
+
 /// Where a packet goes, inside the endpoint, before the core chooses its
 /// path: to a peer, with what the choice depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,8 +632,9 @@ pub struct Endpoint<C: Config> {
     /// The driver is to be asked to close the link of a relay removed.
     link_close_owed: bool,
     /// The session whose transport packet opened last, if the last packet was
-    /// one, and whether its counter was the newest.
-    last_opened: Maybe<(Key, bool)>,
+    /// one, and whether its counter was the newest; or the session whose
+    /// upgrade, as responder, last refused the peer's static key.
+    last_opened: Maybe<(Key, Last)>,
     /// This endpoint's candidates (`PROTOCOL.md §7`).
     own: direct::Own,
     /// The prefixes no direct path may use, by masked address and length.
@@ -1270,6 +1281,9 @@ impl<C: Config> Endpoint<C> {
     ) -> Option<Event<'static>> {
         self.remove_upgrade(key);
         if responder {
+            if error == UpgradeError::KeyMismatch {
+                self.last_opened = Maybe::Some((key, Last::KeyRefused));
+            }
             return None;
         }
         // A renewal answered as an opening found another static key than the
@@ -1698,7 +1712,7 @@ impl<C: Config> Endpoint<C> {
             newest,
             now,
         );
-        self.last_opened = Maybe::Some((key, newest));
+        self.last_opened = Maybe::Some((key, Last::Opened(newest)));
         let relayed = matches!(source, Source::Relayed(_));
         let arrival = Arrival {
             connected: false,
@@ -1761,7 +1775,7 @@ impl<C: Config> Endpoint<C> {
         // The first packet of the pair: the newest it has, and the pair is the
         // session's current one from here.
         heard(session, inner_type, source, path, true, true, now);
-        self.last_opened = Maybe::Some((key, true));
+        self.last_opened = Maybe::Some((key, Last::Opened(true)));
         let relayed = matches!(source, Source::Relayed(_));
         if relayed {
             self.peer_session_opening(&key, now);
@@ -3229,12 +3243,28 @@ impl<C: Config> Endpoint<C> {
     #[must_use]
     pub const fn last_authenticated(&self) -> Option<Authenticated> {
         match self.last_opened {
-            Maybe::Some(((peer, context), newest)) => Some(Authenticated {
+            Maybe::Some(((peer, context), Last::Opened(newest))) => Some(Authenticated {
                 peer,
                 context,
                 newest,
             }),
-            Maybe::None => None,
+            _ => None,
+        }
+    }
+
+    /// The peer and context of the upgrade that, as responder, last refused
+    /// the static key the peer presented, its hash not the one expected, if
+    /// that is the last thing that happened; taken once. A relay logs it as
+    /// a client posing with another key. An upgrade to a key the driver
+    /// held, which the peer could not open, fails as a lost one does, and is
+    /// not reported.
+    pub fn take_refused_key(&mut self) -> Option<(PeerId, Context)> {
+        match self.last_opened {
+            Maybe::Some((key, Last::KeyRefused)) => {
+                self.last_opened = Maybe::None;
+                Some(key)
+            }
+            _ => None,
         }
     }
 
