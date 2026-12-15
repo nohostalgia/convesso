@@ -25,7 +25,7 @@ use core::time::Duration;
 
 pub use initiator::{Dial, DialError, DialEvent, DialPoll, Established};
 pub use responder::{
-    Access, Pending, Responder, ResponderError, ResponderOutput, Served, Standing,
+    Access, Claims, Pending, Responder, ResponderError, ResponderOutput, Served, Standing,
 };
 
 use crate::identity::PeerId;
@@ -94,6 +94,18 @@ pub const ATTEMPTS_KEPT: usize = 4;
 /// When an unanswered dial is given up, counted from its start.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 
+/// The shortest wait after a BUSY before the next attempt, whatever the
+/// responder asked: a BUSY is authenticated by the classical keys alone, so a
+/// forged one must not make a dial hammer its peer (`PROTOCOL.md §5`).
+pub const BUSY_FLOOR: Duration = Duration::from_millis(250);
+
+/// The longest wait after a BUSY before the next attempt.
+pub const BUSY_CEILING: Duration = Duration::from_secs(5);
+
+/// The most jitter added to the wait after a BUSY, in milliseconds, so that
+/// initiators told the same wait do not all come back at the same instant.
+pub const BUSY_JITTER_MS: u64 = 100;
+
 /// A pre-shared key, mixed in by `psk2`.
 pub type Psk = [u8; 32];
 
@@ -121,7 +133,8 @@ impl RefusalCode {
     /// The responder holds as many pending handshakes as it can.
     pub const CAPACITY_EXHAUSTED: Self = Self(NonZeroU16::MIN);
 
-    /// The responder is shedding load.
+    /// The responder is shedding load; also what a dial reports when it gives
+    /// up after the peer answered BUSY (`PROTOCOL.md §5`).
     pub const BUSY: Self = match NonZeroU16::new(0x0002) {
         Some(code) => Self(code),
         None => Self(NonZeroU16::MIN),
@@ -283,8 +296,9 @@ impl Context {
 /// handshake hash.
 pub type ChannelBinding = [u8; 32];
 
-/// A response to `first`, a renewal in `context`, with `decision` under
-/// `psk`, as anyone holding the responder's X25519 `scalar` can write it.
+/// A response to `first`, an opening or a renewal in `context`, with
+/// `decision` under `psk`, as anyone holding the responder's X25519 `scalar`
+/// can write it.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 pub(crate) fn forged_response(
@@ -295,7 +309,7 @@ pub(crate) fn forged_response(
     decision: [u8; 3],
 ) -> alloc::vec::Vec<u8> {
     let mut prologue = [0u8; PROLOGUE_MAX];
-    let prologue = context.prologue(messages::TYPE_RENEWAL, &mut prologue);
+    let prologue = context.prologue(first[1], &mut prologue);
     let params: snow::params::NoiseParams =
         "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
     let mut responder = snow::Builder::new(params)

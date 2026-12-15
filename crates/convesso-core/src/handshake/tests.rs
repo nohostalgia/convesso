@@ -309,8 +309,18 @@ fn decisions_decode_strictly() {
         decode_decision(&[2, 1, 0]),
         Err(DecisionError::AcceptWithCode)
     );
+    // BUSY, with the wait before trying again, little-endian.
+    assert_eq!(decode_decision(&[3, 0, 0]), Ok(WireDecision::Busy(0)));
     assert_eq!(
-        decode_decision(&[3, 0, 0]),
+        decode_decision(&[3, 0x88, 0x13]),
+        Ok(WireDecision::Busy(5000))
+    );
+    assert_eq!(
+        messages::encode_decision(WireDecision::Busy(5000)),
+        [3, 0x88, 0x13]
+    );
+    assert_eq!(
+        decode_decision(&[4, 0, 0]),
         Err(DecisionError::UnknownStatus)
     );
     assert_eq!(
@@ -1377,7 +1387,7 @@ fn run_transcript(transcript: &Transcript) -> Value {
         SOURCE,
         t(1),
         &mut Fixed::with(transcript.decision),
-        |_, _, _| {
+        |_, _, _, _| {
             if live {
                 Standing::LiveKeys(resumption.clone())
             } else {
@@ -2486,6 +2496,94 @@ fn a_renewal_takes_each_decision_under_its_own_key() {
     }
 }
 
+/// Scenario: a forged BUSY keeps the floor, and a chain of BUSY stops at
+/// the dial's end. Anyone who computes the responder's X25519 key answers
+/// each of A's first contacts BUSY, asking to come back after 1 ms: each
+/// next attempt waits at least 250 ms and at most 100 ms more, nothing goes
+/// before it, and the dial gives up at 15 s, saying BUSY.
+#[test]
+fn a_forged_busy_keeps_the_floor_and_a_chain_of_busy_ends_with_the_dial() {
+    let mut entropy = TestEntropy(31);
+    let (mut dial, mut first) = dial(&mut entropy, None);
+    let id = identity(INITIATOR);
+    let mut out = [0u8; 256];
+    let mut now = 1;
+    let mut attempts = 1;
+    loop {
+        let response = forged_response(&first, &NO_PSK, [3, 1, 0]);
+        assert!(matches!(
+            dial.handle(&id, &response, t(now)),
+            DialEvent::Ignored
+        ));
+        let due = dial.next_due().unwrap().as_millis();
+        let give_up = u64::try_from(GIVE_UP_AFTER.as_millis()).unwrap();
+        assert!(
+            due == give_up || (now + 250..=now + 350).contains(&due),
+            "{now} -> {due}"
+        );
+        assert!(matches!(
+            dial.poll(&id, t(due - 1), &mut entropy, &mut out),
+            DialPoll::Wait(_)
+        ));
+        match dial.poll(&id, t(due), &mut entropy, &mut out) {
+            DialPoll::Send(len) => {
+                first = out[..len].to_vec();
+                attempts += 1;
+                now = due + 1;
+            }
+            DialPoll::Failed(error) => {
+                assert_eq!(due, give_up);
+                assert_eq!(error, DialError::Refused(RefusalCode::BUSY));
+                break;
+            }
+            DialPoll::Wait(_) => panic!("due at {due}"),
+        }
+    }
+    assert!(
+        (15_000 / 351..=15_000 / 250).contains(&attempts),
+        "{attempts}"
+    );
+}
+
+/// Scenario: two initiators told the same BUSY at the same instant do not
+/// come back together: each adds its own jitter.
+#[test]
+fn two_initiators_told_busy_come_back_apart() {
+    let comes_back = |seed| {
+        let mut entropy = TestEntropy(seed);
+        let (mut dial, first) = dial(&mut entropy, None);
+        let response = forged_response(&first, &NO_PSK, [3, 0xE8, 0x03]);
+        assert!(matches!(
+            dial.handle(&identity(INITIATOR), &response, t(10)),
+            DialEvent::Ignored
+        ));
+        dial.next_due().unwrap().as_millis()
+    };
+    let (one, two) = (comes_back(1), comes_back(2));
+    for at in [one, two] {
+        assert!((1010..=1110).contains(&at), "{at}");
+    }
+    assert_ne!(one, two);
+}
+
+/// Scenario: a dial told BUSY 10 seconds into its 15 draws its jitter on a
+/// third of the 100 ms, whatever its draw: a dial that waited longer is
+/// likelier to come back first.
+#[test]
+fn a_jitter_shrinks_as_the_dial_runs() {
+    for seed in 0..32 {
+        let mut entropy = TestEntropy(seed);
+        let (mut dial, first) = dial(&mut entropy, None);
+        let response = forged_response(&first, &NO_PSK, [3, 0xE8, 0x03]);
+        assert!(matches!(
+            dial.handle(&identity(INITIATOR), &response, t(10_000)),
+            DialEvent::Ignored
+        ));
+        let at = dial.next_due().unwrap().as_millis();
+        assert!((11_000..=11_033).contains(&at), "seed {seed}: {at}");
+    }
+}
+
 /// A dial from `INITIATOR`, a renewal or an opening, answered by a responder
 /// standing as `stands`; returns the response's decision bytes, what the
 /// initiator concluded, and whether the responder's pending handshake opens.
@@ -2524,7 +2622,7 @@ fn renewal_round(renewal: bool, stands: Standing) -> (Option<[u8; 3]>, DialEvent
         SOURCE,
         t(1),
         &mut Fixed::accept(),
-        |_, _, _| stands.clone(),
+        |_, _, _, _| stands.clone(),
         &mut entropy,
         &mut answer,
     );

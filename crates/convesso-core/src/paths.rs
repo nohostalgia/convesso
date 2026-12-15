@@ -374,6 +374,105 @@ impl AttemptBudget {
     }
 }
 
+/// The most probes a probing window sends: [`PROBE_ROUNDS`] to each of at
+/// most [`MAX_CANDIDATES`] addresses.
+pub const WINDOW_PROBES: usize = PROBE_ROUNDS.len() * MAX_CANDIDATES;
+
+/// A probing window (`PROTOCOL.md §7`): the addresses a session probed since
+/// it began, each counted once however often the peer's lists drop and name it
+/// again, and the probes each took. At most [`MAX_CANDIDATES`] addresses, at
+/// most [`PROBE_ROUNDS`]' length of probes each.
+///
+/// An address is kept as a 4-byte digest: two addresses that share one share
+/// their count, so a collision only spends fewer probes, never more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeWindow {
+    pub(crate) started: Instant,
+    /// This endpoint's network epoch when it began.
+    pub(crate) epoch: u16,
+    digests: [u32; MAX_CANDIDATES],
+    sent: [u8; MAX_CANDIDATES],
+    len: u8,
+}
+
+impl ProbeWindow {
+    pub(crate) const fn new(started: Instant, epoch: u16) -> Self {
+        Self {
+            started,
+            epoch,
+            digests: [0; MAX_CANDIDATES],
+            sent: [0; MAX_CANDIDATES],
+            len: 0,
+        }
+    }
+
+    fn slot(&self, address: SocketAddr) -> Option<usize> {
+        let digest = digest(address);
+        self.digests
+            .get(..usize::from(self.len))
+            .unwrap_or_default()
+            .iter()
+            .position(|d| *d == digest)
+    }
+
+    /// Whether `address` was counted in this window.
+    pub(crate) fn holds(&self, address: SocketAddr) -> bool {
+        self.slot(address).is_some()
+    }
+
+    /// Whether a probe to `address` may still go in this window.
+    pub(crate) fn room_for(&self, address: SocketAddr) -> bool {
+        self.slot(address)
+            .map_or(usize::from(self.len) < MAX_CANDIDATES, |slot| {
+                self.sent
+                    .get(slot)
+                    .is_some_and(|sent| usize::from(*sent) < PROBE_ROUNDS.len())
+            })
+    }
+
+    /// Counts a probe to `address`, if one may still go; returns whether.
+    pub(crate) fn take(&mut self, address: SocketAddr) -> bool {
+        if !self.room_for(address) {
+            return false;
+        }
+        let slot = self.slot(address).unwrap_or_else(|| {
+            let slot = usize::from(self.len);
+            if let Some(d) = self.digests.get_mut(slot) {
+                *d = digest(address);
+            }
+            self.len += 1;
+            slot
+        });
+        if let Some(sent) = self.sent.get_mut(slot) {
+            *sent += 1;
+        }
+        true
+    }
+}
+
+/// A 4-byte digest of an address and port (FNV-1a): not a secret, only a
+/// compact key for a window's count.
+fn digest(address: SocketAddr) -> u32 {
+    let address = canonical(address);
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut eat = |byte: u8| {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    };
+    match address.ip() {
+        IpAddr::V4(ip) => {
+            eat(4);
+            ip.octets().into_iter().for_each(&mut eat);
+        }
+        IpAddr::V6(ip) => {
+            eat(6);
+            ip.octets().into_iter().for_each(&mut eat);
+        }
+    }
+    address.port().to_le_bytes().into_iter().for_each(&mut eat);
+    hash
+}
+
 /// How long the probe that checks a stale direct path waits for its answer
 /// before the path is taken for lost. Only on use.
 pub const CHECK_WITHIN: Duration = Duration::from_millis(2000);
@@ -487,6 +586,8 @@ pub(crate) struct PeerPaths {
     pub(crate) last_attempt: Option<Instant>,
     /// The attempts this session may still start.
     pub(crate) budget: AttemptBudget,
+    /// The probing window the session's probes count in.
+    pub(crate) window: Maybe<ProbeWindow>,
     pub(crate) direct: Maybe<Direct>,
     /// A probe to check a stale direct path is owed (`None` sent), or was
     /// sent with this nonce at this instant.
@@ -514,6 +615,7 @@ impl PeerPaths {
             attempt: Maybe::None,
             last_attempt: None,
             budget: AttemptBudget::new(),
+            window: Maybe::None,
             direct: Maybe::None,
             check: Maybe::None,
             announced: PathKind::Relayed,
@@ -524,6 +626,32 @@ impl PeerPaths {
             peer_symmetric: false,
             heard_probe: false,
         }
+    }
+
+    /// Readies the window an attempt starting at `now` probes in, this
+    /// endpoint's network at `epoch`; returns whether any of the peer's
+    /// candidates may still be probed in it. A new window opens, at the first
+    /// attempt or [`ATTEMPT_EVERY`] after the last one began, only on a real
+    /// change: an address the last window did not count, or another network
+    /// here. The same list, or part of it, opens none.
+    pub(crate) fn ready_window(&mut self, now: Instant, epoch: u16) -> bool {
+        let candidates = self.candidates.as_slice();
+        let open = match self.window {
+            Maybe::None => true,
+            Maybe::Some(window) => {
+                now >= window.started.saturating_add(ATTEMPT_EVERY)
+                    && (window.epoch != epoch
+                        || candidates.iter().any(|c| !window.holds(c.address)))
+            }
+        };
+        if open {
+            self.window = Maybe::Some(ProbeWindow::new(now, epoch));
+        }
+        self.window.is_some_and(|window| {
+            candidates
+                .iter()
+                .any(|candidate| window.room_for(candidate.address))
+        })
     }
 
     /// The direct path to use at `now`: one that is fresh.

@@ -8,6 +8,7 @@
 //!   0x02 | 0x02 | responder index (8, LE) | initiator index (8, LE) | e (32)
 //!        | decision, encrypted (3 + 16)
 //! decision: 00 00 00 accept | 02 00 00 accept as new | 01 code-lo code-hi refuse
+//!           | 03 ms-lo ms-hi busy, try again after ms
 //! ```
 //!
 //! A first contact never carries a payload: type `0x05` and the decision
@@ -67,7 +68,7 @@ pub enum MessageError {
 pub enum DecisionError {
     /// Not 3 bytes.
     WrongLength,
-    /// The status byte is none of `0x00`, `0x01` and `0x02`.
+    /// The status byte is none of `0x00`, `0x01`, `0x02` and `0x03`.
     UnknownStatus,
     /// Acceptance, or acceptance as a new session, with a non-zero code.
     AcceptWithCode,
@@ -85,6 +86,10 @@ pub enum WireDecision {
     AcceptAsNew,
     /// `01` and the code, little-endian.
     Refuse(RefusalCode),
+    /// `03` and a wait in milliseconds, little-endian: no room for a session
+    /// now, and the responder expects some after that wait
+    /// (`PROTOCOL.md §5`).
+    Busy(u16),
 }
 
 /// A first contact, its header checked.
@@ -190,8 +195,8 @@ pub fn parse_response(packet: &[u8]) -> Result<Response<'_>, MessageError> {
 ///
 /// # Errors
 ///
-/// A [`DecisionError`] for anything but `00 00 00`, `02 00 00` and `01` with
-/// a non-zero code.
+/// A [`DecisionError`] for anything but `00 00 00`, `02 00 00`, `01` with a
+/// non-zero code, and `03` with any wait.
 pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> {
     match plaintext {
         [0x00, 0x00, 0x00] => Ok(WireDecision::Accept),
@@ -200,6 +205,7 @@ pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> 
         [0x01, lo, hi] => RefusalCode::from_wire(u16::from_le_bytes([*lo, *hi]))
             .map(WireDecision::Refuse)
             .ok_or(DecisionError::RefuseWithoutCode),
+        [0x03, lo, hi] => Ok(WireDecision::Busy(u16::from_le_bytes([*lo, *hi]))),
         [_, _, _] => Err(DecisionError::UnknownStatus),
         _ => Err(DecisionError::WrongLength),
     }
@@ -214,6 +220,10 @@ pub fn encode_decision(decision: WireDecision) -> [u8; DECISION_LEN] {
         WireDecision::Refuse(code) => {
             let [lo, hi] = code.get().to_le_bytes();
             [0x01, lo, hi]
+        }
+        WireDecision::Busy(wait) => {
+            let [lo, hi] = wait.to_le_bytes();
+            [0x03, lo, hi]
         }
     }
 }

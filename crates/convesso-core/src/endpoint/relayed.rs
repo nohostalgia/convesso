@@ -238,6 +238,9 @@ pub(crate) enum LinkState {
 /// The pinned relay and the state of the paths to it.
 pub(crate) struct RelayClient {
     address: Address,
+    /// How the relay's static KEM key is authenticated, as the application
+    /// pinned it.
+    pq: BoundPq,
     context: Context,
     reachable: bool,
     link: LinkState,
@@ -291,10 +294,11 @@ pub(crate) struct RelayClient {
 }
 
 impl RelayClient {
-    /// A client of `address`, not yet reachable.
-    fn new(address: Address, context: Context, now: Instant) -> Self {
+    /// A client of `address`, authenticated as `pq` says, not yet reachable.
+    fn new(address: Address, pq: BoundPq, context: Context, now: Instant) -> Self {
         Self {
             address,
+            pq,
             context,
             reachable: false,
             link: LinkState::None,
@@ -325,7 +329,7 @@ impl RelayClient {
     /// (reachable, the keep-alive interval) and nothing it learned: the old
     /// relay's link, if any, is asked closed without an event, and a reachable
     /// client asks for the new one at once.
-    fn replace(&mut self, address: Address, now: Instant) {
+    fn replace(&mut self, address: Address, pq: BoundPq, now: Instant) {
         let link_up = matches!(self.link, LinkState::Opening(_) | LinkState::Open { .. });
         *self = Self {
             reachable: self.reachable,
@@ -337,7 +341,7 @@ impl RelayClient {
             } else {
                 LinkState::None
             },
-            ..Self::new(address, self.context, now)
+            ..Self::new(address, pq, self.context, now)
         };
     }
 
@@ -641,29 +645,28 @@ pub(super) enum Answer {
 }
 
 /// On a client with a pinned relay: the application's policy, except in the
-/// relay context, which only the pinned relay can reach (it is bound) and which
-/// uses no PSK. Elsewhere, on a relay itself, the application's policy alone.
+/// relay context, which only the pinned relay can reach (it is bound), which
+/// uses no PSK, and whose static KEM key is authenticated as the relay was
+/// pinned. Elsewhere, on a relay itself, the application's policy alone.
 pub(super) struct RelayAware<'p, P> {
     pub(super) inner: &'p mut P,
-    pub(super) pinned: bool,
+    /// The pinned relay's binding, when one is pinned.
+    pub(super) pinned: Option<BoundPq>,
 }
 
 impl<P: Admission> Admission for RelayAware<'_, P> {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
-        if self.pinned && context == relay::CONTEXT {
-            // The pinned relay names no static KEM key yet: unauthenticated,
-            // explicitly.
-            Decision::Accept {
-                psk: None,
-                pq: BoundPq::EphemeralUnauthenticated,
-            }
+        if let Some(pq) = self.pinned
+            && context == relay::CONTEXT
+        {
+            Decision::Accept { psk: None, pq }
         } else {
             self.inner.admit(peer, context)
         }
     }
 
     fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<Psk> {
-        if self.pinned && context == relay::CONTEXT {
+        if self.pinned.is_some() && context == relay::CONTEXT {
             None
         } else {
             self.inner.psk(peer, context)
@@ -671,10 +674,10 @@ impl<P: Admission> Admission for RelayAware<'_, P> {
     }
 
     fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
-        if self.pinned && context == relay::CONTEXT {
-            // The pinned relay names no static KEM key yet: unauthenticated,
-            // explicitly.
-            BoundPq::EphemeralUnauthenticated
+        if let Some(pq) = self.pinned
+            && context == relay::CONTEXT
+        {
+            pq
         } else {
             self.inner.pq(peer, context)
         }
@@ -737,7 +740,7 @@ impl<C: Config> Endpoint<C> {
     pub(super) fn aware<'p, P: Admission>(&self, policy: &'p mut P) -> RelayAware<'p, P> {
         RelayAware {
             inner: policy,
-            pinned: self.relay.is_some(),
+            pinned: self.relay.as_ref().map(|relay| relay.pq),
         }
     }
 
@@ -752,19 +755,30 @@ impl<C: Config> Endpoint<C> {
         self.responder.serve(relay::CONTEXT, Access::Policy)
     }
 
-    /// Pins `relay`: this endpoint reaches peers it cannot reach directly
-    /// through it, and serves the relay context to it alone. As
-    /// [`Self::set_relay`] with a relay.
+    /// Pins `relay`, its static KEM key authenticated as `pq` says: this
+    /// endpoint reaches peers it cannot reach directly through it, and serves
+    /// the relay context to it alone. As [`Self::set_relay`] with a relay.
+    ///
+    /// `pq` is [`BoundPq::ExpectedHash`] of the relay's key when the
+    /// application knows it; [`BoundPq::EphemeralUnauthenticated`] leaves the
+    /// relay session open to an active attacker who breaks X25519 posing as
+    /// the relay (`PROTOCOL.md §6`).
     ///
     /// # Errors
     ///
     /// A [`ResponderError`] when the storage profile's contexts table is full.
-    pub fn pin_relay(&mut self, relay: Address, now: Instant) -> Result<(), ResponderError> {
-        self.set_relay(Some(relay), now)
+    pub fn pin_relay(
+        &mut self,
+        relay: Address,
+        pq: BoundPq,
+        now: Instant,
+    ) -> Result<(), ResponderError> {
+        self.set_relay(Some((relay, pq)), now)
     }
 
-    /// Replaces the pinned relay with `relay`, or, with `None`, removes it,
-    /// while the endpoint runs (`PROTOCOL.md §6`).
+    /// Replaces the pinned relay with `relay` and how its static KEM key is
+    /// authenticated, or, with `None`, removes it, while the endpoint runs
+    /// (`PROTOCOL.md §6`).
     ///
     /// Everything of the old relay goes: its relay session, dial and pending
     /// handshakes, its link (asked closed, with no relay-unavailable event),
@@ -772,7 +786,8 @@ impl<C: Config> Endpoint<C> {
     /// the new relay alone, or no longer served. A reachable endpoint asks for a
     /// link to the new relay at once. Sessions with peers are untouched: one
     /// last heard through the relay goes on through the new one. The relay
-    /// already pinned changes nothing.
+    /// already pinned, with the same binding, changes nothing; with another,
+    /// it is pinned anew.
     ///
     /// # Errors
     ///
@@ -780,20 +795,23 @@ impl<C: Config> Endpoint<C> {
     /// nothing is changed then.
     pub fn set_relay(
         &mut self,
-        relay: Option<Address>,
+        relay: Option<(Address, BoundPq)>,
         now: Instant,
     ) -> Result<(), ResponderError> {
         let context = Context::new(relay::CONTEXT).map_err(ResponderError::ContextTooLong)?;
-        let current = self.relay.as_ref().map(|client| client.address);
+        let current = self
+            .relay
+            .as_ref()
+            .map(|client| (client.address, client.pq));
         if current == relay {
             return Ok(());
         }
         // The relay context first: the one step that can be refused.
         match relay {
-            Some(address) => {
+            Some((address, pq)) => {
                 let access = Access::Bound {
                     peer: address.peer_id(),
-                    pq: BoundPq::EphemeralUnauthenticated,
+                    pq,
                 };
                 if self.responder.serves(&context) {
                     self.responder.set_access(&context, access)?;
@@ -805,7 +823,7 @@ impl<C: Config> Endpoint<C> {
                 self.responder.stop_serving(&context);
             }
         }
-        if let Some(old) = current {
+        if let Some((old, _)) = current {
             let old_peer = old.peer_id();
             self.remove_session((old_peer, context));
             self.responder
@@ -813,9 +831,9 @@ impl<C: Config> Endpoint<C> {
             self.forget_public();
         }
         match (relay, self.relay.as_mut()) {
-            (Some(address), Some(client)) => client.replace(address, now),
-            (Some(address), None) => {
-                self.relay = Maybe::Some(RelayClient::new(address, context, now))
+            (Some((address, pq)), Some(client)) => client.replace(address, pq, now),
+            (Some((address, pq)), None) => {
+                self.relay = Maybe::Some(RelayClient::new(address, pq, context, now))
             }
             (None, Some(client)) => {
                 if matches!(client.link, LinkState::Opening(_) | LinkState::Open { .. }) {
@@ -1038,6 +1056,7 @@ impl<C: Config> Endpoint<C> {
     /// holes it went through may be gone, so the next packet takes the relay,
     /// and one probe checks the path (`PROTOCOL.md §7`).
     pub fn network_changed(&mut self, now: Instant) {
+        self.own.epoch = self.own.epoch.wrapping_add(1);
         if let Some(relay) = self.relay.as_mut() {
             relay.reported_v4 = false;
             relay.reported_v6 = false;
@@ -1847,7 +1866,8 @@ impl<C: Config> Endpoint<C> {
         if let Some(sealed) = self.seal_relay_frame(frame_len, path, now, out)? {
             return Ok(Some(sealed));
         }
-        let dialling = self.dials.get(&key).is_some();
+        // A dial in progress, or its upgrade: the keys are coming.
+        let dialling = self.dials.get(&key).is_some() || self.upgrades.get(&key).is_some();
         let live = self
             .sessions
             .get(&key)
@@ -1867,7 +1887,6 @@ impl<C: Config> Endpoint<C> {
             // (`PROTOCOL.md §6`).
             Some(dial) => self.queues.replace(
                 key,
-                0,
                 |queued| attempt_of(dial_of, queued) == Some(dial),
                 frame,
             ),
@@ -2085,7 +2104,11 @@ impl<C: Config> Endpoint<C> {
         if let Some(poll) = self.ask_step(live, now, policy, entropy, out) {
             return Some(poll);
         }
-        let opening = self.dials.get(&key).is_some() || self.responder.pending_for(&key.0) > 0;
+        // A dial, its upgrade, or a handshake from the relay: the keys are
+        // coming.
+        let opening = self.dials.get(&key).is_some()
+            || self.upgrades.get(&key).is_some()
+            || self.responder.pending_for(&key.0) > 0;
         if register {
             if live {
                 if let Some(relay) = self.relay.as_mut() {

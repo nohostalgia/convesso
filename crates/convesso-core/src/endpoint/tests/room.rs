@@ -1,6 +1,7 @@
 //! Room on bounded tables (`PROTOCOL.md §5`, `§6`): indices that never outlive
 //! their owner, queues lent while reopening, idle sessions closed to make
-//! room, newcomers refused by name, and the pinned relay's reserved room.
+//! room, vouched sessions kept for their minimum stay, newcomers told BUSY,
+//! and the pinned relay's reserved room.
 
 use super::*;
 use crate::storage::Server;
@@ -431,10 +432,32 @@ fn an_idle_session_makes_room_and_its_peer_is_told() {
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 2);
 }
 
-/// Scenarios: held sessions are never evicted; a full board refuses a new
-/// peer by name; a send with no room is refused by name.
+/// Runs `mesh` from now to `until` (ms), 100 ms at a time.
+fn run_to<C: Config>(mesh: &mut Mesh<C>, until: u64) {
+    let mut ms = mesh.now;
+    while ms < until {
+        ms = (ms + 100).min(until);
+        mesh.at(ms);
+    }
+}
+
+/// The `ReopenFailed` events `node` was told for `session`.
+fn reopen_failures<C: Config>(mesh: &Mesh<C>, node: usize) -> Vec<DialError> {
+    mesh.nodes[node]
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            Ev::ReopenFailed(context, error) if context == b"session" => Some(*error),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Scenarios: held sessions are never evicted; a full board tells a new peer
+/// BUSY, which tries again and gives up at the dial's end; a send with no
+/// room is refused by name.
 #[test]
-fn a_held_board_refuses_a_newcomer_by_name() {
+fn a_held_board_tells_a_newcomer_busy() {
     let mut mesh: Mesh<Tiny> = Mesh::new(4);
     mesh.send(1, 0, b"from 1").unwrap();
     mesh.send(2, 0, b"from 2").unwrap();
@@ -443,11 +466,15 @@ fn a_held_board_refuses_a_newcomer_by_name() {
     mesh.at(10_000);
     mesh.send(3, 0, b"from 3").unwrap();
     assert!(!mesh.got(0, b"from 3"));
+    assert!(reopen_failures(&mesh, 3).is_empty(), "BUSY ends nothing");
+    run_to(&mut mesh, 10_000 + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
-    assert!(mesh.nodes[3].events.contains(&Ev::ReopenFailed(
-        b"session".to_vec(),
-        DialError::Refused(RefusalCode::CAPACITY_EXHAUSTED)
-    )));
+    assert_eq!(
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)],
+        "told at the dial's end"
+    );
     // The board itself cannot open a third.
     assert!(matches!(mesh.send(0, 3, b"to 3"), Err(SendError::Capacity)));
 }
@@ -467,13 +494,105 @@ fn a_known_peer_renews_on_a_full_board() {
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
 }
 
+// --- vouching ------------------------------------------------------------------------------
+
+/// Every node holds the toy KEM key, and node 0, the board, authenticates its
+/// peers for its application to verify (`VerifyUpperLayer`).
+fn verifying<C: Config>(mesh: &mut Mesh<C>) {
+    let key = ToyKem::new([0; SEED_LEN]).key_hash();
+    for node in &mut mesh.nodes {
+        node.endpoint.set_pq_key(Some(key));
+    }
+    let pq = crate::pq::BoundPq::VerifyUpperLayer;
+    mesh.nodes[0].policy.pq = pq;
+    mesh.nodes[0].policy.decision = Decision::Accept { psk: None, pq };
+}
+
+/// Node `i`'s application vouches for its session with node `j`, with the
+/// session's binding; returns whether it took.
+fn vouch<C: Config>(mesh: &mut Mesh<C>, i: usize, j: usize) -> bool {
+    let peer = mesh.nodes[j].endpoint.identity().unwrap().peer_id();
+    let now = mesh.t();
+    let endpoint = &mut mesh.nodes[i].endpoint;
+    let binding = endpoint.channel_binding(&peer, b"session").unwrap();
+    endpoint.vouch(&peer, b"session", &binding, now)
+}
+
+/// Scenario: a stranger the application never vouches for is closed at the
+/// expiry. The board vouches for peer 1; peer 3 takes the free slot and is
+/// never vouched for: 5 s after its session is confirmed, the board closes
+/// it with `0x0004` and is told, and peer 1 keeps its slot.
+#[test]
+fn a_stranger_never_vouched_for_is_closed_at_the_expiry() {
+    assert_eq!(CLOSE_NOT_VOUCHED.to_le_bytes(), [0x04, 0x00]);
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(vouch(&mut mesh, 0, 1));
+    mesh.at(1000);
+    mesh.send(3, 0, b"from 3").unwrap();
+    assert!(mesh.got(0, b"from 3"));
+    run_to(&mut mesh, 1000 + 4900);
+    assert_eq!(mesh.closes(0, CLOSE_NOT_VOUCHED, false), 0, "not before");
+    run_to(&mut mesh, 1000 + 5100);
+    assert_eq!(
+        mesh.closes(0, CLOSE_NOT_VOUCHED, false),
+        1,
+        "the board is told"
+    );
+    assert_eq!(
+        mesh.closes(3, CLOSE_NOT_VOUCHED, true),
+        1,
+        "and the stranger"
+    );
+    assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
+    let one = mesh.nodes[1].endpoint.identity().unwrap().peer_id();
+    assert!(mesh.nodes[0].endpoint.is_vouched(&one, b"session"));
+    assert_eq!(mesh.nodes[0].endpoint.session_count(), 1);
+}
+
+/// Scenario: a stranger evicts no vouched session. Peer 1 is vouched for;
+/// the stranger, peer 3, takes the free slot and is not. When peer 2 comes,
+/// the stranger goes, not peer 1. Peer 2 vouched for too, the stranger's
+/// next opening finds both within their stay: it is told BUSY, and nobody
+/// goes.
+#[test]
+fn a_stranger_evicts_no_vouched_session() {
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(vouch(&mut mesh, 0, 1));
+    mesh.at(1000);
+    mesh.send(3, 0, b"from 3").unwrap();
+    mesh.at(2000);
+    mesh.send(2, 0, b"from 2").unwrap();
+    assert!(mesh.got(0, b"from 2"));
+    assert!(vouch(&mut mesh, 0, 2));
+    assert_eq!(
+        mesh.closes(3, CLOSE_TO_MAKE_ROOM, true),
+        1,
+        "the stranger goes"
+    );
+    assert_eq!(mesh.closes(1, CLOSE_TO_MAKE_ROOM, true), 0);
+    mesh.at(3000);
+    mesh.send(3, 0, b"from 3 again").unwrap();
+    run_to(&mut mesh, 4900);
+    assert!(!mesh.got(0, b"from 3 again"), "BUSY within the stays");
+    assert_eq!(mesh.closes(1, CLOSE_TO_MAKE_ROOM, true), 0);
+    assert_eq!(mesh.closes(2, CLOSE_TO_MAKE_ROOM, true), 0);
+    assert!(reopen_failures(&mesh, 3).is_empty(), "the stranger waits");
+}
+
 // --- the relay's reserved room -------------------------------------------------------------
 
 /// Pins, on node `i`, a relay that is never reached.
 fn pin_unreachable_relay<C: Config>(mesh: &mut Mesh<C>, i: usize) {
     let relay = *identity(4).address();
     let now = mesh.t();
-    mesh.nodes[i].endpoint.pin_relay(relay, now).unwrap();
+    mesh.nodes[i]
+        .endpoint
+        .pin_relay(relay, crate::pq::BoundPq::EphemeralUnauthenticated, now)
+        .unwrap();
 }
 
 /// Scenario: peers cannot crowd out the relay. On a two-session board whose
@@ -497,10 +616,13 @@ fn the_last_session_slot_is_the_relays() {
     mesh.hold(0, 2);
     mesh.send(3, 0, b"from 3").unwrap();
     assert!(!mesh.got(0, b"from 3"));
-    assert!(mesh.nodes[3].events.contains(&Ev::ReopenFailed(
-        b"session".to_vec(),
-        DialError::Refused(RefusalCode::CAPACITY_EXHAUSTED)
-    )));
+    let start = mesh.now;
+    run_to(&mut mesh, start + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
+    assert_eq!(
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)]
+    );
 }
 
 /// Scenario: a peer's dial cannot take the relay's. With two dials and its
@@ -515,13 +637,13 @@ fn the_last_dial_is_the_relays() {
     assert!(matches!(mesh.send(0, 2, b"to 2"), Err(SendError::Capacity)));
 }
 
-/// Scenario: an upgrade that begins when the session can no longer be kept
-/// is answered with a close `0x0002`, and leaves the initiator holding no
-/// keys. Two first contacts reach a board with one free slot, both accepted;
-/// the first upgrade takes the slot, the application holds both sessions,
-/// and the second upgrade is closed: its dial fails with the code.
+/// Scenario: two newcomers are not accepted for one slot. Two first
+/// contacts reach a board with one free slot: the first is accepted, and its
+/// pending handshake claims the slot, so the second is told BUSY rather than
+/// accepted to be closed at its confirmation. The application holds both
+/// sessions it has: the second newcomer waits, then gives up saying BUSY.
 #[test]
-fn a_confirmation_without_room_is_closed() {
+fn two_newcomers_are_not_accepted_for_one_slot() {
     let mut mesh: Mesh<Tiny> = Mesh::new(4);
     mesh.send(1, 0, b"from 1").unwrap();
     mesh.hold(0, 1);
@@ -532,6 +654,37 @@ fn a_confirmation_without_room_is_closed() {
     mesh.hold(0, 2);
     mesh.release_to(3);
     assert!(mesh.got(0, b"from 2"));
+    assert!(!mesh.got(0, b"from 3"));
+    assert!(
+        reopen_failures(&mesh, 3).is_empty(),
+        "told BUSY, not closed"
+    );
+    let start = mesh.now;
+    run_to(&mut mesh, start + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
+    assert_eq!(
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)]
+    );
+}
+
+/// Scenario: an upgrade that begins when the session can no longer be kept
+/// is answered with a close `0x0002`, and leaves the initiator holding no
+/// keys. A first contact reaches a board with one free slot and is
+/// accepted; before its upgrade begins, the board's own dial takes the slot,
+/// and the application holds both sessions: the upgrade is closed, and its
+/// dial fails with the code.
+#[test]
+fn a_confirmation_without_room_is_closed() {
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    mesh.send(1, 0, b"from 1").unwrap();
+    mesh.hold(0, 1);
+    mesh.holding.push(3);
+    mesh.send(3, 0, b"from 3").unwrap();
+    mesh.send(0, 2, b"to 2").unwrap();
+    assert!(mesh.got(2, b"to 2"));
+    mesh.hold(0, 2);
+    mesh.release_to(3);
     assert!(!mesh.got(0, b"from 3"));
     assert!(
         mesh.nodes[3].events.contains(&Ev::ReopenFailed(
@@ -649,8 +802,14 @@ fn a_full_farewell_queue_leaves_no_room() {
             None,
             farewell_free,
             &newcomer,
+            mesh.t(),
+            || 0,
         )
     };
     assert!(matches!(room_with(true), Room::Evict(_)));
-    assert_eq!(room_with(false), Room::Full);
+    // The next poll sends the closes waiting: the newcomer tries again soon.
+    assert_eq!(
+        room_with(false),
+        Room::Full(Some(mesh.t().saturating_add(crate::handshake::BUSY_FLOOR)))
+    );
 }

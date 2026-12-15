@@ -319,7 +319,15 @@ fn an_idle_month_without_a_link_costs_nothing() {
 
 /// A relay with key 4 of the vectors, where the world's has key 0.
 fn second_relay() -> Relay<Open, TestEntropy> {
-    Relay::new(identity(4), Open, TestEntropy(44), Config::default(), t(0)).unwrap()
+    Relay::new(
+        identity(4),
+        super::world::relay_pq_key(&identity(4)),
+        Open,
+        TestEntropy(44),
+        Config::default(),
+        t(0),
+    )
+    .unwrap()
 }
 
 /// Three clients: 0 talks to 1 through the relay, 1 reachable, and to 2 on a

@@ -12,8 +12,9 @@ publish = false
 convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["alloc"] }
 
 [dev-dependencies]
-# Tests put arbitrary packets through the relay, with `through_relay`.
-convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["alloc", "ed25519-seed", "testing"] }
+# Tests put arbitrary packets through the relay, with `through_relay`, and
+# run upgrades with the toy KEM, which only tests may name.
+convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["alloc", "ed25519-seed", "testing", "toy-kem"] }
 # Reliable messages in the simulated world.
 convesso-stream = { path = "../convesso-stream", version = "0.0.0", features = ["alloc"] }
 proptest.workspace = true

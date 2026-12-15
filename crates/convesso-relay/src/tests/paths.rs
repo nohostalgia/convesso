@@ -202,8 +202,9 @@ fn a_hint_given_mid_dial_is_used() {
     let connected = world
         .when(0, &Ev::Connected(world.clients[1].peer_id()))
         .unwrap();
+    // The handshake's round trip, then the upgrade's.
     assert!(
-        connected - start < 2000 + 4 * world.delay.max(1),
+        connected - start <= 2000 + 4 * world.delay.max(1),
         "{}",
         connected - start
     );

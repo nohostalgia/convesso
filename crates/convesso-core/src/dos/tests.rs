@@ -391,7 +391,7 @@ fn a_flood_of_operations_is_bounded_on_mcu() {
     assert!(granted.len() <= 32 + 600, "{} in the minute", granted.len());
 }
 
-/// Scenario: one peer's operations: 8 at once, then one every 5 seconds,
+/// Scenario: one peer's operations: 8 at once, then one every 2 seconds,
 /// whatever the other peers do; the refusal says when a token comes.
 #[test]
 fn a_peer_draws_on_its_own_bucket() {
@@ -400,12 +400,12 @@ fn a_peer_draws_on_its_own_bucket() {
     for _ in 0..8 {
         assert!(rates.take::<crate::storage::Mcu>(a, t(0)).is_ok());
     }
-    assert_eq!(rates.take::<crate::storage::Mcu>(a, t(0)), Err(t(5_000)));
+    assert_eq!(rates.take::<crate::storage::Mcu>(a, t(0)), Err(t(2_000)));
     assert!(rates.take::<crate::storage::Mcu>(b, t(0)).is_ok());
-    assert!(rates.take::<crate::storage::Mcu>(a, t(5_000)).is_ok());
+    assert!(rates.take::<crate::storage::Mcu>(a, t(2_000)).is_ok());
     // An operation the driver did not run gives its token back.
     rates.refund::<crate::storage::Mcu>(a);
-    assert!(rates.take::<crate::storage::Mcu>(a, t(5_000)).is_ok());
+    assert!(rates.take::<crate::storage::Mcu>(a, t(2_000)).is_ok());
 }
 
 crate::profile! {

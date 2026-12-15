@@ -30,3 +30,4 @@ mod paths;
 mod recovery;
 mod relay;
 mod simulation;
+mod upgrade;

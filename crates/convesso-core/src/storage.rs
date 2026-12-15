@@ -788,7 +788,7 @@ pub trait Config {
     /// How many such operations at once over all peers.
     const KEM_BURST: u32;
     /// KEM operations a second for one peer's upgrades, over all its
-    /// sessions, in thousandths: 200 is one every 5 seconds.
+    /// sessions, in thousandths: 500 is one every 2 seconds.
     const PEER_KEM_MILLIRATE: u32;
     /// How many such operations at once for one peer.
     const PEER_KEM_BURST: u32;
@@ -1060,11 +1060,12 @@ impl Mcu {
         // 10 a second keeps a C3's KEM time under 10% of its CPU; 32 at
         // once lets 8 peers open with static keys on both sides, four
         // operations each. One peer: 8 at once, an opening with each of its
-        // operations done again for a loss, then one every 5 seconds, ample
-        // for a renewal every 120 (`PROTOCOL.md §4`).
+        // operations done again for a loss, then one every 2 seconds: a
+        // member evicted to make room reopens about every 10, four operations
+        // each time (`PROTOCOL.md §4`).
         kem_rate_per_second: 10,
         kem_burst: 32,
-        peer_kem_millirate: 200,
+        peer_kem_millirate: 500,
         peer_kem_burst: 8,
     };
 }

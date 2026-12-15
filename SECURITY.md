@@ -21,6 +21,13 @@ and credit in the advisory if you want it.
   replayed to a responder that no longer remembers its sender, and loses its secrecy if the
   responder's key is ever stolen. It arrives marked unconfirmed. A context carries none unless the
   application declares it (DESIGN.md §3).
+- **A vouched member holds a slot for its minimum stay.** On a full session table, a session the
+  application vouched for keeps its slot against newcomers for 5 seconds from its first vouch, and
+  a newcomer is told BUSY with when to come back (PROTOCOL.md §5). A member, once vouched for, can
+  so delay a newcomer by up to 5 seconds a turn; it gains no slot it could not otherwise have, and
+  it may then be closed like any other. A BUSY is authenticated by the classical keys alone: whoever
+  breaks X25519 can forge one, and an initiator honours its wait only between 250 ms and 5 s,
+  within its dial's 15 s.
 - **An open relay carries anyone's packets.** A relay starts only when its configuration names
   the client keys it serves, or says `open = true`. An open relay is reachable by anyone who knows
   its key, within its limits; that is the operator's choice, and not a vulnerability.

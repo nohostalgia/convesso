@@ -40,13 +40,14 @@ bytes and the next deadline come out.
   so a device with a heap chooses its slots without a rebuild and its heap does not fragment.
   When a table is full, the core returns a named error instead of growing.
 - **A bounded endpoint serves more peers than it has slots.** When a new peer needs a slot, the
-  session least recently active is closed to make room, whatever its age, with an authenticated
-  close that tells the peer why. A peer whose close is lost learns it from its next packet, which
+  session least recently active among those the application has not vouched for is closed to make
+  room, whatever its age, with an authenticated close that tells the peer why; a vouched session
+  goes only once it has stayed 5 seconds, so that members take turns rather than thrash. A peer whose close is lost learns it from its next packet, which
   is answered with the unknown index, and renews at once: losing a session costs about two round
   trips, not minutes. So four slots serve any number of peers, and slow down only when more are
   active at once than there are slots. An application holds the sessions it keeps, and those are
-  never closed. When no session can make room, a first contact is refused by name rather than
-  accepted and dropped. The pinned relay keeps a session slot, a pending handshake and, while
+  never closed. When no session can make room, a first contact is told BUSY, with when to come
+  back, rather than accepted and dropped. The pinned relay keeps a session slot, a pending handshake and, while
   its session has no keys, a dial that peers cannot take: whatever the peers do, the relay can
   reach the device. A bounded profile keeps no table of the indices peers put in packets: an index is found
   among the sessions and dials that hold it, so none can outlive its owner. The queue a session

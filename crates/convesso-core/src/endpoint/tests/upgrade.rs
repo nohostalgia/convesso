@@ -36,6 +36,10 @@ struct Side {
     computing: Option<(u64, KemRequest)>,
     /// When it was told it is connected, in [`Pair::run_for`].
     connected_at: Option<u64>,
+    /// Whether its application vouches for each session that waits for it,
+    /// having verified its binding, as an application under
+    /// `VerifyUpperLayer` does: at each poll.
+    vouches: bool,
     /// How long a frame takes its relay's TCP link, when the test models
     /// the link; and until when the link is busy.
     link_frame: u64,
@@ -72,6 +76,7 @@ impl Side {
             kem_delay: 0,
             computing: None,
             connected_at: None,
+            vouches: true,
             link_frame: 0,
             link_busy_until: 0,
             on_link: Vec::new(),
@@ -80,6 +85,14 @@ impl Side {
 
     fn peer_id(&self) -> PeerId {
         self.endpoint.identity().unwrap().peer_id()
+    }
+
+    /// Vouches, at `now`, for each session that waits for a vouch, with its
+    /// binding, when its application does.
+    fn vouch_all(&mut self, now: Instant) {
+        if self.vouches {
+            super::vouch_waiting(&mut self.endpoint, now);
+        }
     }
 
     /// Authenticates the other side as `pq` says, dialling or answering.
@@ -204,6 +217,7 @@ impl Pair {
     fn poll(&mut self, a: bool, queue: &mut VecDeque<(bool, Vec<u8>)>) -> bool {
         let now = self.t();
         let side = if a { &mut self.a } else { &mut self.b };
+        side.vouch_all(now);
         let mut moved = false;
         loop {
             let mut out = [0u8; 2048];
@@ -1340,7 +1354,10 @@ fn a_burst_leaves_at_the_pace_of_the_link() {
     pair.a.link_frame = 5;
     let address = *pair.b.endpoint.identity().unwrap().address();
     let now = pair.t();
-    pair.a.endpoint.pin_relay(address, now).unwrap();
+    pair.a
+        .endpoint
+        .pin_relay(address, crate::pq::BoundPq::EphemeralUnauthenticated, now)
+        .unwrap();
     pair.a.endpoint.set_reachable(true, now);
     pair.run_for(VecDeque::new(), LATENCY, 5_000, &mut clean);
     // The relay session's upgrade completes: B, which is no relay, answers
@@ -1614,6 +1631,118 @@ fn a_dormant_session_reopens_with_the_whole_upgrade() {
     assert!(resumption(&pair, true).is_some());
 }
 
+// --- vouching ----------------------------------------------------------------
+
+/// When `side` vouched for its session with `peer`, if it did.
+fn vouched_at(side: &Side, peer: PeerId) -> Option<u64> {
+    let session = side.endpoint.sessions.get(&(peer, ctx()))?;
+    session.vouched_at.map(Instant::as_millis)
+}
+
+/// Scenario: a vouch with an old binding is ignored. A's application does
+/// not vouch by itself here. The session goes dormant and reopens with a new
+/// binding: a vouch with the first is ignored, and with the new one taken.
+/// A vouch with no session, or in another context, takes nothing either.
+#[test]
+fn a_vouch_with_an_old_binding_is_ignored() {
+    let mut pair = authenticated();
+    pair.a.vouches = false;
+    let (_, b) = pair.ids();
+    pair.a_sends(b"one", &mut clean);
+    let old = pair.binding(b"session");
+    let now = pair.t();
+    assert!(pair.a.endpoint.vouch(&b, b"session", &old, now));
+    pair.at(181_000, &mut clean);
+    pair.now = 200_000;
+    pair.a_sends(b"two", &mut clean);
+    let new = pair.binding(b"session");
+    assert_ne!(new, old);
+    assert_eq!(
+        vouched_at(&pair.a, b),
+        None,
+        "a new connection starts unvouched"
+    );
+    let now = pair.t();
+    assert!(
+        !pair.a.endpoint.vouch(&b, b"session", &old, now),
+        "the old binding"
+    );
+    assert!(
+        !pair.a.endpoint.vouch(&b, b"other", &new, now),
+        "another context"
+    );
+    assert!(!pair.a.endpoint.is_vouched(&b, b"session"));
+    assert!(pair.a.endpoint.vouch(&b, b"session", &new, now));
+    assert_eq!(vouched_at(&pair.a, b), Some(200_000));
+}
+
+/// Scenario: a session under `ExpectedHash` is vouched for by itself. A
+/// expects B's key by its hash and its application vouches for nothing:
+/// once the upgrade is confirmed, the session is vouched for, from then, and
+/// never closed for want of a vouch.
+#[test]
+fn an_expected_hash_vouches_by_itself() {
+    let mut pair = Pair::new();
+    let b_key = pair.b.kem.key_hash();
+    pair.a.authenticates(BoundPq::ExpectedHash(b_key));
+    pair.a.vouches = false;
+    let (_, b) = pair.ids();
+    pair.now = 1000;
+    pair.a_sends(b"one", &mut clean);
+    assert_eq!(vouched_at(&pair.a, b), Some(1000));
+    pair.at(20_000, &mut clean);
+    assert!(!pair.a.events.iter().any(|ev| matches!(ev, Ev::Closed(..))));
+}
+
+/// Scenario: a vouch survives the renewal at 120 s. Both sides vouch when
+/// connected; the renewal past 120 s keeps the vouch and the instant it was
+/// given, at both ends.
+#[test]
+fn a_vouch_survives_the_renewal() {
+    let mut pair = authenticated();
+    let (a, b) = pair.ids();
+    a_keeps_sending(&mut pair, 0, 100, &mut clean);
+    let at = (vouched_at(&pair.a, b), vouched_at(&pair.b, a));
+    assert!(at.0.is_some() && at.1.is_some());
+    let resumed = resumption(&pair, true);
+    let mut seen = Seen::default();
+    a_keeps_sending(&mut pair, 110, 150, &mut recording(&mut seen, 0));
+    assert_eq!(seen.contacts, [crate::handshake::messages::TYPE_RENEWAL]);
+    assert_ne!(resumption(&pair, true), resumed, "renewed");
+    assert_eq!((vouched_at(&pair.a, b), vouched_at(&pair.b, a)), at);
+}
+
+/// Scenario: a renewal that becomes an opening keeps the vouch with the same
+/// static key. B restarted: it answers A's renewal `02 00 00`, and proves the
+/// key A authenticated. A's vouch stays, from when it was given, under the
+/// new binding.
+#[test]
+fn a_renewal_become_an_opening_with_the_same_key_keeps_the_vouch() {
+    let mut pair = verified(true);
+    let (_, b) = pair.ids();
+    let at = vouched_at(&pair.a, b);
+    assert!(at.is_some());
+    let binding = pair.binding(b"session");
+    restart_b(&mut pair, b_seed());
+    a_keeps_sending(&mut pair, 110, 130, &mut clean);
+    assert_ne!(pair.binding(b"session"), binding, "opened afresh");
+    assert_eq!(vouched_at(&pair.a, b), at);
+}
+
+/// Scenario: a renewal that becomes an opening with another static key clears
+/// the vouch. B is replaced by a party with another ML-KEM key, which answers
+/// A's renewal `02 00 00`: A's session is no longer vouched for.
+#[test]
+fn a_renewal_become_an_opening_with_another_key_clears_the_vouch() {
+    let mut pair = verified(false);
+    let (_, b) = pair.ids();
+    assert!(pair.a.endpoint.is_vouched(&b, b"session"));
+    restart_b(&mut pair, [9; SEED_LEN]);
+    pair.now = 110_000;
+    pair.a_sends(b"two", &mut clean);
+    assert!(!pair.a.endpoint.is_vouched(&b, b"session"));
+}
+
 // --- the rate of upgrades ---------------------------------------------------
 
 /// Scenario: a peer's retransmissions draw on its bucket. A's ephemeral key
@@ -1655,6 +1784,11 @@ crate::profile! {
     Board: Mcu { sessions: 8, dials: 8, upgrades: 8, hints: 8, queues: 8 }
 }
 
+crate::profile! {
+    /// A board with room for eight sessions and one upgrade at a time.
+    Narrow: Mcu { sessions: 8, dials: 8, upgrades: 1, hints: 8, queues: 8 }
+}
+
 /// The peer that `to`, a direct address, names among `peers`.
 fn route(peers: &[super::Peer<Mcu>], to: To) -> usize {
     match to {
@@ -1669,14 +1803,15 @@ fn route(peers: &[super::Peer<Mcu>], to: To) -> usize {
 /// Carries packets between `board` and `peers` at `now`, from `queue` on,
 /// until nothing moves: each packet with whether the board sent it, and
 /// which peer sent or receives it. Returns the renewals the board sent.
-fn settle_star(
-    board: &mut super::Peer<Board>,
+fn settle_star<C: Config>(
+    board: &mut super::Peer<C>,
     peers: &mut [super::Peer<Mcu>],
     mut queue: VecDeque<(bool, usize, Vec<u8>)>,
     now: Instant,
 ) -> usize {
     let mut renewals = 0;
     for _ in 0..100_000 {
+        super::vouch_waiting(&mut board.endpoint, now);
         loop {
             let mut out = [0u8; 2048];
             match poll_kem(
@@ -1802,6 +1937,79 @@ fn ordinary_upgrades_are_never_limited() {
         "{:?}",
         board.events
     );
+}
+
+/// Scenario: a handshake with no room for its upgrade waits for one. A
+/// board with room for one upgrade at a time is dialled by three peers at
+/// once: the first upgrade packets over the bound are dropped, their
+/// handshakes kept pending, and each gets in on its initiator's
+/// retransmission. Every datagram arrives, and no dial fails.
+#[cfg(feature = "ed25519-seed")]
+#[test]
+fn a_handshake_with_no_room_for_its_upgrade_waits_for_one() {
+    let board_source = [10, 0, 0, 1, 0, 1];
+    let mut board: super::Peer<Narrow> = super::Peer::new(seeded(1000), board_source, 100);
+    let board_address = board.address();
+    let board_id = board.endpoint.identity().unwrap().peer_id();
+    let mut peers: Vec<super::Peer<Mcu>> = (0..3u8)
+        .map(|i| {
+            super::Peer::new(
+                seeded(u32::from(i)),
+                [10, 0, 1, i, 0, 1],
+                200 + u64::from(i),
+            )
+        })
+        .collect();
+    let mut queue = VecDeque::new();
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.endpoint
+            .set_hints(board_id, &[&board_source], Instant::from_millis(0))
+            .unwrap();
+        let mut out = [0u8; 2048];
+        let output = peer
+            .endpoint
+            .send(
+                Target::Address(&board_address),
+                b"session",
+                b"hello",
+                PATH,
+                Instant::from_millis(0),
+                &mut peer.policy,
+                &mut peer.entropy,
+                &mut out,
+            )
+            .unwrap();
+        if let Output::Transmit { len, .. } = output {
+            queue.push_back((false, i, out[..len].to_vec()));
+        }
+    }
+    let datagrams = |board: &super::Peer<Narrow>| {
+        board
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, Ev::Datagram(..)))
+            .count()
+    };
+    let mut all_at = None;
+    for ms in (0..5000u64).step_by(10) {
+        settle_star(&mut board, &mut peers, queue, Instant::from_millis(ms));
+        queue = VecDeque::new();
+        if all_at.is_none() && datagrams(&board) == 3 {
+            all_at = Some(ms);
+        }
+    }
+    let all_at = all_at.expect("every datagram arrives");
+    assert!(all_at >= 250, "a retransmission was needed: {all_at} ms");
+    for peer in &peers {
+        assert!(
+            !peer
+                .events
+                .iter()
+                .any(|ev| matches!(ev, Ev::ReopenFailed(..))),
+            "{:?}",
+            peer.events
+        );
+    }
 }
 
 // --- the session's transport around the upgrade ------------------------------

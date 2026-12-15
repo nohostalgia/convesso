@@ -80,6 +80,10 @@ pub(crate) struct Own {
     unconfirmed_v6: Maybe<(SocketAddr, PeerId, Instant)>,
     /// The list peers are sent, with its generation.
     pub(crate) list: CandidateList,
+    /// This endpoint's network epoch: one more at each change of network or
+    /// of its list. A probing window opens again only on a change
+    /// (`PROTOCOL.md §7`).
+    pub(crate) epoch: u16,
 }
 
 impl Own {
@@ -96,6 +100,7 @@ impl Own {
             unconfirmed_v4: Maybe::None,
             unconfirmed_v6: Maybe::None,
             list: CandidateList::new(0),
+            epoch: 0,
         }
     }
 
@@ -577,6 +582,7 @@ impl<C: Config> Endpoint<C> {
         if list.as_slice() != self.own.list.as_slice() {
             list.generation = self.own.list.generation.wrapping_add(1);
             self.own.list = list;
+            self.own.epoch = self.own.epoch.wrapping_add(1);
             // Every live session owes the new list.
             self.sessions.touch_all();
         }
@@ -753,6 +759,7 @@ impl<C: Config> Endpoint<C> {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Option<Poll<Hop>> {
+        let epoch = self.own.epoch;
         let session = self.sessions.get_mut(&key)?;
         let paths = &mut session.paths;
         if check_lost_at(paths).is_some_and(|at| now >= at) {
@@ -764,7 +771,17 @@ impl<C: Config> Endpoint<C> {
         }
         let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
         // An attempt owed starts with one of the session's budget; without
-        // one, it stays owed until the budget has one again.
+        // one, it stays owed until the budget has one again. One whose window
+        // has no probe left for any candidate is not owed: it starts nothing
+        // and spends nothing.
+        if live
+            && paths.start_attempt
+            && !paths.candidates.as_slice().is_empty()
+            && paths.budget.ready(now)
+            && !paths.ready_window(now, epoch)
+        {
+            paths.start_attempt = false;
+        }
         let start = live
             && paths.start_attempt
             && (paths.candidates.as_slice().is_empty() || paths.budget.take(now));
@@ -786,7 +803,9 @@ impl<C: Config> Endpoint<C> {
                 paths.validated_after = Maybe::None;
             }
         }
-        if live
+        // The due probes of the attempt, each counted in the window: a
+        // candidate the window has no probe left for is passed over.
+        while live
             && let Some(attempt) = paths.attempt.as_mut()
             && attempt.next_due().is_some_and(|due| due <= now)
         {
@@ -798,12 +817,19 @@ impl<C: Config> Endpoint<C> {
                 attempt.stopped = true;
                 return None;
             };
-            let to = Hop::Direct(SourceKey::from_ip(candidate.address));
             attempt.next += 1;
             if usize::from(attempt.next) >= candidates.len() {
                 attempt.next = 0;
                 attempt.round += 1;
             }
+            if !paths
+                .window
+                .as_mut()
+                .is_some_and(|window| window.take(candidate.address))
+            {
+                continue;
+            }
+            let to = Hop::Direct(SourceKey::from_ip(candidate.address));
             paths.probes_sent += 1;
             let len = seal(&mut session.current, now, inner::PROBE, &nonce, out)?;
             return Some(Poll::Transmit { to, len });

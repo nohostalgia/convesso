@@ -326,7 +326,7 @@ fn handshake(case: &Value) -> Handshake {
             psk: app_psk,
             pq: BoundPq::EphemeralUnauthenticated,
         }),
-        |_, _, _| stands.clone(),
+        |_, _, _, _| stands.clone(),
         &mut Scripted(script),
         &mut response,
     ) else {

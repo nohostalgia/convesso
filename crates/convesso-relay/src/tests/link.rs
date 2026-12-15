@@ -563,7 +563,15 @@ fn stopping_is_not_unavailability() {
 
 /// A relay with nothing else: links opened on it directly, as a driver does.
 fn bare_relay(config: Config) -> crate::Relay<Open, TestEntropy> {
-    crate::Relay::new(identity(0), Open, TestEntropy(9), config, t(0)).unwrap()
+    crate::Relay::new(
+        identity(0),
+        super::world::relay_pq_key(&identity(0)),
+        Open,
+        TestEntropy(9),
+        config,
+        t(0),
+    )
+    .unwrap()
 }
 
 /// The bytes the relay wrote on link `id` since the last call, and whether it

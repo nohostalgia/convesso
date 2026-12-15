@@ -126,7 +126,16 @@ pub enum Standing {
     /// This side's own opening to the peer crossed this one, and wins: the
     /// first contact is met with silence, and the peer's dial yields.
     Ignore,
+    /// No keys, and no room for a session: an admitted initiator is answered
+    /// BUSY, to try again after this many milliseconds (`PROTOCOL.md §5`).
+    Busy(u16),
 }
+
+/// The handshakes a responder holds pending that open a session, other than
+/// the one it answers, for an endpoint to count against its room
+/// (`PROTOCOL.md §5`): it visits the peer and context of each, once a key,
+/// fresh ones alone.
+pub type Claims<'a> = &'a dyn Fn(&mut dyn FnMut(&PeerId, &Context));
 
 /// What a responder does with a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,7 +483,7 @@ impl<C: Config> Responder<C> {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
-        let standing = |_: &PeerId, _: &Context, _: bool| Standing::NoKeys;
+        let standing = |_: &PeerId, _: &Context, _: bool, _: Claims<'_>| Standing::NoKeys;
         self.handle_with(packet, source, now, admission, standing, entropy, out)
     }
 
@@ -494,7 +503,7 @@ impl<C: Config> Responder<C> {
         source: Source<'_>,
         now: Instant,
         admission: &mut impl Admission,
-        standing: impl FnMut(&PeerId, &Context, bool) -> Standing,
+        standing: impl FnMut(&PeerId, &Context, bool, Claims<'_>) -> Standing,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
@@ -527,7 +536,7 @@ impl<C: Config> Responder<C> {
         source: Source<'_>,
         now: Instant,
         admission: &mut impl Admission,
-        mut standing: impl FnMut(&PeerId, &Context, bool) -> Standing,
+        mut standing: impl FnMut(&PeerId, &Context, bool, Claims<'_>) -> Standing,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
@@ -609,16 +618,41 @@ impl<C: Config> Responder<C> {
         {
             return Silent;
         }
-        let stands = standing(&peer, &context, first.renewal);
+        self.expire(now);
+        // The other fresh openings pending, the newest of each key.
+        let pending = &self.pending;
+        let claims = |visit: &mut dyn FnMut(&PeerId, &Context)| {
+            pending.for_each(|_, held| {
+                if !held.fresh || !held.opens || (held.peer == peer && held.context == context) {
+                    return;
+                }
+                let mut newer = false;
+                pending.for_each(|_, other| {
+                    newer |= other.peer == held.peer
+                        && other.context == held.context
+                        && other.accepted > held.accepted;
+                });
+                if !newer {
+                    visit(&held.peer, &held.context);
+                }
+            });
+        };
+        let stands = standing(&peer, &context, first.renewal, &claims);
         if matches!(stands, Standing::Ignore) {
             return Silent;
         }
 
-        self.expire(now);
         let (mut decision, psk, accepted_pq) = match admission.admit(&peer, context.as_bytes()) {
             Decision::Accept { psk, pq } => (WireDecision::Accept, psk, Some(pq)),
             Decision::Refuse { code, psk } => (WireDecision::Refuse(code), psk, None),
         };
+        // Admitted, with no room for its session: BUSY, under the same key a
+        // refusal would be, and nothing kept.
+        if let Standing::Busy(wait) = stands
+            && decision == WireDecision::Accept
+        {
+            decision = WireDecision::Busy(wait);
+        }
         // A context bound to the peer names how it is authenticated; any
         // other, the acceptance.
         let pq = match access {

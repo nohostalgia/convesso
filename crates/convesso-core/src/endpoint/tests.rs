@@ -2162,6 +2162,146 @@ fn a_peer_that_moves_is_followed_at_once() {
     );
 }
 
+/// B's probes in its session with A, by probing window: when each window
+/// began and the probes B sent in it, `step` acting on the link every 100 ms
+/// up to `until`. A's probes and answers never arrive.
+fn probes_by_window(until: u64, mut step: impl FnMut(&mut Net, u64)) -> Vec<(u64, u32)> {
+    let mut net = Net::new();
+    net.a_sends(b"hello").unwrap();
+    net.drop_to_a = true;
+    let key = (net.a.peer_id(), ctx());
+    let probes = |net: &Net| net.b.endpoint.sessions.get(&key).unwrap().paths.probes_sent;
+    let mut windows: Vec<(u64, u32)> = Vec::new();
+    let mut ms = 0;
+    while ms <= until {
+        net.now = ms;
+        let before = probes(&net);
+        step(&mut net, ms);
+        net.settle();
+        let paths = &net.b.endpoint.sessions.get(&key).unwrap().paths;
+        if let Some(window) = paths.window.get() {
+            let started = window.started.as_millis();
+            if windows.last().map(|w| w.0) != Some(started) {
+                windows.push((started, 0));
+            }
+        }
+        if let Some(last) = windows.last_mut() {
+            last.1 += probes(&net) - before;
+        }
+        ms += 100;
+    }
+    windows
+}
+
+/// A sends B a list of `addresses` of `generation`.
+fn list_to_b(net: &mut Net, generation: u16, addresses: &[std::string::String]) {
+    let addresses: Vec<&str> = addresses.iter().map(std::string::String::as_str).collect();
+    let packet = crafted(net, inner::CANDIDATES, &candidates(generation, &addresses));
+    net.settle_with(VecDeque::from([(true, packet)]));
+}
+
+/// `count` addresses from `first` on.
+fn addresses(first: u32, count: u32) -> Vec<std::string::String> {
+    (first..first + count)
+        .map(|n| format!("198.51.{}.{}:9", n / 200, n % 200 + 1))
+        .collect()
+}
+
+/// Scenario: a list of seven, then the same with an eighth, costs 40 probes,
+/// not 47: the seven are counted once in the window, and only the eighth
+/// gets rounds of its own.
+#[test]
+fn seven_and_then_one_make_40_probes() {
+    let windows = probes_by_window(4_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 7)),
+        300 => list_to_b(net, 2, &addresses(0, 8)),
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40)]);
+}
+
+/// Scenario: lists beyond the bound make no more than 40 probes a window. A
+/// sends B a list of 8 new addresses every 100 ms for a minute: each window
+/// counts at most 8 addresses, and a window opens at most every 30 s.
+#[test]
+fn lists_beyond_the_bound_make_no_more_than_40_probes_a_window() {
+    let windows = probes_by_window(60_000, |net, ms| {
+        let n = u32::try_from(ms / 100).unwrap();
+        list_to_b(net, u16::try_from(n + 1).unwrap(), &addresses(n * 8, 8));
+    });
+    assert!(windows.len() >= 2, "{windows:?}");
+    assert!(windows.iter().all(|w| w.1 <= 40), "{windows:?}");
+    assert!(
+        windows
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].0 >= 30_000)
+    );
+}
+
+/// Scenario: an unreachable peer with a fixed list costs no more probes. The
+/// same list again after `ATTEMPT_EVERY`, then a part of it, and B's own use
+/// of the session, open no window.
+#[test]
+fn the_same_list_again_makes_no_probe() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => list_to_b(net, 2, &addresses(0, 8)),
+        32_000 => list_to_b(net, 3, &addresses(0, 4)),
+        33_000 => net.b_replies(b"in use").unwrap(),
+        _ => {}
+    });
+    // B's use sends one probe, and only one: the check of the stale path it
+    // last heard A on, not an attempt.
+    assert_eq!(windows, [(0, 40 + 1)]);
+}
+
+/// Scenario: a list with a new address after `ATTEMPT_EVERY` opens a window,
+/// where the current candidates start again with 5 rounds.
+#[test]
+fn a_new_address_after_attempt_every_opens_a_window() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => list_to_b(net, 2, &addresses(1, 8)),
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40), (31_000, 40)]);
+}
+
+/// Scenario: a change of this endpoint's network opens a window: B's next use
+/// of the session probes the same list again from where B is now.
+#[test]
+fn a_change_of_the_local_network_opens_a_window() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => {
+            let now = net.t();
+            net.b.endpoint.network_changed(now);
+            net.b_replies(b"from elsewhere").unwrap();
+        }
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40), (31_000, 40)]);
+}
+
+/// Scenario: a hostile peer alternating two lists of 8 addresses every
+/// 100 ms for 90 s costs no more than 40 probes a window, and windows at
+/// least 30 s apart.
+#[test]
+fn a_peer_alternating_two_lists_stays_within_40_probes_a_window() {
+    let windows = probes_by_window(90_000, |net, ms| {
+        let n = ms / 100;
+        let first = if n % 2 == 0 { 0 } else { 8 };
+        list_to_b(net, u16::try_from(n + 1).unwrap(), &addresses(first, 8));
+    });
+    assert!(windows.len() >= 2, "{windows:?}");
+    assert!(windows.iter().all(|w| w.1 <= 40), "{windows:?}");
+    assert!(
+        windows
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].0 >= 30_000)
+    );
+}
+
 /// What the core costs per datagram, sealing at one end and opening at the
 /// other, with no socket: a measurement, run on demand in release with
 /// `cargo test -p convesso-core --release --lib -- --ignored per_datagram --nocapture`.
@@ -2272,7 +2412,11 @@ fn a_context_served_while_running_admits_from_then_on() {
 fn one_context_more_than_the_profile_allows_is_refused() {
     let mut endpoint: Endpoint<Mcu> = Endpoint::new(identity(0), &[b"a", b"b", b"c"]).unwrap();
     endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
 
     let refused = endpoint.serve(b"d", Access::Policy);
@@ -2295,7 +2439,11 @@ fn one_context_more_than_the_profile_allows_is_refused() {
     // Pinning a relay takes a slot too.
     let mut full: Endpoint<Mcu> = Endpoint::new(identity(0), &[b"a", b"b", b"c", b"d"]).unwrap();
     assert_eq!(
-        full.pin_relay(*identity(4).address(), Instant::from_millis(0)),
+        full.pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0)
+        ),
         Err(ResponderError::TooManyContexts { capacity: 4 })
     );
     assert!(full.relay().is_none());
@@ -3006,7 +3154,11 @@ fn every_hint_is_tried_at_once() {
 fn a_dial_falls_back_from_every_hint_to_the_relay() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     let b_peer = identity(0).peer_id();
     let (h1, h2) = ([10, 0, 0, 7, 0, 1], [10, 0, 0, 8, 0, 1]);
@@ -3037,7 +3189,11 @@ fn a_dial_falls_back_from_every_hint_to_the_relay() {
 fn a_dial_without_hints_goes_through_the_relay_alone() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     let (first_to, _) = a.connect(0, 0);
     assert!(matches!(first_to, To::Relay(_)), "{first_to:?}");
@@ -3238,12 +3394,22 @@ fn the_old_relay_is_not_trusted_after_the_swap() {
     let (r1, r2) = (4, 3);
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(r1).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(r1).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     assert!(answers(&mut a, &relay_first_contact(r1, 1), 0));
 
     a.endpoint
-        .set_relay(Some(*identity(r2).address()), Instant::from_millis(10))
+        .set_relay(
+            Some((
+                *identity(r2).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(10),
+        )
         .unwrap();
     assert_eq!(a.endpoint.relay(), Some(identity(r2).peer_id()));
     assert!(!answers(&mut a, &relay_first_contact(r1, 1), 20), "silence");
@@ -3262,7 +3428,11 @@ fn the_old_relay_is_not_trusted_after_the_swap() {
 fn a_swap_is_not_unavailability() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
@@ -3270,7 +3440,13 @@ fn a_swap_is_not_unavailability() {
     let _ = polled(&mut a, 10);
 
     a.endpoint
-        .set_relay(Some(*identity(3).address()), Instant::from_millis(100))
+        .set_relay(
+            Some((
+                *identity(3).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(100),
+        )
         .unwrap();
     let after = polled(&mut a, 100);
     assert_eq!(after, vec!["close", "open"], "{after:?}");
@@ -3283,7 +3459,11 @@ fn a_swap_is_not_unavailability() {
 fn removing_the_relay_leaves_direct_paths_and_hints_only() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
@@ -3318,14 +3498,24 @@ fn removing_the_relay_leaves_direct_paths_and_hints_only() {
 fn pinning_the_same_relay_again_changes_nothing() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
     a.endpoint.relay_link_opened(Instant::from_millis(10));
     let before = polled(&mut a, 10);
     a.endpoint
-        .set_relay(Some(*identity(4).address()), Instant::from_millis(20))
+        .set_relay(
+            Some((
+                *identity(4).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(20),
+        )
         .unwrap();
     assert!(
         !polled(&mut a, 20)
@@ -3351,7 +3541,11 @@ fn direct_session_used(validated: bool, used: bool) -> (Net, Key) {
     let mut net = Net::new();
     net.b
         .endpoint
-        .pin_relay(*identity(4).address(), net.t())
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            net.t(),
+        )
         .unwrap();
     net.a_sends(b"hello").unwrap();
     // A's list holds the address its packets come from; B's probes of it are
@@ -3584,7 +3778,11 @@ fn a_network_change_sends_a_session_heard_directly_through_the_relay() {
     let mut net = Net::new();
     net.b
         .endpoint
-        .pin_relay(*identity(4).address(), net.t())
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            net.t(),
+        )
         .unwrap();
     net.a_sends(b"hello").unwrap();
     let (to, _) = b_sends(&mut net);
@@ -3663,7 +3861,11 @@ impl<C: Config> Waiting<C> {
     fn new(contexts: &[&[u8]]) -> Self {
         let mut endpoint = Endpoint::new(identity(1), contexts).unwrap();
         endpoint
-            .pin_relay(*identity(4).address(), Instant::from_millis(0))
+            .pin_relay(
+                *identity(4).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+                Instant::from_millis(0),
+            )
             .unwrap();
         Self {
             endpoint,
@@ -3835,6 +4037,24 @@ fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
 // --- peers met and gone -------------------------------------------------------------
 
 /// An endpoint of any profile, with what a test drives it with.
+/// Vouches, at `now`, for each of `endpoint`'s sessions that waits for a
+/// vouch, with its binding: what an application under `VerifyUpperLayer`
+/// does once it verified the peer.
+fn vouch_waiting<C: Config>(endpoint: &mut Endpoint<C>, now: Instant) {
+    let mut waiting = Vec::new();
+    endpoint.sessions.for_each(|key, session| {
+        if session.vouched_at.is_none()
+            && session.vouch_by.is_some()
+            && let Some(binding) = session.binding
+        {
+            waiting.push((*key, binding));
+        }
+    });
+    for ((peer, context), binding) in waiting {
+        assert!(endpoint.vouch(&peer, context.as_bytes(), &binding, now));
+    }
+}
+
 struct Peer<C: Config> {
     endpoint: Endpoint<C>,
     policy: Policy,
@@ -3868,6 +4088,7 @@ impl<C: Config> Peer<C> {
 
     /// Everything the endpoint has to send at `now`; its events kept.
     fn drain(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        vouch_waiting(&mut self.endpoint, now);
         let mut sent = Vec::new();
         for _ in 0..100_000 {
             let mut out = [0u8; 2048];

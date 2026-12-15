@@ -165,8 +165,16 @@ payload that was stale is answered `00 01 00`: accepted, the payload not taken (
 acceptance is a set of flags, bit 0 for that). To a renewal, a responder that holds no live keys
 for that peer in that context answers `02 00 00`: accepted, as opening a session. An initiator
 takes `02 00 00` in answer to anything but a renewal, and `00 01 00` to anything but a first
-contact with a payload, as malformed. Accepting and refusing are the same length. Codes `0x0001` (capacity exhausted) and `0x0002` (busy) are the library's,
-`0x0100` to `0xFFFF` the application's.
+contact with a payload, as malformed. `03` and a 2-byte wait, little-endian, in milliseconds, is
+BUSY: admitted, with no room for a session yet (§5); nothing is kept. The initiator keeps its dial
+and its queue, and sends a new attempt after the wait, held between 250 ms and 5 s, plus up to
+100 ms drawn from its attempt's random index and scaled by the share of its dial's 15 seconds
+left: dials told the same wait come back apart, and one that has waited longer is likelier to come
+first, so that none is outrun at every turn until it gives up. Each BUSY replaces the wait; once
+the dial's 15 seconds pass, the dial fails as refused with `0x0002`. The bounds stand because the
+decision is authenticated by the classical keys alone.
+Accepting, refusing and BUSY are the same length. Codes `0x0001` (capacity exhausted) and
+`0x0002` (busy) are the library's, `0x0100` to `0xFFFF` the application's.
 
 **Rules:**
 - **Silence towards strangers.** A first contact with a wrong `mac1`, that does not decrypt under a
@@ -397,16 +405,21 @@ is not a KEM operation; an encapsulation to a key the driver does not hold gives
 
 | Profile | Per peer | Over all peers |
 |---|---|---|
-| `Mcu` | 8 at once, then one every 5 seconds | 10 a second, burst 32 |
+| `Mcu` | 8 at once, then one every 2 seconds | 10 a second, burst 32 |
 | `Server` | 8 at once, then one a second | 2,000 a second, burst 2,000 |
 
 An object received whose operation finds no token is dropped, the upgrade unchanged, as if lost:
 the peer sends it again (§3). An operation of the side's own waits for its token, and nothing it
 would send after it leaves before. On `Mcu`, a peer's 8 are an opening with static keys on both
-sides, four operations, each done again once for a loss; the 32 over all let 8 peers open so at
+sides, four operations, each done again once for a loss; one every 2 seconds lets a member
+evicted to make room on a full board reopen every 10 seconds (§5); the 32 over all let 8 peers open so at
 once; and a flood gets at most 42 operations in its first second and 632 in a minute. A peer first seen while the table of peers is
 full takes the place, and the tokens, of the one with the most, so that peers rotating through it
 gain nothing.
+
+**Room for upgrades.** A side holds a bounded number of upgrades in flight (`Mcu` 2). A responder
+with no room left drops the initiator's first upgrade packet and keeps the handshake pending,
+unchanged: the initiator sends it again (§3), and gets in once an upgrade in flight ends.
 
 Vectors: `dos-v2.json`.
 
@@ -502,16 +515,30 @@ Other values are reserved: such a packet is counted against replay, and its cont
   `0x00FF` are the library's, `0x0100` to `0xFFFF` the application's, as for refusals; `0x0000` is
   not sent. `0x0001` is a close without a code: one asked with `0x0000`, or a context closed by
   dropping its handle (`DESIGN.md §10`). `0x0002` (`02 00`) closes a session to make room for
-  another. `0x0003` (`03 00`) closes an upgrade that failed (§3).
-- **Room.** An endpoint with a bounded session table that needs a slot for a new session closes
-  the session least recently active, whatever its age, never the pinned relay's, one the
-  application holds, nor one dialling, with queued datagrams or closing, with code `0x0002`. A
-  peer whose close is lost learns of it from its next packet, answered with the unknown index.
-  Several sessions may be closed between two polls, up to a bound (4 on a microcontroller); their
-  closes and events follow in order. When none can be closed, it refuses the first contact with
-  `0x0001`, rather than accept a handshake whose session it could not keep; and an upgrade whose
-  first packet finds no room after all is answered with a close `0x0002`, under the classical
-  keys, which fails the initiator's dial. The
+  another. `0x0003` (`03 00`) closes an upgrade that failed (§3). `0x0004` (`04 00`) closes a
+  session not vouched for in time (below).
+- **Vouching.** The application vouches for a session once it has verified it, naming the
+  session's channel binding; a vouch naming another binding, or for a session gone, is ignored. A
+  session whose upgrade checked the peer's key against an expected hash is vouched for by itself.
+  A vouch survives renewals, and a renewal answered as an opening (`02 00 00`) whose peer has the
+  same static key hash; any other new session starts without one. A session opened under
+  `VerifyUpperLayer` and not vouched for within 5 seconds of its upgrade is closed with code
+  `0x0004`. One under `EphemeralUnauthenticated` and not vouched for is never closed so: it is the
+  first to make room.
+- **Room.** An endpoint with a bounded session table that needs a slot for a new session closes,
+  with code `0x0002`, the least recently active session not vouched for; failing one, the least
+  recently active vouched session that has stayed 5 seconds since its first vouch, neither traffic
+  nor renewals restarting that count. It never closes the pinned relay's, one the application
+  holds, nor one dialling, upgrading, with queued datagrams or closing. A peer whose close is lost
+  learns of it from its next packet, answered with the unknown index. Several sessions may be
+  closed between two polls, up to a bound (4 on a microcontroller); their closes and events follow
+  in order. Each fresh opening already accepted, for a peer with no session, claims a slot of its
+  own, so that two newcomers are never accepted for one slot. When no slot can be made, the
+  responder answers the first contact with BUSY (§3), rather than accept a handshake whose session
+  it could not keep: the wait is 250 ms while a session opening or closing, or an opening pending,
+  may free a slot, else until the first vouched session's 5 seconds end, else 5 seconds. An upgrade
+  whose first packet finds no room after all is answered with a close `0x0002`, under the
+  classical keys, which fails the initiator's dial. The
   pinned relay's session, a pending handshake in the relay context and, while the relay session
   has no live keys, a dial are kept from the peers (§6).
 - **Holding a session.** The application may hold a session, for its life: it is never closed to
@@ -529,6 +556,20 @@ Vectors: `transport-v2.json`.
 A client reaches a relay through an ordinary session (§3, §5) in the context `convesso-relay` (14
 bytes: `63 6f 6e 76 65 73 73 6f 2d 72 65 6c 61 79`), towards the one relay whose address it was
 given. That session is never shown to the application.
+
+**The relay session upgrades first.** It runs the upgrade of §3 like any session, and no relay
+frame travels either way before the upgrade completes. Each side authenticates the other by its
+static KEM key:
+- **the client authenticates the relay** by the `pq_key_hash` of the relay's static key, given
+  with its address: a relay that cannot prove that key gets no frame;
+- **the relay authenticates each client on first use.** It keeps the `pq_key_hash` of the first
+  static key a client's upgrade proved, for as long as it keeps the client. A later relay session
+  of that client must prove the same key: one whose upgrade proves another is closed, before the
+  relay acts on anything it carries. A client whose key changed is taken again once the relay has
+  forgotten it.
+
+Without the second, whoever breaks a client's X25519 key could register as that client and learn
+who seeks it; what the peers exchange stays end to end either way.
 
 **Relay frames** are the data of that session's datagrams. The first byte is the type. A recipient
 or a sender is the byte `0x01` followed by a 32-byte peer id.
@@ -586,18 +627,16 @@ Each keep-alive and its answer cost one TLS record: 22 bytes more each way.
   otherwise. A client on TCP also sends one packet every 10 seconds over UDP, to find out when UDP
   works again. A client whose network changes no longer counts UDP as proven, and its first packet
   for the relay after the change goes over UDP as well as over the link.
-- **A wake in one datagram.** With no keys for the relay, a client sends a first contact whose
-  payload is the forward. The relay does the same towards a resting client with a TCP link, whose
-  address the client registered. Either side acts on a wake only when its first contact is fresh
-  (§3); until the session is confirmed, the relay charges a wake's forward to its source prefix,
-  not to the client's key. A stale wake is answered `00 01 00` and carries nothing: its forward,
-  or deliver, follows under the session's keys, a round trip later.
-- **One attempt of a dial waits for the relay.** While the relay session opens, what follows the
-  wake waits in its queue, and a dial's newer attempt takes the place of its earlier ones there.
-  The attempt the wake carries stays, so every first contact of the relay session carries the same
-  bytes, and the peer drops the copies as replays. The peer thus gets at most two distinct attempts
-  of one dial, however late the relay answers: the carried one and the newest. Two is what it keeps
-  pending per peer, so the initiator never completes on keys the peer has dropped.
+- **A wake.** With no keys for the relay, a client opens the relay session, and its forward
+  follows under the session keys once the upgrade completes: two round trips after the first
+  contact. The relay does the same towards a resting client with a TCP link, whose address the
+  client registered: its deliver waits for the upgrade. A stale first contact has no effect before
+  its session is confirmed (§3), and a replayed one is answered and nothing more: the upgrade
+  that follows needs the keys of the side that sent it, so a replay costs the relay no KEM work.
+- **One attempt of a dial waits for the relay.** While the relay session opens, what is sent
+  through it waits in its queue, and a dial's newer attempt takes the place of its earlier ones
+  there. The peer thus gets at most one attempt of a dial from the queue, the newest, however late
+  the relay answers.
 - **Observed address.** The relay tells a client the address it sees it at, when that changes, and
   tells nobody else.
 - **Keep-alive.** A client keeping a TCP link sends one keep-alive when it has sent nothing on the
@@ -683,7 +722,15 @@ start together, so their probes cross and open both NATs. A probe is answered wi
   where this endpoint was, even when the application here has nothing to send. An endpoint that
   keeps a link sends it once the relay has registered it again, on the new link; one without a
   link, at once. A dormant session sends nothing.
-- **A silent path is retried on use,** at most once every 30 seconds.
+- **Probes count in windows.** A window holds at most 40 probes however the peer's lists come:
+  each address and port counted once, dropping it from a list and naming it again changing
+  nothing, 5 probes each at most, and at most 8 addresses. A new window opens, 30 seconds or more
+  after the last one began, only on a real change: the peer's list names an address the last
+  window did not count, or this endpoint's network or list changed. There the current candidates
+  start again with 5 rounds. The same list again, or part of it, opens none: an unreachable peer
+  with a fixed list costs no more probes.
+- **A silent path is retried on use,** at most once every 30 seconds, while its window has probes
+  left or a new one opens.
 - **Attempts come from a budget.** A session starts at most 3 attempts at once, then one every 10
   seconds, whatever starts them: a new list from the peer, a lost check or use. An attempt owed
   while the budget is spent starts when it has one again.

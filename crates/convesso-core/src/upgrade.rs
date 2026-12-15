@@ -895,6 +895,18 @@ impl<W: ReplayWindow> Upgrade<W> {
         self.slot.input(op)
     }
 
+    /// Whether it authenticates the peer against an expected hash: once
+    /// confirmed, the session is vouched for by itself (`PROTOCOL.md §5`).
+    pub(crate) const fn vouches(&self) -> bool {
+        self.authenticates && self.expected.is_some()
+    }
+
+    /// Whether it authenticates the peer for the application to verify: the
+    /// session waits for the application's vouch (`PROTOCOL.md §5`).
+    pub(crate) const fn awaits_vouch(&self) -> bool {
+        self.authenticates && self.expected.is_none()
+    }
+
     /// Whether the side is the responder.
     pub(crate) const fn is_responder(&self) -> bool {
         self.responder

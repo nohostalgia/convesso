@@ -55,9 +55,10 @@ fn a_peer_that_arrives_during_a_call_is_reached_in_one_round_trip() {
     assert_eq!(arrivals[0].0, a);
     let connected = world.when(1, &Ev::Connected(b)).expect("A connected");
     // The relay to A, A's attempt to the relay, to B, B's response back the
-    // same way: three round trips of the world's hops at most.
+    // same way, then the upgrade through the relay: five round trips of the
+    // world's hops at most.
     assert!(
-        connected - arrivals[0].1 <= 6 * world.delay,
+        connected - arrivals[0].1 <= 10 * world.delay,
         "connected {} ms after the arrival",
         connected - arrivals[0].1
     );

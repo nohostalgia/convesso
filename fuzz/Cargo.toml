@@ -18,10 +18,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 convesso-core = { path = "../crates/convesso-core", features = ["testing", "toy-kem"] }
+convesso-relay = { path = "../crates/convesso-relay" }
 convesso-stream = { path = "../crates/convesso-stream" }
-# The relay's target (relay_server) is out of this workspace, with the relay
-# crate, until it builds against the core's upgrade again: its source stays
-# in fuzz_targets/, and the other targets fuzz meanwhile.
 
 [[bin]]
 name = "classify"
@@ -131,6 +129,13 @@ bench = false
 [[bin]]
 name = "relay_client"
 path = "fuzz_targets/relay_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_server"
+path = "fuzz_targets/relay_server.rs"
 test = false
 doc = false
 bench = false

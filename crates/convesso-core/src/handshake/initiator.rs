@@ -25,8 +25,8 @@ use zeroize::Zeroize;
 
 use super::messages::{self, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
-    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, Context, ContextTooLong, Entropy, GIVE_UP_AFTER, Index, NO_PSK,
-    PROLOGUE_MAX, Psk, RefusalCode,
+    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, BUSY_CEILING, BUSY_FLOOR, BUSY_JITTER_MS, Context,
+    ContextTooLong, Entropy, GIVE_UP_AFTER, Index, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
 };
 use crate::dos::{self, COOKIE_LIFETIME, Cookie};
 use crate::identity::{Address, Identity, PeerId};
@@ -110,6 +110,7 @@ pub struct Established {
     context: Context,
     completed: Completed,
     opens: bool,
+    round_trip: Duration,
 }
 
 impl Established {
@@ -159,6 +160,12 @@ impl Established {
         self.opens
     }
 
+    /// From the first contact answered to its response: the handshake's
+    /// round trip, not the dial's time, which may cover a peer away.
+    pub(crate) const fn round_trip(&self) -> Duration {
+        self.round_trip
+    }
+
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
@@ -174,10 +181,21 @@ impl Established {
     }
 }
 
+/// What a response that completes nothing says.
+enum Answer {
+    /// A genuine refusal: the dial is over.
+    Refused(RefusalCode),
+    /// A genuine BUSY with its wait: the dial goes on, later.
+    Busy(u16),
+    /// Nothing that decrypts and reads: ignored.
+    None,
+}
+
 struct Attempt {
     index: Index,
     mac1: Mac,
     awaiting: InitiatorAwaiting,
+    sent_at: Instant,
 }
 
 /// A dial in progress towards one address.
@@ -200,6 +218,11 @@ pub struct Dial {
     /// The next attempt is due at this instant instead of at its offset: the
     /// peer was given new address hints (`PROTOCOL.md §3`).
     hurry: Option<Instant>,
+    /// The peer answered BUSY: the next attempt is due at this instant, and
+    /// none before it, whatever the offsets say (`PROTOCOL.md §5`).
+    busy: Option<Instant>,
+    /// The peer answered BUSY at least once: a dial that gives up says so.
+    told_busy: bool,
     /// Whether it renews keys the initiator holds: its first contacts are of
     /// type `0x06`.
     renewal: bool,
@@ -228,6 +251,8 @@ impl crate::storage::Empty for Dial {
         live: false,
         cookie: None,
         hurry: None,
+        busy: None,
+        told_busy: false,
         renewal: false,
         unsupported: Maybe::None,
         pq: Maybe::None,
@@ -350,6 +375,8 @@ impl Dial {
         self.live = true;
         self.cookie = None;
         self.hurry = None;
+        self.busy = None;
+        self.told_busy = false;
         self.renewal = renewal;
         self.unsupported = Maybe::None;
         self.pq = Maybe::None;
@@ -394,8 +421,18 @@ impl Dial {
             self.finish();
             return DialPoll::Failed(match self.unsupported.get() {
                 Some(error) => DialError::UnsupportedVersion(error),
+                None if self.told_busy => DialError::Refused(RefusalCode::BUSY),
                 None => DialError::NoResponse,
             });
+        }
+        if let Some(busy) = self.busy {
+            if now < busy {
+                return DialPoll::Wait(busy.min(give_up));
+            }
+            return match self.send_attempt(identity, now, entropy, out) {
+                0 => DialPoll::Wait(give_up),
+                len => DialPoll::Send(len),
+            };
         }
         if let Some(offset) = ATTEMPT_OFFSETS.get(self.sent) {
             let due = self.attempt_due(*offset);
@@ -424,12 +461,12 @@ impl Dial {
             Classified::Version(Version::V2) if packet.get(1) == Some(&dos::TYPE_COOKIE_REPLY) => {
                 self.cookie_reply(packet, now)
             }
-            Classified::Version(Version::V2) => self.response(identity, packet),
+            Classified::Version(Version::V2) => self.response(identity, packet, now),
             Classified::Version(_) | Classified::Drop => DialEvent::Ignored,
         }
     }
 
-    fn response(&mut self, identity: &Identity, packet: &[u8]) -> DialEvent {
+    fn response(&mut self, identity: &Identity, packet: &[u8], now: Instant) -> DialEvent {
         let Ok(response) = messages::parse_response(packet) else {
             return DialEvent::Ignored;
         };
@@ -460,26 +497,33 @@ impl Dial {
                 Some((completed, Ok(WireDecision::Accept))) => Ok((completed, false)),
                 None => match read(&self.psk) {
                     Some((completed, Ok(WireDecision::AcceptAsNew))) => Ok((completed, true)),
-                    Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
-                    _ => Err(None),
+                    Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                    Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                    _ => Err(Answer::None),
                 },
-                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
-                Some(_) => Err(None),
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                Some(_) => Err(Answer::None),
             }
         } else {
             match read(&self.psk) {
                 Some((completed, Ok(WireDecision::Accept))) => Ok((completed, true)),
-                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Some(code)),
-                _ => Err(None),
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                _ => Err(Answer::None),
             }
         };
         let (completed, opens) = match accepted {
             Ok(accepted) => accepted,
-            Err(Some(code)) => {
+            Err(Answer::Refused(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Err(None) => return DialEvent::Ignored,
+            Err(Answer::Busy(wait)) => {
+                self.busy_for(wait, attempt.index, now);
+                return DialEvent::Ignored;
+            }
+            Err(Answer::None) => return DialEvent::Ignored,
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -488,9 +532,38 @@ impl Dial {
             context: self.context,
             completed,
             opens,
+            round_trip: Duration::from_millis(
+                now.as_millis().saturating_sub(attempt.sent_at.as_millis()),
+            ),
         };
         self.finish();
         DialEvent::Established(established)
+    }
+
+    /// The peer answered BUSY, asking for `wait` milliseconds, to the
+    /// attempt `index`: the next attempt goes after that wait, held between
+    /// [`BUSY_FLOOR`] and [`BUSY_CEILING`], plus up to [`BUSY_JITTER_MS`]
+    /// drawn from the attempt's random index and scaled by the share of the
+    /// dial's time left: dials told the same wait come back apart, and the
+    /// one that has waited longer is likelier to come first, so that no dial
+    /// is outrun at every turn until it gives up. The dial goes on, within
+    /// [`GIVE_UP_AFTER`] from its start; a later BUSY replaces the wait.
+    fn busy_for(&mut self, wait: u16, index: Index, now: Instant) {
+        let wait = Duration::from_millis(u64::from(wait)).clamp(BUSY_FLOOR, BUSY_CEILING);
+        let life = u64::try_from(GIVE_UP_AFTER.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let left = self
+            .started
+            .saturating_add(GIVE_UP_AFTER)
+            .as_millis()
+            .saturating_sub(now.as_millis())
+            .min(life);
+        let drawn = index % (BUSY_JITTER_MS + 1);
+        let jitter = Duration::from_millis(drawn.saturating_mul(left) / life);
+        self.busy = Some(now.saturating_add(wait).saturating_add(jitter));
+        self.told_busy = true;
+        self.hurry = None;
     }
 
     /// Keeps the cookie a genuine cookie reply carries. Sends nothing: the next
@@ -557,11 +630,14 @@ impl Dial {
         out: &mut [u8],
     ) -> usize {
         self.hurry = None;
+        let busy = self.busy.take().is_some();
         if !Self::fits(out.len()) {
             return 0;
         }
+        // An attempt after a BUSY goes even once the offsets are spent: the
+        // floor bounds them within the dial's life.
         let attempt = self.sent;
-        if attempt >= ATTEMPT_OFFSETS.len() {
+        if attempt >= ATTEMPT_OFFSETS.len() && !busy {
             return 0;
         }
         self.sent += 1;
@@ -624,6 +700,7 @@ impl Dial {
                 index,
                 mac1,
                 awaiting,
+                sent_at: now,
             });
         }
         len
@@ -647,7 +724,7 @@ impl Dial {
     /// The index of the attempt the next one will take the place of, if any:
     /// whoever registered it releases it once the next attempt is sent.
     pub(crate) fn index_replaced_next(&self) -> Option<Index> {
-        if self.sent >= ATTEMPT_OFFSETS.len() {
+        if self.sent >= ATTEMPT_OFFSETS.len() && self.busy.is_none() {
             return None;
         }
         match self.attempts.get(self.sent % ATTEMPTS_KEPT) {
@@ -674,6 +751,9 @@ impl Dial {
             return None;
         }
         let give_up = self.started.saturating_add(GIVE_UP_AFTER);
+        if let Some(busy) = self.busy {
+            return Some(busy.min(give_up));
+        }
         Some(
             ATTEMPT_OFFSETS
                 .get(self.sent)
@@ -686,7 +766,8 @@ impl Dial {
     /// the peer arrived. The attempts after it keep their offsets; a dial with
     /// all its attempts sent sends nothing more.
     pub(crate) fn hurry(&mut self, now: Instant) {
-        if self.live && self.sent > 0 && self.sent < ATTEMPT_OFFSETS.len() {
+        // A BUSY's wait is a floor: no hint hurries past it.
+        if self.live && self.sent > 0 && self.sent < ATTEMPT_OFFSETS.len() && self.busy.is_none() {
             self.hurry = Some(now);
         }
     }

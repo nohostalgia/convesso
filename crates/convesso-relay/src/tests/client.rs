@@ -175,15 +175,32 @@ fn relay_frames_never_reach_the_application() {
 // --- the wake -------------------------------------------------------------------------
 
 /// A wake opens the relay session first: A's first datagram is a plain
-/// first contact of 154 bytes, and the forward of its first contact to B
-/// follows under the session's keys.
+/// first contact of 154 bytes, the only one to the relay, and the upgrade's
+/// packets follow it; the forward of A's first contact to B waits for the
+/// session keys.
 #[test]
 fn a_wake_opens_the_relay_session_first() {
     let world = connected();
     let log = &world.clients[0].udp_log;
     assert_eq!(log[0].len(), 154);
     assert_eq!(&log[0][..2], &[0x02, 0x01]);
-    assert_eq!(&log[1][..2], &[0x02, 0x04], "the forward, under the keys");
+    assert_eq!(
+        log.iter().filter(|packet| packet[1] == 0x01).count(),
+        1,
+        "one first contact to the relay, the upgrade in flight counted as opening"
+    );
+    assert_eq!(
+        &log[1][..2],
+        &[0x02, 0x04],
+        "the upgrade, under the classical keys"
+    );
+    assert_eq!(log[1].len(), 1220, "A's ephemeral key");
+    let a = world.clients[0].peer_id();
+    assert_eq!(
+        world.relay.clients[a.as_bytes()].pq_hash,
+        Some(world.clients[0].kem.key_hash()),
+        "the relay took A's key"
+    );
 }
 
 /// A, with no link, sends B one datagram at time 0 while its first contacts
@@ -631,7 +648,11 @@ fn a_forward_too_large_to_carry_dials_first() {
 
     // A server client.
     let mut server: Endpoint<Server> = Endpoint::new(identity(4), &[SESSION]).unwrap();
-    server.pin_relay(world.relay.address(), now).unwrap();
+    let mut kem = super::world::client_kem(4242);
+    server.set_pq_key(Some(kem.key_hash()));
+    server
+        .pin_relay(world.relay.address(), world.relay_pq(), now)
+        .unwrap();
     let mut entropy = TestEntropy(4242);
     let from = std::net::SocketAddr::from(([192, 0, 2, 44], 4444));
     let now = world.instant();
@@ -651,33 +672,43 @@ fn a_forward_too_large_to_carry_dials_first() {
     assert_eq!(out[1], 0x01);
     let mut to_relay = vec![out[..len].to_vec()];
     let mut forwarded = false;
-    for _ in 0..4 {
+    for _ in 0..8 {
+        // The relay's actions after each packet, its KEM operations answered
+        // at once, as its driver does.
+        let mut to_client = Vec::new();
         for packet in to_relay.drain(..) {
             world.relay.udp(&packet, from, now);
-        }
-        let mut to_client = Vec::new();
-        while let Some(action) = world.relay.next_action() {
-            if let crate::Action::Udp { to, packet } = action
-                && to == from
-            {
-                to_client.push(packet);
+            while let Some(action) = world.relay.next_action() {
+                match action {
+                    crate::Action::Udp { to, packet } if to == from => to_client.push(packet),
+                    crate::Action::Kem(request) => world.answer_relay_kem(&request),
+                    _ => {}
+                }
             }
         }
-        for mut packet in to_client {
-            let _ = server.handle_relay_packet(
-                &mut packet,
-                Link::Udp,
-                now,
-                &mut AcceptAll,
-                &mut entropy,
-                &mut out,
-            );
-        }
-        while let Poll::Transmit { len, .. } =
-            server.poll(now, &mut AcceptAll, &mut entropy, &mut out)
-        {
-            forwarded |= len == 35 + 34 + 1300;
-            to_relay.push(out[..len].to_vec());
+        // Polled after each packet, as a driver does: the upgrade's slot
+        // holds one object at a time.
+        let mut packets = vec![None];
+        packets.extend(to_client.into_iter().map(Some));
+        for packet in packets {
+            if let Some(mut packet) = packet
+                && let Output::Transmit { len, .. } = server.handle_relay_packet(
+                    &mut packet,
+                    Link::Udp,
+                    now,
+                    &mut AcceptAll,
+                    &mut entropy,
+                    &mut out,
+                )
+            {
+                to_relay.push(out[..len].to_vec());
+            }
+            while let Poll::Transmit { len, .. } =
+                kem.poll(&mut server, now, &mut AcceptAll, &mut entropy, &mut out)
+            {
+                forwarded |= len == 35 + 34 + 1300;
+                to_relay.push(out[..len].to_vec());
+            }
         }
     }
     assert!(forwarded, "the forward follows the handshake");

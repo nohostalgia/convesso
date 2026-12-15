@@ -13,11 +13,12 @@
 //! nothing.
 
 use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
 
 use crate::dos::{Source, SourceKey};
 use crate::handshake::messages::{TYPE_RESPONSE, is_first_contact_type};
 use crate::handshake::{
-    Access, Admission, ChannelBinding, Context, ContextTooLong, Decision, Dial, DialError,
+    Access, Admission, ChannelBinding, Claims, Context, ContextTooLong, Decision, Dial, DialError,
     DialEvent, DialPoll, Entropy, Established, INDEX_LEN, Index, Responder, ResponderError,
     ResponderOutput, Standing,
 };
@@ -76,6 +77,12 @@ pub const CLOSE_TO_MAKE_ROOM: u16 = 0x0002;
 /// sent under the classical keys as `03 00`.
 pub const CLOSE_UPGRADE_FAILED: u16 = 0x0003;
 
+/// The close code of a session opened under
+/// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer) that
+/// the application did not vouch for within [`VOUCH_WITHIN`]
+/// (`PROTOCOL.md §5`).
+pub const CLOSE_NOT_VOUCHED: u16 = 0x0004;
+
 /// A close with its inner type and code: what an eviction sends.
 const FAREWELL_LEN: usize = OVERHEAD + 2;
 
@@ -90,6 +97,8 @@ pub(crate) struct Farewell {
     /// The path the session last took to the peer, where the close goes.
     last_source: Maybe<SourceKey>,
     sent: bool,
+    /// The close's code, which the application is told.
+    code: u16,
 }
 
 impl crate::storage::Empty for Farewell {
@@ -100,6 +109,7 @@ impl crate::storage::Empty for Farewell {
         len: 0,
         last_source: Maybe::None,
         sent: false,
+        code: 0,
     };
 }
 
@@ -123,21 +133,30 @@ enum Room {
     Held,
     /// A slot is free for it.
     Free,
-    /// This session, the least recently active of those that may go, is to
-    /// be closed to make room.
+    /// This session, the first of those that may go, is to be closed to make
+    /// room.
     Evict(Key),
-    /// No room: every other session is busy, or the last slot is the relay's.
-    Full,
+    /// No room: every other session is busy, vouched for and within its
+    /// minimum stay, or the last slot is the relay's. When to try again, if
+    /// a slot may free: soon for a busy session, a claim or a close waiting
+    /// for room, else when the first minimum stay ends.
+    Full(Option<Instant>),
 }
 
 /// The room for `key`'s session, on a table that the pinned relay's session
 /// `relay` may still need (`PROTOCOL.md §6`). A bounded table keeps its last
 /// slot for the relay session while that is not held, and makes room by
-/// closing the session least recently active, whatever its age: never the
-/// relay's, one the application holds, nor one dialling, queueing or closing
-/// (`PROTOCOL.md §5`). A peer whose close is lost learns of it from its next
+/// closing the least recently active session not vouched for, whatever its
+/// age, then the least recently active vouched one past its minimum stay:
+/// never the relay's, one the application holds, nor one dialling,
+/// upgrading, queueing or closing (`PROTOCOL.md §5`). `claims` counts the
+/// fresh openings pending for peers with no session, each owed a slot. A peer whose close is lost learns of it from its next
 /// packet, the unknown-index signal. `farewell_free`: an eviction's close can
 /// be held until a poll sends it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the tables the room depends on, borrowed apart so that a closure can hold them"
+)]
 fn room<C: Config>(
     sessions: &Sessions<C>,
     dials: &C::Dials<Key, Dial>,
@@ -146,6 +165,8 @@ fn room<C: Config>(
     relay: Option<Key>,
     farewell_free: bool,
     key: &Key,
+    now: Instant,
+    claims: impl FnOnce() -> usize,
 ) -> Room {
     if sessions.get(key).is_some() {
         return Room::Held;
@@ -156,56 +177,90 @@ fn room<C: Config>(
     let reserved = relay.is_some_and(|relay| relay != *key && sessions.get(&relay).is_none());
     let usable = capacity.saturating_sub(usize::from(reserved));
     let held = sessions.len();
-    if held < usable {
+    let claimed = claims();
+    if held + claimed < usable {
         return Room::Free;
     }
-    // One eviction must be enough, and its close must have room.
-    if held.saturating_sub(1) >= usable || !farewell_free {
-        return Room::Full;
+    // One eviction each must be enough, and its close must have room,
+    // which the next poll makes.
+    if held.saturating_sub(1) >= usable {
+        return Room::Full(None);
     }
-    let mut victim: Option<(Instant, Key)> = None;
+    if !farewell_free {
+        return Room::Full(Some(now.saturating_add(crate::handshake::BUSY_FLOOR)));
+    }
+    // The evictions owed: this one, and one for each claim beyond the free
+    // slots, each made at its confirmation.
+    let needed = (held + claimed + 1).saturating_sub(usable);
+    let mut candidates = 0;
+    // The least recently active session not vouched for goes first; then
+    // the least recently active vouched one past its minimum stay, counted
+    // once from its vouch. A vouched session within its stay stays.
+    let mut unvouched: Option<(Instant, Key)> = None;
+    let mut stayed: Option<(Instant, Key)> = None;
+    // A claim is a session within a round trip, which may be a candidate.
+    let soon = now.saturating_add(crate::handshake::BUSY_FLOOR);
+    let mut first_end: Option<Instant> = (claimed > 0).then_some(soon);
     sessions.for_each(|held, session| {
-        let spared = Some(*held) == relay
-            || session.held
-            || dials.get(held).is_some()
+        if Some(*held) == relay || session.held {
+            return;
+        }
+        // Spared while it opens, sends what waits for it, or closes: its
+        // slot may be a candidate within a round trip or two.
+        let busy = dials.get(held).is_some()
             || upgrades.get(held).is_some()
             || !queues.is_empty(held)
             || session.closing.is_some();
-        let active = session.last_active().unwrap_or(Instant::from_millis(0));
-        if !spared && victim.is_none_or(|(at, _)| active < at) {
-            victim = Some((active, *held));
+        if busy {
+            if first_end.is_none_or(|first| soon < first) {
+                first_end = Some(soon);
+            }
+            return;
         }
-    });
-    victim.map_or(Room::Full, |(_, held)| Room::Evict(held))
-}
-
-/// The application's policy, refusing a first contact whose session could
-/// not be kept: refused by name rather than accepted and dropped at its
-/// confirmation (`PROTOCOL.md §3`).
-struct Roomy<'p, P, H> {
-    inner: &'p mut P,
-    holds: H,
-}
-
-impl<P: Admission, H: FnMut(&PeerId, &[u8]) -> bool> Admission for Roomy<'_, P, H> {
-    fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
-        if (self.holds)(peer, context) {
-            self.inner.admit(peer, context)
-        } else {
-            Decision::Refuse {
-                code: crate::handshake::RefusalCode::CAPACITY_EXHAUSTED,
-                psk: None,
+        let active = session.last_active().unwrap_or(Instant::from_millis(0));
+        let mut pick = |victim: &mut Option<(Instant, Key)>| {
+            candidates += 1;
+            if victim.is_none_or(|(at, _)| active < at) {
+                *victim = Some((active, *held));
+            }
+        };
+        match session.vouched_at {
+            None => pick(&mut unvouched),
+            Some(at) => {
+                let ends = at.saturating_add(MIN_STAY);
+                if now >= ends {
+                    pick(&mut stayed);
+                } else if first_end.is_none_or(|first| ends < first) {
+                    first_end = Some(ends);
+                }
             }
         }
+    });
+    match unvouched.or(stayed) {
+        Some((_, victim)) if candidates >= needed => Room::Evict(victim),
+        _ => Room::Full(first_end),
     }
+}
 
-    fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<crate::handshake::Psk> {
-        self.inner.psk(peer, context)
-    }
+/// How long a vouched session keeps its slot against a newcomer, counted
+/// once from its vouch (`PROTOCOL.md §5`).
+pub const MIN_STAY: Duration = Duration::from_secs(5);
 
-    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> crate::pq::BoundPq {
-        self.inner.pq(peer, context)
-    }
+/// How long a session opened under
+/// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer) waits
+/// for the application's vouch once confirmed, before it is closed
+/// (`PROTOCOL.md §5`).
+pub const VOUCH_WITHIN: Duration = Duration::from_secs(5);
+
+/// The wait a BUSY names, in milliseconds: until the first minimum stay
+/// ends, or the shortest the initiator honours when a session that opens or
+/// closes, or an opening still pending, may free a slot, or the longest when
+/// none does.
+fn busy_wait(full: Option<Instant>, now: Instant) -> u16 {
+    let ceiling = u16::try_from(crate::handshake::BUSY_CEILING.as_millis()).unwrap_or(u16::MAX);
+    full.map_or(ceiling, |at| {
+        u16::try_from(at.as_millis().saturating_sub(now.as_millis())).unwrap_or(u16::MAX)
+    })
 }
 
 /// Which stream frame a packet carries (`PROTOCOL.md §8`). The core
@@ -956,11 +1011,13 @@ impl<C: Config> Endpoint<C> {
             return Output::Nothing;
         };
         let (sessions, dials, upgrades) = (&self.sessions, &self.dials, &self.upgrades);
+        let (queues, relay) = (&self.queues, self.relay.as_ref().map(RelayClient::key));
+        let farewell_free = self.farewell_free();
         // The side that loses answers the winner's opening, and keeps its own
         // dial until the winner's handshake is confirmed (`confirming_packet`),
         // so that an opening that never confirms, a replayed one above all,
         // stops nothing.
-        let standing = |peer: &PeerId, context: &Context, renewal: bool| {
+        let standing = |peer: &PeerId, context: &Context, renewal: bool, claims: Claims<'_>| {
             let key = (*peer, *context);
             // The winner's opening is still its own once its dial completed,
             // for as long as its upgrade runs.
@@ -978,32 +1035,39 @@ impl<C: Config> Endpoint<C> {
                 .and_then(|session| session.resumption.clone());
             match resumption {
                 Some(resumption) => Standing::LiveKeys(resumption),
-                None => Standing::NoKeys,
+                // A session that could not be kept is not accepted to be
+                // dropped at its confirmation: an admitted initiator is told
+                // BUSY, and when to try again (`PROTOCOL.md §5`).
+                // The fresh openings pending for peers with no session yet
+                // each claim a slot of their own: two newcomers are not
+                // accepted for one slot.
+                None => match room::<C>(
+                    sessions,
+                    dials,
+                    upgrades,
+                    queues,
+                    relay,
+                    farewell_free,
+                    &key,
+                    now,
+                    || {
+                        let mut claimed = 0;
+                        claims(&mut |peer, context| {
+                            if sessions.get(&(*peer, *context)).is_none() {
+                                claimed += 1;
+                            }
+                        });
+                        claimed
+                    },
+                ) {
+                    Room::Full(first_end) => Standing::Busy(busy_wait(first_end, now)),
+                    _ => Standing::NoKeys,
+                },
             }
         };
-        // A session that could not be kept is refused by name, before the
-        // application's policy is asked.
-        let (queues, relay) = (&self.queues, self.relay.as_ref().map(RelayClient::key));
-        let farewell_free = self.farewell_free();
-        let mut policy = Roomy {
-            inner: policy,
-            holds: |peer: &PeerId, context: &[u8]| {
-                Context::new(context).is_ok_and(|context| {
-                    room::<C>(
-                        sessions,
-                        dials,
-                        upgrades,
-                        queues,
-                        relay,
-                        farewell_free,
-                        &(*peer, context),
-                    ) != Room::Full
-                })
-            },
-        };
-        let answered =
-            self.responder
-                .handle_with(packet, source, now, &mut policy, standing, entropy, out);
+        let answered = self
+            .responder
+            .handle_with(packet, source, now, policy, standing, entropy, out);
         match answered {
             ResponderOutput::Send(len) => Output::Transmit {
                 to: Hop::Source,
@@ -1126,9 +1190,7 @@ impl<C: Config> Endpoint<C> {
             handshake_hash: *established.handshake_hash(),
             // The dial's time, from its first contact, covers its upgrade.
             deadline: started.saturating_add(crate::handshake::GIVE_UP_AFTER),
-            round_trip: core::time::Duration::from_millis(
-                now.as_millis().saturating_sub(started.as_millis()),
-            ),
+            round_trip: established.round_trip(),
         };
         // One ephemeral key pair per dial, from its seed.
         let mut seed = [0u8; SEED_LEN];
@@ -1144,6 +1206,16 @@ impl<C: Config> Endpoint<C> {
                 .map_or(Output::Nothing, Output::Event);
         }
         Output::Nothing
+    }
+
+    /// Whether an upgrade for `key` finds room: its own in flight, or a free
+    /// place in the table.
+    fn upgrade_room(&self, key: &Key) -> bool {
+        self.upgrades.get(key).is_some()
+            || self
+                .upgrades
+                .capacity()
+                .is_none_or(|capacity| self.upgrades.len() < capacity)
     }
 
     /// Keeps `upgrade` for `key`'s session, in place of one in flight:
@@ -1256,7 +1328,7 @@ impl<C: Config> Endpoint<C> {
         }
         pair.window.accept(header.counter);
         pair.received += 1;
-        let opens = self.upgrade_confirmed(key)?;
+        let opens = self.upgrade_confirmed(key, now)?;
         if let Some(session) = self.sessions.get_mut(&key) {
             session.last_heard = Some(now);
         }
@@ -1270,7 +1342,7 @@ impl<C: Config> Endpoint<C> {
     /// them, and the classical keys are erased. The initiator owes its
     /// address under them, which confirms them to the responder. Returns
     /// whether the upgrade opened the session.
-    fn upgrade_confirmed(&mut self, key: Key) -> Option<bool> {
+    fn upgrade_confirmed(&mut self, key: Key, now: Instant) -> Option<bool> {
         let Some(Maybe::Some(upgrade)) = self.upgrades.get_mut(&key) else {
             return None;
         };
@@ -1280,8 +1352,26 @@ impl<C: Config> Endpoint<C> {
             return None;
         };
         let (opens, responder) = (upgrade.opens, upgrade.is_responder());
+        let (vouches, awaits_vouch) = (upgrade.vouches(), upgrade.awaits_vouch());
         let queued = !self.queues.is_empty(&key);
         let session = self.sessions.get_mut(&key)?;
+        if opens {
+            // A new connection starts without a vouch. A renewal that became
+            // an opening keeps its vouch only with the same static key; a
+            // confirmed `ExpectedHash` vouches by itself, and
+            // `VerifyUpperLayer` waits for the application's
+            // (`PROTOCOL.md §5`).
+            let same_key =
+                session.connected && peer_pq_hash.is_some() && session.peer_pq_hash == peer_pq_hash;
+            if !same_key {
+                session.vouched_at = None;
+            }
+            if vouches {
+                session.vouched_at.get_or_insert(now);
+            }
+            session.vouch_by = (awaits_vouch && session.vouched_at.is_none())
+                .then(|| now.saturating_add(VOUCH_WITHIN));
+        }
         session.accepted = responder;
         let local_index = pair.local_index;
         let replaced = session.current.as_ref().map(|pair| pair.remote_index);
@@ -1662,7 +1752,7 @@ impl<C: Config> Endpoint<C> {
         now: Instant,
         out: &mut [u8],
     ) -> Output<'a, Hop> {
-        let Some(opens) = self.upgrade_confirmed(key) else {
+        let Some(opens) = self.upgrade_confirmed(key, now) else {
             return Output::Nothing;
         };
         let Some(session) = self.sessions.get_mut(&key) else {
@@ -1728,6 +1818,12 @@ impl<C: Config> Endpoint<C> {
             return Output::Nothing;
         }
         let (inner_type, data) = (opened.inner_type, opened.data);
+        // No room for another upgrade: the packet is dropped and the
+        // handshake stays pending, so that the initiator's retransmission
+        // finds room once an upgrade in flight ends (`PROTOCOL.md §4`).
+        if !self.upgrade_room(&(peer, context)) {
+            return Output::Nothing;
+        }
         pair.window.accept(header.counter);
         pair.received = 1;
         let _ = self.responder.take_pending(header.receiver_index);
@@ -2451,6 +2547,47 @@ impl<C: Config> Endpoint<C> {
         Ok(())
     }
 
+    /// Vouches for the session with `peer` in `context`: the application
+    /// verified the peer behind `binding`, the session's channel binding
+    /// ([`Self::channel_binding`]), as it does under
+    /// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer).
+    /// A vouched session keeps its slot against a newcomer for
+    /// [`MIN_STAY`], counted once from its first vouch, and one opened under
+    /// `VerifyUpperLayer` is not closed for want of a vouch
+    /// (`PROTOCOL.md §5`). Returns whether the session is vouched for: a
+    /// vouch for a binding that is not the current session's, a late one for
+    /// a session gone or reopened, changes nothing. Sends nothing.
+    pub fn vouch(
+        &mut self,
+        peer: &PeerId,
+        context: &[u8],
+        binding: &ChannelBinding,
+        now: Instant,
+    ) -> bool {
+        let Some(session) = Context::new(context)
+            .ok()
+            .and_then(|context| self.sessions.get_mut(&(*peer, context)))
+        else {
+            return false;
+        };
+        if session.binding.as_ref() != Some(binding) {
+            return false;
+        }
+        session.vouched_at.get_or_insert(now);
+        session.vouch_by = None;
+        true
+    }
+
+    /// Whether the session with `peer` in `context` is vouched for
+    /// ([`Self::vouch`]).
+    #[must_use]
+    pub fn is_vouched(&self, peer: &PeerId, context: &[u8]) -> bool {
+        Context::new(context)
+            .ok()
+            .and_then(|context| self.sessions.get(&(*peer, context)))
+            .is_some_and(|session| session.vouched_at.is_some())
+    }
+
     /// Does what is due at `now`: dial retries and failures, confirmations,
     /// rekeys, queued datagrams, closes, passive keepalives. Call until it says
     /// [`Poll::Wait`] or [`Poll::Idle`].
@@ -2538,12 +2675,12 @@ impl<C: Config> Endpoint<C> {
                     };
                 }
             }
-            let (peer, context) = (farewell.peer, farewell.context);
+            let (peer, context, code) = (farewell.peer, farewell.context, farewell.code);
             self.farewells.discard(&seq);
             return Poll::Event(Event::Closed {
                 peer,
                 context,
-                code: CLOSE_TO_MAKE_ROOM,
+                code,
                 by_peer: false,
             });
         }
@@ -2698,6 +2835,18 @@ impl<C: Config> Endpoint<C> {
             attempt: None,
         };
         let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
+
+        // Opened under `VerifyUpperLayer` and never vouched for: closed, and
+        // the application told, once a farewell has room.
+        if session.closing.is_none()
+            && session.vouched_at.is_none()
+            && session.vouch_by.is_some_and(|by| now >= by)
+            && self.farewell_free()
+        {
+            self.evict(key, CLOSE_NOT_VOUCHED, now);
+            return Some(Poll::Wait(now));
+        }
+        let session = self.sessions.get_mut(&key)?;
 
         if let Some(code) = session.closing {
             let sealed = session.current.as_mut().filter(|_| live).and_then(|pair| {
@@ -2921,7 +3070,7 @@ impl<C: Config> Endpoint<C> {
     }
 
     /// The room for `key`'s session at `now`, as [`room`] says.
-    fn room(&self, key: &Key) -> Room {
+    fn room(&self, key: &Key, now: Instant) -> Room {
         room::<C>(
             &self.sessions,
             &self.dials,
@@ -2930,6 +3079,8 @@ impl<C: Config> Endpoint<C> {
             self.relay.as_ref().map(RelayClient::key),
             self.farewell_free(),
             key,
+            now,
+            || 0,
         )
     }
 
@@ -2940,10 +3091,11 @@ impl<C: Config> Endpoint<C> {
             .is_none_or(|capacity| self.farewells.len() < capacity)
     }
 
-    /// Closes `victim` to make room: its close is sealed now, under its live
-    /// keys if it has any, and leaves with the next poll, which then tells
-    /// the application (`PROTOCOL.md §5`).
-    fn evict(&mut self, victim: Key, now: Instant) {
+    /// Closes `victim` with `code`, to make room or for want of a vouch: its
+    /// close is sealed now, under its live keys if it has any, and leaves
+    /// with the next poll, which then tells the application
+    /// (`PROTOCOL.md §5`).
+    fn evict(&mut self, victim: Key, code: u16, now: Instant) {
         let mut close = [0u8; FAREWELL_LEN];
         let mut len = 0;
         let mut last_source = None;
@@ -2956,7 +3108,7 @@ impl<C: Config> Endpoint<C> {
                     pair.remote_index,
                     pair.next_counter,
                     inner::CLOSE,
-                    &CLOSE_TO_MAKE_ROOM.to_le_bytes(),
+                    &code.to_le_bytes(),
                     &mut close,
                 )
             {
@@ -2977,6 +3129,7 @@ impl<C: Config> Endpoint<C> {
                 len: u8::try_from(len).unwrap_or(0),
                 last_source: last_source.into(),
                 sent: false,
+                code,
             },
         );
     }
@@ -2985,11 +3138,11 @@ impl<C: Config> Endpoint<C> {
     /// make room when the table is full ([`room`]); `None` when there is no
     /// room.
     fn session_for(&mut self, key: Key, now: Instant) -> Option<&mut SessionOf<C>> {
-        match self.room(&key) {
+        match self.room(&key, now) {
             Room::Held => return self.sessions.get_mut(&key),
             Room::Free => {}
-            Room::Evict(victim) => self.evict(victim, now),
-            Room::Full => return None,
+            Room::Evict(victim) => self.evict(victim, CLOSE_TO_MAKE_ROOM, now),
+            Room::Full(_) => return None,
         }
         let passive_keepalive = self.settings_of(&key.1).passive_keepalive;
         // Made where it is kept: a session never crosses the stack.
@@ -3400,6 +3553,7 @@ fn wants<W: ReplayWindow>(
 ) -> bool {
     let live = session.current.as_ref().is_some_and(|pair| pair.live(now));
     session.closing.is_some()
+        || unvouched_due(session, now)
         || (live && (session.confirm || session.owes_address))
         || (live && queued)
         || (live && candidates_owed(key, session, generation))
@@ -3418,10 +3572,17 @@ fn session_deadline<W: ReplayWindow>(session: &Session<W>) -> Option<Instant> {
         session.previous.as_ref().map(KeyPair::expires_at),
         session.passive_keepalive_due(),
         direct::path_deadline(session),
+        session.vouch_by.filter(|_| session.vouched_at.is_none()),
     ]
     .into_iter()
     .flatten()
     .min()
+}
+
+/// Whether a session opened under `VerifyUpperLayer` waited for its vouch
+/// past [`VOUCH_WITHIN`] at `now`.
+fn unvouched_due<W>(session: &Session<W>, now: Instant) -> bool {
+    session.vouched_at.is_none() && session.vouch_by.is_some_and(|by| now >= by)
 }
 
 fn candidates_owed<W>(key: &Key, session: &Session<W>, generation: Option<u16>) -> bool {
