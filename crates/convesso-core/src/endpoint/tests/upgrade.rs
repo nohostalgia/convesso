@@ -1135,6 +1135,44 @@ fn a_lost_object_is_sent_again_alone() {
     assert_eq!(counts(&losing(kind::TO_EPHEMERAL).1), [2, 1, 2, 1]);
 }
 
+/// Scenario: a responder that took the initiator's static key from the
+/// initiator and holds it no longer asks for it again when its ciphertext
+/// to it is lost, even once it derived its keys. A holds B's key, B asks
+/// for A's; B's first ciphertext to A's key is lost. B cannot rebuild it
+/// without the key: its state asks for the key, A sends it again, and B
+/// sends the same ciphertext again. The upgrade completes well within the
+/// dial's time.
+#[test]
+fn a_responder_without_the_key_asks_for_it_again_after_its_ciphertext_is_lost() {
+    let mut pair = Pair::new();
+    pair.a.authenticates(BoundPq::VerifyUpperLayer);
+    pair.b.authenticates(BoundPq::VerifyUpperLayer);
+    let (_, b) = pair.ids();
+    let b_key = pair.b.kem.key();
+    pair.a.kem.hold_for(b, &b_key);
+    pair.b.kem.cache = false;
+    let mut objects = Vec::new();
+    let mut dropped = false;
+    pair.a_sends_for(b"hello", LATENCY, 2_000, &mut |pair, to_b, packet| {
+        let (sender, receiver) = ends(pair, to_b);
+        if let Some((sent, bytes)) = object(sender, receiver, &packet) {
+            objects.push((to_b, sent, bytes));
+            if sent == kind::TO_INITIATOR_STATIC && !dropped {
+                dropped = true;
+                return vec![];
+            }
+        }
+        vec![packet]
+    });
+    assert!(dropped);
+    assert!(pair.a.connected() && pair.b.connected());
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+    assert_eq!(copies(&objects, kind::INITIATOR_STATIC_KEY).len(), 2);
+    let sent = copies(&objects, kind::TO_INITIATOR_STATIC);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+}
+
 /// Scenario: a rebuilt object equals the one first sent, byte for byte,
 /// for each kind, from the seed or the coins.
 #[test]

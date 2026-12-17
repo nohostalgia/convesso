@@ -566,12 +566,16 @@ fn reached_after_arrival(back: u64) -> Option<u64> {
 ///
 /// | Board back at | Attempts at 0, 1, 3, 7 s | 0 to 13 s every 2, and arrivals |
 /// |---|---|---|
-/// | 0.5 to 6.5 s | 0.6 to 3.6 s after | 0.2 s after |
-/// | 7.5 to 12.5 s | never: no attempt left | 0.2 s after |
+/// | 0.5 to 6.5 s | 0.6 to 3.6 s after | 0.36 s after |
+/// | 7.5 to 12.5 s | never: no attempt left | 0.36 s after |
 /// | 13.5, 14.5 s | never | never: the last attempt went at 13 s |
 ///
-/// A board back after the last attempt is reached by the application's next
-/// dial.
+/// The 0.36 s are 18 hops of 20 ms: the board's relay session, cold on both
+/// sides, 3 round trips on its link (6); its first packet and the relay's
+/// arrival to the member (2); the member's handshake and upgrade through
+/// the relay (8); the datagram (2). Version 1 took 10: one round trip for
+/// the relay session, none for an upgrade. A board back after the last
+/// attempt is reached by the application's next dial.
 #[test]
 fn a_board_that_arrives_during_a_dial() {
     let mut reached = Vec::new();
@@ -587,7 +591,7 @@ fn a_board_that_arrives_during_a_dial() {
     }
     for (second, took) in reached.iter().enumerate().take(13) {
         assert!(
-            took.is_some_and(|ms| ms <= 300),
+            took.is_some_and(|ms| ms <= 18 * 20),
             "back at {second}.5 s: {took:?}"
         );
     }

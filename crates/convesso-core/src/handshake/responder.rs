@@ -346,6 +346,11 @@ pub struct Responder<C: Config> {
     fresh: C::Peers<PeerId, Freshness>,
     fresh_order: C::Indices<u64, PeerId>,
     fresh_seq: u64,
+    /// On a profile that keeps an index, where each pending handshake came
+    /// from, counted as its rate is: the share of one source is counted
+    /// over the upgrades a responder answers and those about to begin. A
+    /// bounded profile, with its few pending handshakes, keeps none.
+    pending_sources: C::Indices<Index, SourceKey>,
     #[cfg(test)]
     pub(crate) diffie_hellmans: usize,
 }
@@ -382,6 +387,7 @@ impl<C: Config> Responder<C> {
         fresh: <C::Peers<PeerId, Freshness> as Table<PeerId, Freshness>>::EMPTY,
         fresh_order: <C::Indices<u64, PeerId> as Table<u64, PeerId>>::EMPTY,
         fresh_seq: 0,
+        pending_sources: <C::Indices<Index, SourceKey> as Table<Index, SourceKey>>::EMPTY,
         #[cfg(test)]
         diffie_hellmans: 0,
     };
@@ -733,6 +739,12 @@ impl<C: Config> Responder<C> {
             if self.pending.insert(responder_index, pending).is_err() {
                 return Silent;
             }
+            if C::INDEXED {
+                // Unbounded: an index always finds room.
+                let _ = self
+                    .pending_sources
+                    .insert(responder_index, source.rate_key());
+            }
         }
         out.copy_from_slice(&response);
         ResponderOutput::Send(RESPONSE_LEN)
@@ -942,6 +954,23 @@ impl<C: Config> Responder<C> {
     /// Discards every pending handshake whose expiry has passed. Sends nothing.
     pub fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, pending| pending.expires_at > now);
+        let pending = &self.pending;
+        self.pending_sources
+            .retain(|index, _| pending.get(index).is_some());
+    }
+
+    /// How many handshakes are pending from `source`, counted as its rate
+    /// is; none on a bounded profile, which does not keep where they came
+    /// from.
+    pub(crate) fn pending_from(&self, source: &SourceKey) -> usize {
+        let source = source.rate_key();
+        let mut count = 0;
+        self.pending_sources.for_each(|index, from| {
+            if *from == source && self.pending.get(index).is_some() {
+                count += 1;
+            }
+        });
+        count
     }
 
     /// The next instant at which a pending handshake expires, if any.

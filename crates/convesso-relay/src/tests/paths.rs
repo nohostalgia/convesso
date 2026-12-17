@@ -57,9 +57,10 @@ fn a_hint_that_does_not_answer_falls_back_to_the_relay() {
         connected - start
     );
     // The relay joins the first attempt 250 ms after the hint, not at the
-    // second attempt, a second in: the relay session's round trip, then the
-    // peer's.
-    assert!(connected - start >= 250 && connected - start <= 250 + 6 * world.delay);
+    // second attempt, a second in: the relay session's 3 round trips, cold
+    // on both sides (6 hops), then the peer's handshake and upgrade through
+    // the relay (8).
+    assert!(connected - start >= 250 && connected - start <= 250 + 14 * world.delay);
 }
 
 /// Scenario: a peer heard through the relay is answered through the relay,

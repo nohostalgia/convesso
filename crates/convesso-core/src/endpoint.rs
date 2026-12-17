@@ -39,6 +39,7 @@ mod direct;
 mod index;
 mod queues;
 mod relayed;
+mod upgrades;
 
 pub use direct::ExcludeError;
 use index::{Look, Sessions};
@@ -50,6 +51,7 @@ pub use relayed::{
     UDP_PROBE_EVERY, UDP_PROVEN_FOR,
 };
 use relayed::{Answer, RelayClient};
+use upgrades::{Due, Upgrades};
 
 type Key = (PeerId, Context);
 type SessionOf<C> = Session<<C as Config>::ReplayWindow>;
@@ -143,6 +145,51 @@ enum Room {
     Full(Option<Instant>),
 }
 
+/// Where `key`'s upgrade sends at `now`: the session's route, but the
+/// responder answers where the upgrade comes from, as it answered the first
+/// contact. `relayed`: the endpoint has a relay.
+fn upgrade_hop<C: Config>(
+    relayed: bool,
+    sessions: &Sessions<C>,
+    key: Key,
+    responder: bool,
+    now: Instant,
+) -> Hop {
+    let last_source = sessions.get(&key).and_then(|session| {
+        session
+            .upgrade_source
+            .filter(|_| responder)
+            .or_else(|| direct::route_source(key.0, session, now, relayed))
+    });
+    Hop::Peer {
+        peer: key.0,
+        last_source,
+        attempt: None,
+    }
+}
+
+/// Whether a packet of `key`'s upgrade to `to` would wait for the relay's
+/// TCP link, which the driver says is busy (`link_ready` false): the session
+/// is the relay's, or reaches the peer through it, and UDP to the relay is
+/// not proven.
+fn waits_for_link(
+    relay: Option<&RelayClient>,
+    link_ready: bool,
+    key: Key,
+    to: &Hop,
+    now: Instant,
+) -> bool {
+    if link_ready {
+        return false;
+    }
+    let Some(relay) = relay else {
+        return false;
+    };
+    let direct = matches!(to, Hop::Peer { last_source: Some(source), .. }
+        if source.as_direct().is_some());
+    relay.link_open() && !relay.udp_proven(now) && (relay.is(&key) || !direct)
+}
+
 /// The room for `key`'s session, on a table that the pinned relay's session
 /// `relay` may still need (`PROTOCOL.md §6`). A bounded table keeps its last
 /// slot for the relay session while that is not held, and makes room by
@@ -160,7 +207,7 @@ enum Room {
 fn room<C: Config>(
     sessions: &Sessions<C>,
     dials: &C::Dials<Key, Dial>,
-    upgrades: &C::Upgrades<Key, UpgradeOf<C>>,
+    upgrades: &Upgrades<C>,
     queues: &Queues<C>,
     relay: Option<Key>,
     farewell_free: bool,
@@ -261,6 +308,52 @@ fn busy_wait(full: Option<Instant>, now: Instant) -> u16 {
     full.map_or(ceiling, |at| {
         u16::try_from(at.as_millis().saturating_sub(now.as_millis())).unwrap_or(u16::MAX)
     })
+}
+
+/// The KEM operations a responder runs at most for an opening's upgrade: two
+/// encapsulations and a decapsulation (`PROTOCOL.md §4`).
+const ANSWER_OPERATIONS: u64 = 3;
+
+/// The upgrades in flight one source may have this endpoint answer: an
+/// eighth of those the bucket over all peers covers at once, and at least
+/// two (`PROTOCOL.md §4`).
+fn answers_per_source<C: Config>() -> usize {
+    let covered = u64::from(C::KEM_BURST) / ANSWER_OPERATIONS;
+    usize::try_from(covered / 8).unwrap_or(usize::MAX).max(2)
+}
+
+/// BUSY for a new opening, with the wait it names, when the upgrades this
+/// endpoint answers would outrun its KEM budget (`PROTOCOL.md §4`): the
+/// bucket over all peers must hold the operations of every upgrade answered
+/// or about to begin, and of this one; and one source may have no more than
+/// its share of them. An upgrade admitted then finds its tokens: an object
+/// dropped for want of one costs the peer a rebuild, and under a wave, the
+/// upgrade. `pending`: the handshakes pending, over all and from `source`.
+fn upgrade_busy<C: Config>(
+    upgrades: &Upgrades<C>,
+    kem_rates: &crate::dos::KemRates<C::KemRates<PeerId, crate::dos::Bucket>>,
+    pending: (usize, usize),
+    source: Option<&SourceKey>,
+    sessions: &Sessions<C>,
+    now: Instant,
+) -> Option<u16> {
+    let soon = now.saturating_add(crate::handshake::BUSY_FLOOR);
+    let (pending, pending_from) = pending;
+    if let Some(source) = source {
+        let answered = upgrades.answering_from(source, |key| {
+            sessions.get(key).and_then(|session| session.upgrade_source)
+        });
+        if answered.saturating_add(pending_from) >= answers_per_source::<C>() {
+            return Some(busy_wait(Some(soon), now));
+        }
+    }
+    let in_flight = u64::try_from(upgrades.answering().saturating_add(pending)).unwrap_or(u64::MAX);
+    let needed = ANSWER_OPERATIONS.saturating_mul(in_flight.saturating_add(1));
+    match kem_rates.all_hold_at::<C>(needed, now) {
+        Some(at) if at <= now => None,
+        Some(at) => Some(busy_wait(Some(at), now)),
+        None => Some(busy_wait(Some(soon), now)),
+    }
 }
 
 /// Which stream frame a packet carries (`PROTOCOL.md §8`). The core
@@ -642,7 +735,7 @@ pub struct Endpoint<C: Config> {
     /// The settings of the contexts that have any, served or dialled in.
     settings: C::Contexts<Context, Settings>,
     /// The post-quantum upgrades in flight, by session (`PROTOCOL.md §3`).
-    upgrades: C::Upgrades<Key, UpgradeOf<C>>,
+    upgrades: Upgrades<C>,
     /// The rate of the KEM operations the upgrades run (`PROTOCOL.md §4`).
     kem_rates: crate::dos::KemRates<C::KemRates<PeerId, crate::dos::Bucket>>,
     /// The `pq_key_hash` of this node's static KEM key, which its driver
@@ -674,6 +767,13 @@ impl<C: Config> Endpoint<C> {
     /// the stack. Until it is started, it answers no packet, its poll has
     /// nothing to do, and every send is refused with
     /// [`SendError::NotStarted`].
+    #[cfg_attr(
+        any(test, feature = "testing"),
+        allow(
+            clippy::declare_interior_mutable_const,
+            reason = "the tests' count of upgrades looked at: each endpoint built has its own"
+        )
+    )]
     pub const EMPTY: Self = Self {
         responder: Responder::EMPTY,
         dials: <C::Dials<Key, Dial> as Table<Key, Dial>>::EMPTY,
@@ -693,7 +793,7 @@ impl<C: Config> Endpoint<C> {
         own: direct::Own::new(),
         excluded: <C::Excluded<(IpAddr, u8), ()> as Table<(IpAddr, u8), ()>>::EMPTY,
         settings: <C::Contexts<Context, Settings> as Table<Context, Settings>>::EMPTY,
-        upgrades: <C::Upgrades<Key, UpgradeOf<C>> as Table<Key, UpgradeOf<C>>>::EMPTY,
+        upgrades: Upgrades::EMPTY,
         kem_rates: crate::dos::KemRates::EMPTY,
         pq_key: Maybe::None,
         link_ready: true,
@@ -759,6 +859,14 @@ impl<C: Config> Endpoint<C> {
     #[cfg(any(test, feature = "testing"))]
     pub fn set_index_check(&mut self, on: bool) {
         self.check_index = on;
+    }
+
+    /// How many upgrades the endpoint has looked at so far, in its index and
+    /// its walks: what its packets and polls cost, counted rather than timed.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn upgrade_visits(&self) -> usize {
+        self.upgrades.visits()
     }
 
     /// Seals `data` as an `inner_type` packet under the classical keys of
@@ -1024,6 +1132,12 @@ impl<C: Config> Endpoint<C> {
         let (sessions, dials, upgrades) = (&self.sessions, &self.dials, &self.upgrades);
         let (queues, relay) = (&self.queues, self.relay.as_ref().map(RelayClient::key));
         let farewell_free = self.farewell_free();
+        let from = source.key();
+        let pending = (
+            self.responder.pending_count(),
+            from.map_or(0, |from| self.responder.pending_from(&from)),
+        );
+        let kem_rates = &self.kem_rates;
         // The side that loses answers the winner's opening, and keeps its own
         // dial until the winner's handshake is confirmed (`confirming_packet`),
         // so that an opening that never confirms, a replayed one above all,
@@ -1052,28 +1166,35 @@ impl<C: Config> Endpoint<C> {
                 // The fresh openings pending for peers with no session yet
                 // each claim a slot of their own: two newcomers are not
                 // accepted for one slot.
-                None => match room::<C>(
-                    sessions,
-                    dials,
-                    upgrades,
-                    queues,
-                    relay,
-                    farewell_free,
-                    &key,
-                    now,
-                    || {
-                        let mut claimed = 0;
-                        claims(&mut |peer, context| {
-                            if sessions.get(&(*peer, *context)).is_none() {
-                                claimed += 1;
-                            }
-                        });
-                        claimed
-                    },
-                ) {
-                    Room::Full(first_end) => Standing::Busy(busy_wait(first_end, now)),
-                    _ => Standing::NoKeys,
-                },
+                None => {
+                    if let Some(wait) =
+                        upgrade_busy(upgrades, kem_rates, pending, from.as_ref(), sessions, now)
+                    {
+                        return Standing::Busy(wait);
+                    }
+                    match room::<C>(
+                        sessions,
+                        dials,
+                        upgrades,
+                        queues,
+                        relay,
+                        farewell_free,
+                        &key,
+                        now,
+                        || {
+                            let mut claimed = 0;
+                            claims(&mut |peer, context| {
+                                if sessions.get(&(*peer, *context)).is_none() {
+                                    claimed += 1;
+                                }
+                            });
+                            claimed
+                        },
+                    ) {
+                        Room::Full(first_end) => Standing::Busy(busy_wait(first_end, now)),
+                        _ => Standing::NoKeys,
+                    }
+                }
             }
         };
         let answered = self
@@ -1211,7 +1332,7 @@ impl<C: Config> Endpoint<C> {
         let upgrade = Upgrade::new(start, seed, coins);
         zeroize::Zeroize::zeroize(&mut seed);
         zeroize::Zeroize::zeroize(&mut coins);
-        if !self.begin_upgrade(key, upgrade) {
+        if !self.begin_upgrade(key, upgrade, None) {
             return self
                 .upgrade_failed(key, UpgradeError::Busy, false)
                 .map_or(Output::Nothing, Output::Event);
@@ -1231,10 +1352,17 @@ impl<C: Config> Endpoint<C> {
 
     /// Keeps `upgrade` for `key`'s session, in place of one in flight:
     /// false when no room is left for it.
-    fn begin_upgrade(&mut self, key: Key, upgrade: Upgrade<C::ReplayWindow>) -> bool {
+    /// `answered`: this endpoint is the responder, and the upgrade came from
+    /// that source, if any.
+    fn begin_upgrade(
+        &mut self,
+        key: Key,
+        upgrade: Upgrade<C::ReplayWindow>,
+        answered: Option<Option<SourceKey>>,
+    ) -> bool {
         self.remove_upgrade(key);
         let index = upgrade.index();
-        let Ok(slot) = self.upgrades.insert_empty(key) else {
+        let Some(slot) = self.upgrades.insert_empty(key, answered) else {
             return false;
         };
         *slot = Maybe::Some(upgrade);
@@ -1433,37 +1561,18 @@ impl<C: Config> Endpoint<C> {
     /// responder answers where the upgrade comes from, as it answered the
     /// first contact.
     fn upgrade_hop(&self, key: Key, now: Instant) -> Hop {
-        let relayed = self.relay.is_some();
         let responder = matches!(
             self.upgrades.get(&key),
             Some(Maybe::Some(upgrade)) if upgrade.is_responder()
         );
-        let last_source = self.sessions.get(&key).and_then(|session| {
-            session
-                .upgrade_source
-                .filter(|_| responder)
-                .or_else(|| direct::route_source(key.0, session, now, relayed))
-        });
-        Hop::Peer {
-            peer: key.0,
-            last_source,
-            attempt: None,
-        }
+        upgrade_hop(self.relay.is_some(), &self.sessions, key, responder, now)
     }
 
     /// Whether a packet of `key`'s upgrade to `to` would wait for the relay's
     /// TCP link, which the driver says is busy: the session is the relay's,
     /// or reaches the peer through it, and UDP to the relay is not proven.
     fn waits_for_link(&self, key: Key, to: &Hop, now: Instant) -> bool {
-        if self.link_ready {
-            return false;
-        }
-        let Some(relay) = self.relay.as_ref() else {
-            return false;
-        };
-        let direct = matches!(to, Hop::Peer { last_source: Some(source), .. }
-            if source.as_direct().is_some());
-        relay.link_open() && !relay.udp_proven(now) && (relay.is(&key) || !direct)
+        waits_for_link(self.relay.as_ref(), self.link_ready, key, to, now)
     }
 
     /// What `key`'s upgrade does next at `now`, if anything.
@@ -1884,7 +1993,7 @@ impl<C: Config> Endpoint<C> {
         let upgrade = Upgrade::new(start, seed, coins);
         zeroize::Zeroize::zeroize(&mut seed);
         zeroize::Zeroize::zeroize(&mut coins);
-        if !self.begin_upgrade(key, upgrade) {
+        if !self.begin_upgrade(key, upgrade, Some(source.key())) {
             return Output::Nothing;
         }
         self.upgrade_packet(key, inner_type, data, now);
@@ -2755,14 +2864,19 @@ impl<C: Config> Endpoint<C> {
         // looked at again before the sessions below.
         let mut stepped = false;
         loop {
-            let mut due_upgrade = None;
-            self.upgrades.for_each(|key, upgrade| {
-                if due_upgrade.is_none()
-                    && matches!(upgrade, Maybe::Some(upgrade)
-                        if upgrade.step(now, self.waits_for_link(*key, &self.upgrade_hop(*key, now), now))
-                            != crate::upgrade::Step::Wait)
-                {
-                    due_upgrade = Some(*key);
+            let (relay, link_ready, sessions) = (&self.relay, self.link_ready, &self.sessions);
+            let due_upgrade = self.upgrades.next_due(now, |key, upgrade| {
+                let Maybe::Some(upgrade) = upgrade else {
+                    return Due::Waits;
+                };
+                let to = upgrade_hop(relay.is_some(), sessions, *key, upgrade.is_responder(), now);
+                let busy = waits_for_link(relay.as_ref(), link_ready, *key, &to, now);
+                if upgrade.step(now, busy) != crate::upgrade::Step::Wait {
+                    Due::Acts
+                } else if busy && upgrade.step(now, false) != crate::upgrade::Step::Wait {
+                    Due::Held
+                } else {
+                    Due::Waits
                 }
             });
             let Some(key) = due_upgrade else {
@@ -3004,11 +3118,9 @@ impl<C: Config> Endpoint<C> {
         if let Some(due) = self.sessions.next_deadline() {
             consider(due);
         }
-        self.upgrades.for_each(|_, upgrade| {
-            if let Maybe::Some(upgrade) = upgrade {
-                consider(upgrade.wakes_at());
-            }
-        });
+        if let Some(due) = self.upgrades.next_deadline() {
+            consider(due);
+        }
         if let Some(due) = self.relay.as_ref().and_then(RelayClient::next_due) {
             consider(due);
         }
@@ -3017,6 +3129,7 @@ impl<C: Config> Endpoint<C> {
         }
         #[cfg(any(test, feature = "testing"))]
         if self.check_index {
+            self.upgrades.check();
             let mut walk: Option<Instant> = None;
             self.sessions.for_each(|_, session| {
                 if let Some(due) = session_deadline(session) {
@@ -3397,6 +3510,17 @@ impl<C: Config> Endpoint<C> {
 
     /// The session whose upgrade's classical keys have the local `index`.
     fn upgrade_of(&self, index: Index) -> Option<Key> {
+        if C::INDEXED {
+            let Some(Owner::Session(peer, context)) = self.indices.get(&index).copied() else {
+                return None;
+            };
+            let key = (peer, context);
+            return matches!(
+                self.upgrades.get(&key),
+                Some(Maybe::Some(upgrade)) if upgrade.index() == index
+            )
+            .then_some(key);
+        }
         let mut found = None;
         self.upgrades.for_each(|key, upgrade| {
             if found.is_none()

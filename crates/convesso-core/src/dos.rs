@@ -86,6 +86,10 @@ pub struct SourceKey {
     bytes: [u8; MAX_DIRECT_SOURCE_LEN],
 }
 
+impl crate::storage::Empty for SourceKey {
+    const EMPTY: Self = Self::EMPTY;
+}
+
 impl Source<'_> {
     /// The source as a key, or `None` for a direct source longer than allowed,
     /// which is a driver bug: such a packet is dropped.
@@ -574,6 +578,32 @@ impl<T: Table<PeerId, Bucket>> KemRates<T> {
         all.micro -= TOKEN;
         own.micro -= TOKEN;
         Ok(())
+    }
+
+    /// When the bucket over all peers holds `tokens` tokens, taking none:
+    /// `now` when it does, the time it will, or `None` when it never can,
+    /// `tokens` being more than its burst.
+    pub(crate) fn all_hold_at<C: crate::storage::Config>(
+        &self,
+        tokens: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        let burst = C::KEM_BURST;
+        if tokens > u64::from(burst) {
+            return None;
+        }
+        let millirate = C::KEM_RATE_PER_SECOND.saturating_mul(1000);
+        let mut all = self.all.unwrap_or_else(|| Bucket::full(burst, now));
+        all.refill(millirate, burst, now);
+        let wanted = tokens.saturating_mul(TOKEN);
+        if all.micro >= wanted {
+            return Some(now);
+        }
+        if millirate == 0 {
+            return None;
+        }
+        let millis = (wanted - all.micro).div_ceil(u64::from(millirate));
+        Some(Instant::from_millis(now.as_millis().saturating_add(millis)))
     }
 
     /// Gives back the token of an operation of `peer`'s the driver did not

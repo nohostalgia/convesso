@@ -1668,17 +1668,24 @@ impl<C: Config> Endpoint<C> {
         }
     }
 
-    /// Which way the next packet for the relay goes, at `now`.
+    /// Which way the next packet for the relay goes, at `now`. The copy over
+    /// UDP goes only once the relay session has its keys: an answer proves
+    /// UDP only under them, so a copy of a handshake or an upgrade object
+    /// would spend the turn for nothing.
     fn relay_path(&mut self, now: Instant) -> RelayPath {
+        let live = self
+            .relay()
+            .is_some_and(|relay| self.is_live(&relay, relay::CONTEXT, now));
         let Some(relay) = self.relay.as_mut() else {
             return RelayPath::Udp;
         };
         if relay.udp_proven(now) {
             RelayPath::Udp
         } else if relay.link_open() {
-            if relay
-                .last_probe
-                .is_none_or(|at| now >= at.saturating_add(UDP_PROBE_EVERY))
+            if live
+                && relay
+                    .last_probe
+                    .is_none_or(|at| now >= at.saturating_add(UDP_PROBE_EVERY))
             {
                 relay.last_probe = Some(now);
                 RelayPath::Both

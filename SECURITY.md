@@ -28,6 +28,11 @@ and credit in the advisory if you want it.
   it may then be closed like any other. A BUSY is authenticated by the classical keys alone: whoever
   breaks X25519 can forge one, and an initiator honours its wait only between 250 ms and 5 s,
   within its dial's 15 s.
+- **Openings can be held back by others' openings.** A responder admits a new opening only while
+  its KEM budget covers the upgrades it already answers, and one source, an IPv4 address or an
+  IPv6 /64, has at most an eighth of them (PROTOCOL.md §4). Beyond that, the newcomer is told BUSY
+  and comes back. Whoever computes X25519 from many prefixes can so delay new openings for as long
+  as it keeps opening; sessions already open, and their renewals, are not touched.
 - **A relay trusts a client's key on first use.** The first static KEM key a client proves to a
   relay is the one it must prove from then on (PROTOCOL.md §6). Whoever comes first for a
   `PeerId` the relay has never seen, or has forgotten (6 hours after a single visit, 30 days

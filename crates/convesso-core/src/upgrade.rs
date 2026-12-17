@@ -1200,8 +1200,12 @@ impl<W: ReplayWindow> Upgrade<W> {
         self.resend |= lacking;
         // The initiator drives the retries: the responder answers each of
         // its states, with its own or, once it derived, its confirmation.
+        // A confirmation only when the initiator holds this side's state and
+        // every part of it: otherwise the initiator cannot derive, and this
+        // side's state lets it say what it lacks, parts sent since included.
         if self.responder {
-            if self.done {
+            let holds_all = state.flags & HAVE_STATE != 0 && self.sent & !state.received == 0;
+            if self.done && holds_all {
                 self.owe_confirmation = true;
             } else if self.stated {
                 self.owe_state = true;
@@ -1273,10 +1277,12 @@ impl<W: ReplayWindow> Upgrade<W> {
         if let Some(op) = self.rebuild() {
             return Step::Ask(op);
         }
-        if self.owe_state && !(self.responder && self.done) {
+        if self.owe_state {
             return Step::State;
         }
-        if self.owe_confirmation && self.done {
+        // Not while a key is asked for again: the initiator lacks the
+        // ciphertext to it.
+        if self.owe_confirmation && self.done && !self.rekey {
             return Step::Confirm;
         }
         if !self.done && self.complete() {

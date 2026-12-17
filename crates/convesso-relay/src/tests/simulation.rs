@@ -111,9 +111,10 @@ fn datagrams_cross_the_relay_over_tcp_when_udp_is_blocked() {
 
 /// Scenario: a wake reaches the peer once the relay session is open: with
 /// 20 ms on every hop, the sleeping client's first contact carries nothing,
-/// its relay session opens in one round trip (40 ms), and the peer's response
-/// reaches it 80 ms (client, relay, peer, relay, client) after the forward
-/// left: 120 ms in all.
+/// its relay session opens cold on both sides in 3 round trips (120 ms), and
+/// its session with the peer, through the relay, in a handshake and an
+/// upgrade of 80 ms each (client, relay, peer, relay, client): 280 ms in
+/// all, 14 hops.
 #[test]
 fn a_wake_reaches_the_peer_once_the_relay_session_is_open() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -124,7 +125,7 @@ fn a_wake_reaches_the_peer_once_the_relay_session_is_open() {
     world.run_for(1000);
     let b = world.clients[1].peer_id();
     let connected = world.when(0, &Ev::Connected(b)).unwrap();
-    assert_eq!(connected - start, 6 * world.delay);
+    assert_eq!(connected - start, 14 * world.delay);
     assert_eq!(world.clients[0].udp_log[0].len(), 154);
     std::println!(
         "wake through the relay: the peer's response after {} ms, {} hops of {} ms",

@@ -339,3 +339,61 @@ fn a_replayed_wake_costs_nothing_beyond_the_prefixs_rate() {
     let burst = usize::try_from(Config::default().handshakes_burst).unwrap();
     assert!(answers <= burst, "{answers} answers");
 }
+
+/// While `n` clients connect at once and their relay sessions upgrade
+/// together, from a world with no limit on new links: the upgrades the
+/// relay's endpoint looked at, and the packets the clients sent it.
+fn wave(n: usize) -> (usize, usize) {
+    let generous = Config {
+        new_links_per_second: 1_000_000,
+        new_links_burst: 1_000_000,
+        links_per_ip: 1_000_000,
+        handshakes_per_ip: 1_000_000,
+        handshakes_burst: 1_000_000,
+        ..Config::default()
+    };
+    let mut world = World::new(Open, generous, n);
+    world.direct = false;
+    world.sparse = true;
+    let now = world.instant();
+    for client in &mut world.clients {
+        client.endpoint.set_reachable(true, now);
+    }
+    let visits = world.relay.endpoint.upgrade_visits();
+    world.touch_all();
+    world.run_for(2_000);
+    for client in &world.clients {
+        let peer = client.peer_id();
+        assert!(
+            world
+                .relay
+                .endpoint
+                .is_live(&peer, CONTEXT, world.instant())
+        );
+    }
+    let packets = world
+        .clients
+        .iter()
+        .map(|client| client.sent.tcp + client.sent.udp + client.sent.keepalives)
+        .sum();
+    (world.relay.endpoint.upgrade_visits() - visits, packets)
+}
+
+/// Scenario: a packet costs the relay the same however many upgrades are in
+/// progress. 10 clients, then 200, connect at once: the relay looks at no
+/// more upgrades per packet with 200 in progress than with 10, a few at
+/// most, where a walk of its table looks at each upgrade in progress.
+/// Counted, not timed.
+#[test]
+fn a_packet_costs_the_same_however_many_upgrades_are_in_progress() {
+    let (few, few_packets) = wave(10);
+    let (many, many_packets) = wave(200);
+    assert!(
+        few <= 4 * few_packets,
+        "{few} visits for {few_packets} packets"
+    );
+    assert!(
+        many <= 4 * many_packets,
+        "{many} visits for {many_packets} packets"
+    );
+}

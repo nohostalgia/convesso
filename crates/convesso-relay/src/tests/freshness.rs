@@ -128,9 +128,11 @@ fn a_replayed_wake_of_the_relay_is_not_acted_on() {
 /// Scenario: an embedded device without an epoch still connects after a
 /// reset. A board of the microcontroller profile, given no epoch, wakes its
 /// peer through the relay, is reset, and wakes it again: its new random boot
-/// is fresh at the relay. The times: 120 ms (the relay session's round trip,
-/// then the peer's through the relay), then 160 ms after the reset (the
-/// restart's own round trip).
+/// is fresh at the relay. The times, in hops of 20 ms: 14, its relay session
+/// cold on both sides (3 round trips, 6 hops), then the peer's handshake and
+/// upgrade through the relay (8); then 18 after the reset, the peer's relay
+/// session, dormant after the silence, reopened by the relay first, warm, a
+/// handshake and an upgrade on its link (4 more).
 #[test]
 fn a_board_without_an_epoch_wakes_after_a_reset() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -159,7 +161,7 @@ fn a_board_without_an_epoch_wakes_after_a_reset() {
     }
     assert_eq!(
         delays,
-        vec![6 * world.delay, 8 * world.delay],
+        vec![14 * world.delay, 18 * world.delay],
         "no round trip more than the relay session's"
     );
 }

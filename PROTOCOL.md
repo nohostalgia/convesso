@@ -166,7 +166,8 @@ acceptance is a set of flags, bit 0 for that). To a renewal, a responder that ho
 for that peer in that context answers `02 00 00`: accepted, as opening a session. An initiator
 takes `02 00 00` in answer to anything but a renewal, and `00 01 00` to anything but a first
 contact with a payload, as malformed. `03` and a 2-byte wait, little-endian, in milliseconds, is
-BUSY: admitted, with no room for a session yet (§5); nothing is kept. The initiator keeps its dial
+BUSY: admitted, with no room for a session yet (§5), or for its upgrade in the responder's KEM
+budget (§4); nothing is kept. The initiator keeps its dial
 and its queue, and sends a new attempt after the wait, held between 250 ms and 5 s, plus up to
 100 ms drawn from its attempt's random index and scaled by the share of its dial's 15 seconds
 left: dials told the same wait come back apart, and one that has waited longer is likelier to come
@@ -259,7 +260,10 @@ again:
   plus the handshake's round trip the first time, then 500 ms, doubling up to 2 s, and 250 ms
   again whenever something comes. While `0x81` has not come, `0x01` goes before that state.
 - The responder answers each state of the initiator's that comes after its own first burst: with
-  its state, or with its confirmation once it has derived the session keys.
+  its state, or with its confirmation once it has derived the session keys. It sends its
+  confirmation only when that state has bit 1 set and lacks none of the responder's kinds, and
+  while it is not asking for a key again; otherwise it sends its state. An initiator that lacks
+  a kind sent after the responder's last state can then ask for it.
 - A state with bit 1 set comes from a side that holds the other's state, and so had time to
   receive everything sent before it. Its receiver sends again each kind it sent before its own
   last state that this state says is missing.
@@ -420,6 +424,23 @@ gain nothing.
 **Room for upgrades.** A side holds a bounded number of upgrades in flight (`Mcu` 2). A responder
 with no room left drops the initiator's first upgrade packet and keeps the handshake pending,
 unchanged: the initiator sends it again (§3), and gets in once an upgrade in flight ends.
+
+**Upgrades within the budget.** A responder admits an opening only when its upgrade will find its
+tokens. Each upgrade it answers costs it at most three operations: two encapsulations and a
+decapsulation. It counts the upgrades it answers and the handshakes pending, which are about to
+begin one:
+- the bucket over all peers must hold three operations for each of them and three for the new
+  opening. Otherwise the first contact is answered BUSY (§3), with the time until the bucket holds
+  them, or 250 ms when the bucket can never hold that many;
+- one source, an IPv4 address or an IPv6 /64, may have at most an eighth of the upgrades the
+  bucket covers at once, and at least two: `Server` 83. Beyond that, BUSY with 250 ms. A profile
+  without a table of indices counts only the upgrades of a source, not its pending handshakes,
+  which are few.
+
+A renewal of live keys costs one operation and comes from a session already authenticated: it is
+counted, never refused. Without this rule a wave of openings drains the bucket, the objects of
+the upgrades already admitted are dropped for want of a token, and their rebuilds drain the
+initiators' buckets in turn.
 
 Vectors: `dos-v2.json`.
 
@@ -629,9 +650,10 @@ Each keep-alive and its answer cost one TLS record: 22 bytes more each way.
   that opened under that client's keys on the link, even when a newer one came over UDP first: a
   link is an ordered stream, and one replaced is closed.
 - **UDP for traffic, TCP for reachability.** UDP counts as *proven* for 15 seconds after an
-  authenticated packet arrived over it. Each side uses UDP while it is proven, and the TCP link
-  otherwise. A client on TCP also sends one packet every 10 seconds over UDP, to find out when UDP
-  works again. A client whose network changes no longer counts UDP as proven, and its first packet
+  authenticated packet arrived over it under the session keys. Each side uses UDP while it is
+  proven, and the TCP link otherwise. A client on TCP also sends one packet every 10 seconds over
+  UDP, to find out when UDP works again: a packet under the session keys, never a handshake or an
+  upgrade object, whose answer would prove nothing. A client whose network changes no longer counts UDP as proven, and its first packet
   for the relay after the change goes over UDP as well as over the link.
 - **A wake.** With no keys for the relay, a client opens the relay session, and its forward
   follows under the session keys once the upgrade completes: two round trips after the first

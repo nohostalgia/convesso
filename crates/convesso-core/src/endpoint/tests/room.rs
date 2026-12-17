@@ -813,3 +813,72 @@ fn a_full_farewell_queue_leaves_no_room() {
         Room::Full(Some(mesh.t().saturating_add(crate::handshake::BUSY_FLOOR)))
     );
 }
+
+// --- the upgrades a responder answers -------------------------------------------------------
+
+crate::profile! {
+    /// A server whose overall KEM bucket covers three upgrades answered at
+    /// once, three operations each.
+    Thrifty: Server { kem_burst: 9, kem_rate_per_second: 3 }
+}
+
+crate::profile! {
+    /// A server whose overall KEM bucket covers sixteen upgrades answered at
+    /// once: two from one source.
+    Shared: Server { kem_burst: 48, kem_rate_per_second: 48 }
+}
+
+/// Nodes `from` each open a session with node 0 at the same instant: their
+/// first contacts are held, then reach node 0 together.
+fn at_once<C: Config>(mesh: &mut Mesh<C>, from: &[usize]) {
+    mesh.holding.push(0);
+    for &i in from {
+        let data = [u8::try_from(i).unwrap()];
+        mesh.send(i, 0, &data).unwrap();
+    }
+    mesh.release_to(0);
+}
+
+/// Scenario: beyond what its KEM budget covers, a responder answers a new
+/// opening BUSY. Four peers open at once with a server whose overall bucket
+/// covers three upgrades: three are delivered at once, the fourth is told
+/// BUSY, ends nothing, and is delivered once the bucket refilled. No object
+/// of an upgrade admitted ever found the bucket empty.
+#[test]
+fn beyond_its_kem_budget_a_responder_answers_busy() {
+    let mut mesh: Mesh<Thrifty> = Mesh::new(5);
+    at_once(&mut mesh, &[1, 2, 3, 4]);
+    for i in 1..=3u8 {
+        assert!(mesh.got(0, &[i]), "{i} delivered at once");
+    }
+    assert!(!mesh.got(0, &[4]), "the fourth told BUSY");
+    assert!(reopen_failures(&mesh, 4).is_empty(), "BUSY ends nothing");
+    let start = mesh.now;
+    run_to(&mut mesh, start + 10_000);
+    assert!(mesh.got(0, &[4]), "delivered once the bucket refilled");
+    assert_eq!(mesh.nodes[0].endpoint.kem_rates.refused, 0);
+}
+
+/// Scenario: one source has no more than its share of the upgrades a
+/// responder answers. Three peers behind one address open at once, and one
+/// from another address: the first two from the shared address and the one
+/// from the other are delivered at once, the third from the shared address
+/// is told BUSY, and is delivered once one of the others has upgraded.
+#[test]
+fn one_source_has_no_more_than_its_share_of_the_upgrades_answered() {
+    let mut mesh: Mesh<Shared> = Mesh::new(5);
+    for (i, port) in [(1, 1u8), (2, 2), (3, 3)] {
+        mesh.nodes[i].source = [192, 0, 2, 7, 0, port];
+    }
+    at_once(&mut mesh, &[1, 2, 3, 4]);
+    assert!(
+        mesh.got(0, &[1]) && mesh.got(0, &[2]),
+        "two from one source"
+    );
+    assert!(mesh.got(0, &[4]), "another source is served");
+    assert!(!mesh.got(0, &[3]), "the third from the source told BUSY");
+    assert!(reopen_failures(&mesh, 3).is_empty(), "BUSY ends nothing");
+    let start = mesh.now;
+    run_to(&mut mesh, start + 2_000);
+    assert!(mesh.got(0, &[3]));
+}

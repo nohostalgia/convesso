@@ -32,6 +32,27 @@ fn profile(world: &mut World<Open>, i: usize, name: &str) {
     }
 }
 
+/// Scenario: two clients behind NATs prove UDP to the relay on their own,
+/// before any dial. The copy over UDP rides the first packet under the relay
+/// session's keys: 8 hops after the link opens, the relay session cold in 3
+/// round trips on the link, then the copy and the relay's answer. Here the
+/// relay answers the upgrade on the link, so a copy of an upgrade object
+/// would spend the turn for nothing, and the first dial would leave on the
+/// link.
+#[test]
+fn a_new_link_proves_udp_once_the_relay_session_has_its_keys() {
+    let mut world = World::new(Open, Config::default(), 2);
+    world.direct = false;
+    profile(&mut world, 0, "eim");
+    profile(&mut world, 1, "eim");
+    world.open_link(0);
+    world.open_link(1);
+    world.run_for(8 * world.delay);
+    for client in &world.clients {
+        assert!(client.endpoint.relay_udp_proven(world.instant()));
+    }
+}
+
 /// One run: both sides reachable; the first sends a
 /// datagram every 100 ms for 6 s, the second echoes. Returns the first's
 /// path, and when it went direct.
