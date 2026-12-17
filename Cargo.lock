@@ -273,6 +273,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "convesso-mlkem-native"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "serde_json",
+]
+
+[[package]]
 name = "convesso-relay"
 version = "0.0.0"
 dependencies = [

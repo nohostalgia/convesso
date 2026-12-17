@@ -14,6 +14,9 @@ use riscv_rt::entry;
 
 #[path = "../handshake.rs"]
 mod handshake;
+#[path = "../mlkem_vectors.rs"]
+#[rustfmt::skip]
+mod mlkem_vectors;
 #[path = "../relay.rs"]
 mod relay;
 #[path = "../relay_vectors.rs"]
@@ -64,6 +67,63 @@ fn stream_vectors() -> Result<usize, &'static str> {
         checked += 1;
     }
     Ok(checked)
+}
+
+/// The ML-KEM-768 vectors (`pq-v2.json`) through mlkem-native as built for
+/// this target: the keys of each seed, the ciphertext and secret of each
+/// pair of coins, the decapsulation back to that secret, the implicit
+/// rejection's secret for a changed ciphertext; and a key out of range
+/// refused. Returns how many were checked.
+fn mlkem_vectors() -> Result<usize, &'static str> {
+    use convesso_mlkem_native::{
+        CIPHERTEXT_LEN, DECAPSULATION_KEY_LEN, ENCAPSULATION_KEY_LEN, Refused, SHARED_SECRET_LEN,
+        dec, enc_derand, keygen_derand,
+    };
+
+    let mut checked = 0;
+    let mut ek = [0u8; ENCAPSULATION_KEY_LEN];
+    let mut dk = [0u8; DECAPSULATION_KEY_LEN];
+    let mut ct = [0u8; CIPHERTEXT_LEN];
+    let mut ss = [0u8; SHARED_SECRET_LEN];
+    let mut back = [0u8; SHARED_SECRET_LEN];
+    for case in mlkem_vectors::CASES {
+        let seed = case
+            .seed
+            .try_into()
+            .map_err(|_| "an ML-KEM seed of another length")?;
+        let coins = case
+            .coins
+            .try_into()
+            .map_err(|_| "ML-KEM coins of another length")?;
+        keygen_derand(seed, &mut ek, &mut dk).map_err(|_| "ML-KEM key generation failed")?;
+        if ek[..] != *case.ek || dk[..] != *case.dk {
+            return Err("ML-KEM generated other keys");
+        }
+        enc_derand(&ek, coins, &mut ct, &mut ss).map_err(|_| "ML-KEM refused its own key")?;
+        if ct[..] != *case.ct || ss[..] != *case.shared_secret {
+            return Err("ML-KEM encapsulated to another ciphertext or secret");
+        }
+        dec(&dk, &ct, &mut back).map_err(|_| "ML-KEM refused its own decapsulation key")?;
+        if back != ss {
+            return Err("ML-KEM decapsulated another secret");
+        }
+        if let Some(first) = ct.first_mut() {
+            *first ^= 1;
+        }
+        dec(&dk, &ct, &mut back).map_err(|_| "ML-KEM refused its own decapsulation key")?;
+        if back[..] != *case.rejected_shared_secret {
+            return Err("ML-KEM's implicit rejection gave another secret");
+        }
+        checked += 1;
+    }
+    // The first coefficient of the last key set to 4095, not below q.
+    let [first, second, ..] = &mut ek;
+    *first = 0xff;
+    *second |= 0x0f;
+    if enc_derand(&ek, &[1; 32], &mut ct, &mut ss) != Err(Refused) {
+        return Err("ML-KEM encapsulated to a key out of range");
+    }
+    Ok(checked + 1)
 }
 
 /// The relay frame and TCP framing vectors (`relay-v1.json`): every frame
@@ -123,7 +183,10 @@ fn relay_vectors() -> Result<usize, &'static str> {
 
 #[entry]
 fn main() -> ! {
-    if let Err(failure) = relay_vectors().and_then(|_| stream_vectors()) {
+    if let Err(failure) = relay_vectors()
+        .and_then(|_| stream_vectors())
+        .and_then(|_| mlkem_vectors())
+    {
         println!("FAIL: {}", failure);
         process::exit(1)
     }
@@ -135,10 +198,11 @@ fn main() -> ! {
                 && relay::client() =>
         {
             println!(
-                "ok: {} vectors, {} relay vectors, {} stream vectors, a complete handshake, a cookie under load, two endpoints, and a client through a relay",
+                "ok: {} vectors, {} relay vectors, {} stream vectors, {} ML-KEM vectors, a complete handshake, a cookie under load, two endpoints, and a client through a relay",
                 checked,
                 relay_vectors().unwrap_or(0),
-                stream_vectors().unwrap_or(0)
+                stream_vectors().unwrap_or(0),
+                mlkem_vectors().unwrap_or(0)
             );
             process::exit(0)
         }

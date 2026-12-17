@@ -46,6 +46,8 @@ bench = false
 [dependencies]
 convesso-core = { path = "../crates/convesso-core" }
 convesso-vectors = { path = "../crates/convesso-vectors" }
+# ML-KEM-768, for the vectors binary alone until the embedded driver runs the upgrade.
+convesso-mlkem-native = { path = "../crates/convesso-mlkem-native" }
 convesso-stream = { path = "../crates/convesso-stream" }
 panic-halt = "1.0.0"
 semihosting = { version = "0.1.25", features = ["stdio", "panic-handler"] }

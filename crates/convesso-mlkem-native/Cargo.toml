@@ -1,0 +1,21 @@
+[package]
+name = "convesso-mlkem-native"
+version = "0.0.0"
+description = "ML-KEM-768 for convesso: mlkem-native, pinned and built from C on every target, behind a safe API."
+edition.workspace = true
+rust-version.workspace = true
+# The Rust is convesso's; the C in mlkem-native/ is mlkem-native's, under its
+# own choice of licences (mlkem-native/LICENSE).
+license = "AGPL-3.0-or-later AND (Apache-2.0 OR ISC OR MIT)"
+repository.workspace = true
+publish = false
+links = "convesso_mlkem"
+
+[build-dependencies]
+cc = "1.6.0"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

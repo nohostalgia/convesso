@@ -13,7 +13,9 @@
 # (what the files cite, formatting, clippy, tests, dependency policy),
 # `embedded` (embedded builds, the no-allocator check, the vectors under QEMU,
 # the footprint budget) and `fuzz` (every fuzz target for FUZZ_SECONDS, default
-# 60). Exits non-zero at the first failing step.
+# 60). Exits non-zero at the first failing step. The `mlkem-msvc` job needs
+# Windows and is not run here: `cargo test -p convesso-mlkem-native` on a
+# Windows host with MSVC is the same check.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,9 +41,9 @@ step() { printf "\n==> %s\n" "$1"; }
 step "copy the working tree"
 mkdir /w && cd /src && tar --exclude=target -cf - . | tar -xf - -C /w && cd /w
 
-step "install QEMU and cargo-deny"
+step "install QEMU, the C cross compilers and cargo-deny"
 apt-get update -qq >/dev/null
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-arm qemu-system-misc python3 >/dev/null 2>&1
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-arm qemu-system-misc gcc-arm-none-eabi gcc-riscv64-unknown-elf python3 >/dev/null 2>&1
 curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl.tar.gz" \
     | tar -xzf - -C /usr/local/bin --strip-components=1 "cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl/cargo-deny"
 
@@ -62,9 +64,10 @@ step "checks: dependency policy"
 cargo deny check advisories bans sources
 
 # job: embedded
-step "embedded: build the core, the embedded driver and the stream crate for the embedded targets"
+step "embedded: build the core, ML-KEM, the embedded driver and the stream crate for the embedded targets"
 for target in thumbv7em-none-eabihf riscv32imc-unknown-none-elf; do
     cargo build -p convesso-core --target "$target"
+    cargo build -p convesso-mlkem-native --target "$target"
     cargo build -p convesso-embassy --target "$target"
     cargo build -p convesso-embassy --features stream --target "$target"
     cargo build -p convesso-stream --target "$target"

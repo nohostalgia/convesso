@@ -158,6 +158,7 @@ version = "0.0.0"
 dependencies = [
  "convesso-core",
  "convesso-embassy",
+ "convesso-mlkem-native",
  "convesso-stream",
  "convesso-vectors",
  "cortex-m",
@@ -174,6 +175,13 @@ dependencies = [
  "riscv-rt",
  "semihosting",
  "static_cell",
+]
+
+[[package]]
+name = "convesso-mlkem-native"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

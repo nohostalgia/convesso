@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/convesso-core", "crates/convesso-embassy", "crates/convesso-relay", "crates/convesso-stream", "crates/convesso-tokio", "crates/convesso-vectors"]
+members = ["crates/convesso-core", "crates/convesso-embassy", "crates/convesso-mlkem-native", "crates/convesso-relay", "crates/convesso-stream", "crates/convesso-tokio", "crates/convesso-vectors"]
 exclude = ["firmware", "fuzz"]
 
 [workspace.package]
