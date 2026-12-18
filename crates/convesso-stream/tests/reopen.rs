@@ -12,8 +12,11 @@ use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Event as CoreEvent, Output, Poll as CorePoll, SendError};
 use convesso_core::handshake::{Admission, Decision, DialError, Entropy, Psk};
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::storage::Mcu as CoreMcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::SEED_LEN;
+use convesso_core::upgrade::toy::ToyKem;
 use convesso_stream::config::Mcu;
 use convesso_stream::frame::MAX_DATA_LEN;
 use convesso_stream::{Channels, Event, Poll, Reason};
@@ -43,11 +46,14 @@ impl Admission for Open {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
         Decision::Accept {
             psk: None,
-            pq: convesso_core::pq::BoundPq::EphemeralUnauthenticated,
+            pq: BoundPq::EphemeralUnauthenticated,
         }
     }
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -68,6 +74,8 @@ impl Entropy for Counter {
 /// part, written out.
 struct Node {
     endpoint: Endpoint<CoreMcu>,
+    /// Its driver's KEM, which answers each operation the core asks for.
+    kem: ToyKem,
     channels: Channels<Mcu>,
     entropy: Counter,
     source: [u8; 6],
@@ -78,8 +86,12 @@ struct Node {
 
 impl Node {
     fn new(i: usize, source: [u8; 6]) -> Self {
+        let kem = ToyKem::new([u8::try_from(i).unwrap() + 1; SEED_LEN]);
+        let mut endpoint = Endpoint::new(identity(i), &[b"ctx"]).unwrap();
+        endpoint.set_pq_key(Some(kem.key_hash()));
         Self {
-            endpoint: Endpoint::new(identity(i), &[b"ctx"]).unwrap(),
+            endpoint,
+            kem,
             channels: Channels::new(),
             entropy: Counter(i as u64 + 7),
             source,
@@ -195,9 +207,13 @@ impl Net {
             let mut moved = false;
             loop {
                 let node = self.node(a);
-                let poll = node
-                    .endpoint
-                    .poll(now, &mut Open, &mut node.entropy, &mut out);
+                let poll = node.kem.poll(
+                    &mut node.endpoint,
+                    now,
+                    &mut Open,
+                    &mut node.entropy,
+                    &mut out,
+                );
                 match poll {
                     CorePoll::Transmit { len, .. } => {
                         let packet = out[..len].to_vec();
@@ -216,7 +232,9 @@ impl Net {
                         deadline = None;
                         break;
                     }
-                    CorePoll::OpenRelayLink | CorePoll::CloseRelayLink => unreachable!(),
+                    CorePoll::OpenRelayLink | CorePoll::CloseRelayLink | CorePoll::Kem(_) => {
+                        unreachable!()
+                    }
                 }
             }
             let mut frame = [0u8; MAX_DATA_LEN];

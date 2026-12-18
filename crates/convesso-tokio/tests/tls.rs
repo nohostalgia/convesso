@@ -19,8 +19,8 @@ use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::tls::{TlsAcceptor, TlsError};
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node, NodeEvent,
-    RelayLocation,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node,
+    NodeEvent, PqKey, RelayLocation,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -28,6 +28,19 @@ use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
+}
+
+/// The relays' static ML-KEM key, and its hash, which nodes pin.
+fn relay_key() -> PqKey {
+    PqKey::from_seed(&[0xee; 64]).unwrap()
+}
+
+fn relay_key_hash() -> [u8; 32] {
+    relay_key().pq_key_hash()
 }
 
 /// A self-signed certificate for `name`, and its key, both PEM.
@@ -156,8 +169,11 @@ async fn relay(seed: u8, tls: bool) -> (convesso_core::identity::Address, u16) {
     let identity = identity(seed);
     let address = *identity.address();
     let (udp, listener, port) = sockets().await;
+    let relay_pq = relay_key();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
@@ -169,7 +185,11 @@ async fn relay(seed: u8, tls: bool) -> (convesso_core::identity::Address, u16) {
         TlsAcceptor::from_pem(cert.as_bytes(), key.as_bytes()).unwrap()
     });
     tokio::spawn(convesso_tokio::relay_server::serve_with(
-        relay, udp, listener, acceptor,
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+        acceptor,
     ));
     (address, port)
 }
@@ -177,6 +197,7 @@ async fn relay(seed: u8, tls: bool) -> (convesso_core::identity::Address, u16) {
 async fn node(seed: u8, relay: RelayLocation) -> (Node, Events, Context, ContextEvents) {
     let (node, events) = convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: Some(relay),
@@ -186,7 +207,12 @@ async fn node(seed: u8, relay: RelayLocation) -> (Node, Events, Context, Context
     .await
     .unwrap();
     let (app, app_events) = node
-        .context(b"app", ContextOptions::default())
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
         .await
         .unwrap();
     (node, events, app, app_events)
@@ -252,11 +278,13 @@ async fn one_port_both_kinds() {
     let host = format!("127.0.0.1:{port}");
     let plain = RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_key_hash()),
         host: host.clone(),
         tls: false,
     };
     let wrapped = RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_key_hash()),
         host,
         tls: true,
     };
@@ -285,6 +313,7 @@ async fn a_relay_without_a_certificate_refuses_tls_quietly() {
         3,
         RelayLocation {
             address,
+            pq: BoundPq::ExpectedHash(relay_key_hash()),
             host: format!("127.0.0.1:{port}"),
             tls: false,
         },
@@ -339,8 +368,11 @@ async fn a_node_on_a_network_that_allows_only_tls_reaches_its_relay() {
             break (udp, listener, port);
         }
     };
+    let relay_pq = relay_key();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
@@ -351,12 +383,14 @@ async fn a_node_on_a_network_that_allows_only_tls_reaches_its_relay() {
     let acceptor = TlsAcceptor::from_pem(cert.as_bytes(), key.as_bytes()).unwrap();
     tokio::spawn(convesso_tokio::relay_server::serve_with(
         relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
         udp,
         listener,
         Some(acceptor),
     ));
     let wrapped = RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_key_hash()),
         host: format!("127.0.0.1:{port}"),
         tls: true,
     };
@@ -384,6 +418,7 @@ async fn a_certificate_does_not_decide_trust() {
         4,
         RelayLocation {
             address,
+            pq: BoundPq::ExpectedHash(relay_key_hash()),
             // A name, given in the handshake, that the certificate is not for.
             host: format!("localhost:{port}"),
             tls: true,
@@ -404,6 +439,7 @@ async fn a_tls_endpoint_without_the_relays_key_is_not_the_relay() {
         RelayLocation {
             // The key of another relay than the one there.
             address: *identity(101).address(),
+            pq: BoundPq::ExpectedHash(relay_key_hash()),
             host: format!("127.0.0.1:{port}"),
             tls: true,
         },
@@ -442,6 +478,7 @@ async fn a_failed_tls_handshake_is_told_and_retried() {
         6,
         RelayLocation {
             address: *identity(100).address(),
+            pq: BoundPq::ExpectedHash(relay_key_hash()),
             host: format!("127.0.0.1:{port}"),
             tls: true,
         },

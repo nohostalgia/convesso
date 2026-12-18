@@ -305,6 +305,7 @@ version = "0.0.0"
 dependencies = [
  "convesso-core",
  "convesso-embassy",
+ "convesso-mlkem-native",
  "convesso-relay",
  "convesso-stream",
  "ed25519-dalek",
@@ -312,6 +313,7 @@ dependencies = [
  "if-addrs",
  "rustls",
  "serde",
+ "serde_json",
  "socket2",
  "tokio",
  "tokio-rustls",

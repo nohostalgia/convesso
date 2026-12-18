@@ -18,8 +18,8 @@ use convesso_core::identity::{Address, Identity};
 use convesso_relay::{Config as RelayConfig, Limits, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery, Events, Node,
-    NodeError, RelayLocation, Stats,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery,
+    Events, Node, NodeError, PqKey, RelayLocation, Stats,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
@@ -40,17 +40,26 @@ async fn relay(limits: Limits) -> RelayLocation {
         limits,
         ..RelayConfig::default()
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         config,
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -100,6 +109,7 @@ async fn node(seed: u8, relay: &RelayLocation) -> (N, ContextEvents) {
 async fn node_with(seed: u8, relay: &RelayLocation, delivery: Delivery) -> (N, ContextEvents) {
     let (node, events) = convesso_tokio::start(
         Identity::from_ed25519_seed(&[seed; 32]).unwrap(),
+        convesso_tokio::PqKey::from_seed(&[seed; 64]).unwrap(),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: Some(relay.clone()),
@@ -114,7 +124,9 @@ async fn node_with(seed: u8, relay: &RelayLocation, delivery: Delivery) -> (N, C
             ContextOptions {
                 delivery,
                 events: 65_536,
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await
@@ -147,6 +159,7 @@ fn delta(after: Stats, before: Stats) -> Stats {
         link_sent_bytes: after.link_sent_bytes - before.link_sent_bytes,
         frames_received: after.frames_received - before.frames_received,
         link_received_bytes: after.link_received_bytes - before.link_received_bytes,
+        kem_operations: after.kem_operations - before.kem_operations,
         keepalives_sent: after.keepalives_sent - before.keepalives_sent,
         link_frames_dropped: after.link_frames_dropped - before.link_frames_dropped,
         // A level, not a count: the one at the end.

@@ -35,6 +35,8 @@ pub(super) struct Upgrades<C: Config> {
     filed: C::Indices<Key, Instant>,
     /// How many upgrades this endpoint answers, as the responder.
     answering: usize,
+    /// Whether an upgrade changed since a poll last found none to act.
+    touched: bool,
     /// The source each answered upgrade came from, counted as its rate is
     /// ([`SourceKey::rate_key`]). Indexed profiles only.
     origins: C::Indices<Key, SourceKey>,
@@ -61,6 +63,7 @@ impl<C: Config> Upgrades<C> {
         due: <C::Indices<(Instant, Key), ()> as Table<(Instant, Key), ()>>::EMPTY,
         filed: <C::Indices<Key, Instant> as Table<Key, Instant>>::EMPTY,
         answering: 0,
+        touched: false,
         origins: <C::Indices<Key, SourceKey> as Table<Key, SourceKey>>::EMPTY,
         by_source: <C::Indices<SourceKey, u32> as Table<SourceKey, u32>>::EMPTY,
         #[cfg(any(test, feature = "testing"))]
@@ -94,6 +97,7 @@ impl<C: Config> Upgrades<C> {
     /// The upgrade for `key`, to change: it is looked at again.
     pub(super) fn get_mut(&mut self, key: &Key) -> Option<&mut UpgradeOf<C>> {
         let upgrade = self.table.get_mut(key)?;
+        self.touched = true;
         if C::INDEXED {
             // Unbounded: an index always finds room.
             let _ = self.marked.insert(*key, ());
@@ -113,6 +117,7 @@ impl<C: Config> Upgrades<C> {
             self.discard(&key);
         }
         let upgrade = self.table.insert_empty(key).ok()?;
+        self.touched = true;
         if C::INDEXED {
             let _ = self.marked.insert(key, ());
         }
@@ -154,6 +159,12 @@ impl<C: Config> Upgrades<C> {
             }
         }
         self.table.discard(key);
+    }
+
+    /// Whether an upgrade changed since a poll last found none to act: one
+    /// may ask for a KEM operation.
+    pub(super) const fn touched(&self) -> bool {
+        self.touched
     }
 
     /// How many upgrades this endpoint answers, as the responder.
@@ -219,6 +230,7 @@ impl<C: Config> Upgrades<C> {
                     found = Some(*key);
                 }
             });
+            self.touched = found.is_some();
             return found;
         }
         while let Some(&(at, key)) = self.due.first().map(|(entry, ())| entry) {
@@ -263,6 +275,7 @@ impl<C: Config> Upgrades<C> {
                 }
             }
         });
+        self.touched = found.is_some();
         found
     }
 

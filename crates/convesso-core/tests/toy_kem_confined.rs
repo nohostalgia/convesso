@@ -1,6 +1,7 @@
 //! The toy KEM, which has no security at all, stays where it belongs: only
-//! the core itself, the fuzz targets, and the relay's tests name it, the
-//! relay enabling it among its dev-dependencies alone. A driver that enabled
+//! the core itself, the fuzz targets, and the relay's and the stream's tests
+//! name it, the relay and the stream enabling it among their
+//! dev-dependencies alone. A driver that enabled
 //! the `toy-kem` feature, or named `upgrade::toy`, would run upgrades that
 //! protect nothing.
 
@@ -50,19 +51,25 @@ fn only_among_dev_dependencies(text: &str) -> bool {
 }
 
 #[test]
-fn only_the_core_the_fuzz_targets_and_the_relays_tests_name_the_toy_kem() {
+fn only_the_core_the_fuzz_targets_and_the_tests_name_the_toy_kem() {
     let root = root();
     let allowed = [
         root.join("crates/convesso-core"),
         root.join("fuzz"),
         root.join("crates/convesso-relay/src/tests"),
+        root.join("crates/convesso-stream/tests"),
     ];
-    let relay_manifest = root.join("crates/convesso-relay/Cargo.toml");
-    let manifest = fs::read_to_string(&relay_manifest).expect("the relay's manifest");
-    assert!(
-        manifest.contains("toy-kem") && only_among_dev_dependencies(&manifest),
-        "the relay enables the toy KEM among its dev-dependencies alone"
-    );
+    let manifests = [
+        root.join("crates/convesso-relay/Cargo.toml"),
+        root.join("crates/convesso-stream/Cargo.toml"),
+    ];
+    for path in &manifests {
+        let manifest = fs::read_to_string(path).expect("a manifest");
+        assert!(
+            manifest.contains("toy-kem") && only_among_dev_dependencies(&manifest),
+            "{path:?} enables the toy KEM among its dev-dependencies alone"
+        );
+    }
     assert!(!only_among_dev_dependencies(
         "[dependencies]\nconvesso-core = { features = [\"toy-kem\"] }\n[dev-dependencies]\n"
     ));
@@ -72,7 +79,7 @@ fn only_the_core_the_fuzz_targets_and_the_relays_tests_name_the_toy_kem() {
     let named: Vec<&PathBuf> = found
         .iter()
         .filter(|path| !allowed.iter().any(|dir| path.starts_with(dir)))
-        .filter(|path| **path != relay_manifest)
+        .filter(|path| !manifests.contains(path))
         .filter(|path| {
             let text = fs::read_to_string(path).unwrap_or_default();
             text.contains("toy-kem") || text.contains("upgrade::toy")
@@ -80,6 +87,6 @@ fn only_the_core_the_fuzz_targets_and_the_relays_tests_name_the_toy_kem() {
         .collect();
     assert!(
         named.is_empty(),
-        "the toy KEM named outside the core, the fuzz targets and the relay's tests: {named:?}"
+        "the toy KEM named outside the core, the fuzz targets and the tests: {named:?}"
     );
 }

@@ -20,14 +20,18 @@ use convesso_core::paths::CandidateKind;
 use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, ContextEvent, ContextOptions, Events, Node, NodeError, RelayLocation, SocketHandle,
-    SocketHook, StartError,
+    Access, BoundPq, Config, ContextEvent, ContextOptions, Events, Node, NodeError, PqKey,
+    RelayLocation, SocketHandle, SocketHook, StartError,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 /// A relay on the loopback, UDP and TCP on one port; returns where it is.
@@ -41,24 +45,35 @@ async fn relay() -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
 }
 
 async fn node(seed: u8, config: Config) -> (Node, Events) {
-    convesso_tokio::start(identity(seed), config).await.unwrap()
+    convesso_tokio::start(identity(seed), pq_key(seed), config)
+        .await
+        .unwrap()
 }
 
 fn loopback() -> Config {
@@ -93,8 +108,24 @@ fn unused(handle: SocketHandle) -> bool {
 async fn two_nodes_agree_on_the_binding() {
     let (a, _a_events) = node(1, loopback()).await;
     let (b, _b_events) = node(2, loopback()).await;
-    let (a_app, _a_app_events) = a.context(b"app", ContextOptions::default()).await.unwrap();
-    let (b_app, mut b_events) = b.context(b"app", ContextOptions::default()).await.unwrap();
+    let (a_app, _a_app_events) = a
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
+        .await
+        .unwrap();
+    let (b_app, mut b_events) = b
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
+        .await
+        .unwrap();
     let stranger = identity(3).peer_id();
     a.set_hint(b.address().peer_id(), b.local_addr())
         .await
@@ -216,6 +247,7 @@ async fn a_hook_that_fails_stops_the_start() {
     let hook: SocketHook = Arc::new(|_| Err(std::io::Error::other("refused by the hook")));
     let result = convesso_tokio::start(
         identity(7),
+        pq_key(7),
         Config {
             socket_hook: Some(hook),
             ..loopback()

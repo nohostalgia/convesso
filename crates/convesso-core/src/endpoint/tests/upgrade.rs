@@ -1059,6 +1059,37 @@ fn no_call_of_the_core_runs_the_kem() {
     }
 }
 
+/// Scenario: an object handled asks for a poll. Each upgrade object a side
+/// handles marks its upgrades changed, and the poll that follows, finding
+/// nothing more to do, clears the mark: a driver handing it several packets
+/// between polls knows when to poll first.
+#[test]
+fn an_object_handled_asks_for_a_poll() {
+    let mut pair = Pair::new();
+    let mut queue = pair.a_dials(b"session", b"hello");
+    let mut objects = 0;
+    for _ in 0..1000 {
+        pair.poll(true, &mut queue);
+        pair.poll(false, &mut queue);
+        let Some((to_b, packet)) = queue.pop_front() else {
+            break;
+        };
+        let (sender, receiver) = ends(&mut pair, to_b);
+        let is_object = object(sender, receiver, &packet).is_some();
+        if let Some(answer) = pair.deliver(to_b, &packet) {
+            queue.push_back((!to_b, answer));
+        }
+        if is_object {
+            objects += 1;
+            assert!(pair.side(!to_b).endpoint.upgrades_changed());
+        }
+        pair.poll(!to_b, &mut queue);
+        assert!(!pair.side(!to_b).endpoint.upgrades_changed());
+    }
+    assert!(objects > 0);
+    assert_eq!(pair.b.datagrams(), [b"hello".to_vec()]);
+}
+
 /// Each upgrade object that went on the wire: towards B or A, its kind and
 /// its bytes.
 type Objects = Vec<(bool, u8, Vec<u8>)>;

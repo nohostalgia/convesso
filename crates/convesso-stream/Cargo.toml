@@ -18,8 +18,9 @@ alloc = ["convesso-core/alloc"]
 convesso-core = { path = "../convesso-core", version = "0.0.0" }
 
 [dev-dependencies]
-# Seeded identities for the tests with many peers.
-convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["ed25519-seed"] }
+# Seeded identities for the tests with many peers; the toy KEM, which
+# answers the upgrade's operations in the tests over two endpoints.
+convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["ed25519-seed", "toy-kem"] }
 proptest.workspace = true
 serde_json.workspace = true
 

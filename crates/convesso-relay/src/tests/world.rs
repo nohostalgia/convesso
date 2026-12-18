@@ -573,6 +573,9 @@ pub(crate) struct World<P: Policy> {
     /// Extra one-way delay of the TCP link from a client to the relay: a
     /// stream slower than UDP, as behind a busy socket or a real stack.
     pub(crate) link_lag: u64,
+    /// The frames a client's link carries to the relay at one instant reach
+    /// it in one read, as a TCP stream gives them.
+    pub(crate) coalesce_link: bool,
     /// For a world of thousands of clients: each settle polls only the
     /// clients with a deadline due or something just handed to them, instead
     /// of every client. Off by default, since a scenario may act on a
@@ -647,6 +650,7 @@ impl<P: Policy> World<P> {
             lossy_direct: false,
             direct_delay: None,
             link_lag: 0,
+            coalesce_link: false,
             sparse: false,
             touched: std::collections::BTreeSet::new(),
             by_address: std::collections::HashMap::new(),
@@ -764,6 +768,23 @@ impl<P: Policy> World<P> {
                 self.seq += 1;
                 self.wire.insert((self.now + delay, self.seq), msg.clone());
             }
+            return;
+        }
+        if self.coalesce_link
+            && let Msg::RelayLink { link, bytes } = &msg
+            && let Some((
+                _,
+                Msg::RelayLink {
+                    link: last,
+                    bytes: read,
+                },
+            )) = self
+                .wire
+                .range_mut((self.now + delay, 0)..=(self.now + delay, u64::MAX))
+                .next_back()
+            && last == link
+        {
+            read.extend_from_slice(bytes);
             return;
         }
         self.seq += 1;
@@ -1668,7 +1689,21 @@ impl<P: Policy> World<P> {
                     self.relay.udp(&packet, from, now);
                 }
             }
-            Msg::RelayLink { link, bytes } => self.relay.link_bytes(link, &bytes, now),
+            Msg::RelayLink { link, bytes } => {
+                // What the relay leaves, for a KEM operation to answer
+                // first, is given again once it is.
+                let mut at = 0;
+                while at < bytes.len() {
+                    let taken = self.relay.link_bytes(link, &bytes[at..], now);
+                    if taken == 0 {
+                        break;
+                    }
+                    at += taken;
+                    if at < bytes.len() {
+                        self.relay_actions();
+                    }
+                }
+            }
             Msg::ClientUdp { client, packet } => self.client_receives(client, Link::Udp, &packet),
             Msg::Direct { to, from, packet } => {
                 let now = self.instant();

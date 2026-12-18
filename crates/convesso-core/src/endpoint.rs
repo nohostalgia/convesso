@@ -3474,6 +3474,18 @@ impl<C: Config> Endpoint<C> {
         self.link_ready = ready;
     }
 
+    /// Whether a packet changed an upgrade since a poll last found none with
+    /// something to do: a poll may now ask for a KEM operation. An object
+    /// received waits for its operation in its upgrade's one slot, and the
+    /// next object of the peer's burst, a packet later, is dropped while the
+    /// slot is taken (`PROTOCOL.md §3`). A driver that hands the endpoint
+    /// several packets between polls, as from one read of the relay's link,
+    /// polls first, and answers what it asks, when this is true.
+    #[must_use]
+    pub const fn upgrades_changed(&self) -> bool {
+        self.upgrades.touched()
+    }
+
     /// The input of the KEM operation `handle` names, when it has one beyond
     /// the request: the key to encapsulate to, or the ciphertext to
     /// decapsulate. Held until the operation is answered.

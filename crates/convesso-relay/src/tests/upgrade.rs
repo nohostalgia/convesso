@@ -70,6 +70,31 @@ fn no_forward_before_the_upgrade() {
     assert_eq!(world.relay.tofu.kept(&a, world.instant()), Some(key));
 }
 
+/// What client 0's relay session costs it on a link alone, with the frames
+/// it sends at one instant read by the relay apart or together: the packets
+/// it sent on the link, and whether the session upgraded.
+fn link_opening(together: bool) -> (usize, bool) {
+    let mut world = World::new(Open, Config::default(), 1);
+    world.direct = false;
+    world.coalesce_link = together;
+    world.clients[0].udp_blocked = true;
+    world.open_link(0);
+    world.run_for(3000);
+    let a = world.clients[0].peer_id();
+    (world.clients[0].sent.tcp, proved(&world, &a).is_some())
+}
+
+/// Scenario: a burst read at once loses nothing. A client's objects reach
+/// the relay in one read of its link: the relay answers the first's KEM
+/// operation before it reads the next, and the client sends nothing again.
+#[test]
+fn a_burst_read_at_once_loses_nothing() {
+    let apart = link_opening(false);
+    let together = link_opening(true);
+    assert!(apart.1 && together.1, "the relay session upgrades");
+    assert_eq!(together.0, apart.0, "nothing sent again");
+}
+
 /// Scenario: a client posing with another key is closed. B keeps a link and
 /// has registered; someone holding B's X25519 key but not its KEM key opens
 /// a relay session as B from elsewhere: the relay, which remembers B, closes

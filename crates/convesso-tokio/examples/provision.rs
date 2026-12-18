@@ -54,7 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 ///
 /// A message when the key file cannot be read or the record written.
 pub fn run(args: &Args) -> Result<String, String> {
-    let (identity, _) = load_or_create(&args.key).map_err(|e| e.to_string())?;
+    let (identity, _, _) = load_or_create(&args.key).map_err(|e| e.to_string())?;
     let seed: [u8; 32] = std::fs::read(&args.key)
         .map_err(|e| e.to_string())?
         .as_slice()

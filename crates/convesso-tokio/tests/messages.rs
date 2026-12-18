@@ -16,13 +16,18 @@ use convesso_core::identity::{Identity, PeerId};
 use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node, RelayLocation,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node,
+    PqKey, RelayLocation,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 async fn relay() -> RelayLocation {
@@ -35,17 +40,26 @@ async fn relay() -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -59,6 +73,7 @@ async fn node(
 ) -> (Node, Events, Context, ContextEvents) {
     let (node, node_events) = convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: relay.cloned(),
@@ -76,7 +91,9 @@ async fn open(node: &Node, name: &[u8], events: usize) -> (Context, ContextEvent
         name,
         ContextOptions {
             events,
-            ..ContextOptions::default()
+            ..ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            })
         },
     )
     .await

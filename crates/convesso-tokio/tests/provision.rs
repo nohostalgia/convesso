@@ -16,7 +16,8 @@ fn a_record_gives_the_key_files_identity() {
     let key = dir.join("device.key");
     let out = dir.join("device.record");
     let _ = std::fs::remove_file(&key);
-    let (identity, created) = convesso_tokio::identity::load_or_create(&key).unwrap();
+    let _ = std::fs::remove_file(convesso_tokio::identity::pq_key_path(&key));
+    let (identity, _, created) = convesso_tokio::identity::load_or_create(&key).unwrap();
     assert!(created);
     let args = provision::parse_args(&[
         "--key".into(),

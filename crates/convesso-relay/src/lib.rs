@@ -849,13 +849,18 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
         self.forget_link(id);
     }
 
-    /// Bytes read from link `id`.
-    pub fn link_bytes(&mut self, id: LinkId, bytes: &[u8], now: Instant) {
+    /// Bytes read from link `id`. Returns how many it took: fewer than
+    /// given when a packet among them asked for a KEM operation
+    /// ([`Action::Kem`]). The rest is given again once the
+    /// actions are done and the operation answered, so that the next object
+    /// of the client's burst finds the upgrade's slot free
+    /// (`PROTOCOL.md §3`).
+    pub fn link_bytes(&mut self, id: LinkId, bytes: &[u8], now: Instant) -> usize {
         let mut at = 0;
         let mut keepalives = false;
         loop {
             let Some(link) = self.links.get_mut(&id) else {
-                return;
+                return bytes.len();
             };
             // Before it binds, a link's bytes are not activity: its deadline
             // to bind holds whatever it sends.
@@ -874,17 +879,27 @@ impl<P: Policy, E: Entropy> Relay<P, E> {
                 Deframed::Packet(packet) => {
                     let mut packet = packet.to_vec();
                     self.packet(&mut packet, Dest::Link(id), from.ip(), now);
+                    // The packet's polls are drained: an operation they
+                    // asked for waits among the actions.
+                    if self
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, Action::Kem(_)))
+                    {
+                        break;
+                    }
                 }
                 Deframed::Closed(_) => {
                     self.actions.push_back(Action::Close { id });
                     self.forget_link(id);
-                    return;
+                    return bytes.len();
                 }
             }
         }
         if keepalives {
             self.keepalive_received(id, now);
         }
+        at
     }
 
     /// A link carried one or more keep-alives: answered now, or once

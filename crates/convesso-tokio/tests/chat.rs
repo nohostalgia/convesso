@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use convesso_core::identity::Identity;
 use convesso_relay::{Config as RelayConfig, Open, Relay};
-use convesso_tokio::RelayLocation;
 use convesso_tokio::entropy::OsEntropy;
+use convesso_tokio::{BoundPq, PqKey, RelayLocation};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -31,17 +31,26 @@ async fn relay() -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -50,7 +59,7 @@ async fn relay() -> RelayLocation {
 fn key(name: &str) -> std::path::PathBuf {
     let path =
         std::env::temp_dir().join(format!("convesso-chat-{}-{name}.key", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    remove(path.clone());
     path
 }
 
@@ -83,17 +92,21 @@ async fn wait_for(running: &mut Running, prefix: &str) -> String {
 }
 
 /// The keys the chats will use: created first, so that each can be given the
-/// other's address.
-fn identities(
-    a: &std::path::Path,
-    b: &std::path::Path,
-) -> (
-    convesso_core::identity::Address,
-    convesso_core::identity::Address,
-) {
-    let (ia, _) = convesso_tokio::identity::load_or_create(a).unwrap();
-    let (ib, _) = convesso_tokio::identity::load_or_create(b).unwrap();
-    (*ia.address(), *ib.address())
+/// other's address and key hash.
+fn identities(a: &std::path::Path, b: &std::path::Path) -> (chat::Peer, chat::Peer) {
+    let peer = |path| {
+        let (identity, pq, _) = convesso_tokio::identity::load_or_create(path).unwrap();
+        chat::Peer {
+            address: *identity.address(),
+            pq_key_hash: pq.pq_key_hash(),
+        }
+    };
+    (peer(a), peer(b))
+}
+
+fn remove(key: std::path::PathBuf) {
+    let _ = std::fs::remove_file(convesso_tokio::identity::pq_key_path(&key));
+    let _ = std::fs::remove_file(key);
 }
 
 /// Scenario: two chats talk through a relay knowing only keys.
@@ -123,8 +136,8 @@ async fn two_chats_talk_through_a_relay() {
     assert_eq!(wait_for(&mut b, "[").await, "[relayed] hello bob");
     b.input.send("hello alice".into()).await.unwrap();
     assert_eq!(wait_for(&mut a, "[").await, "[relayed] hello alice");
-    let _ = std::fs::remove_file(ka);
-    let _ = std::fs::remove_file(kb);
+    remove(ka);
+    remove(kb);
 }
 
 /// Scenario: two chats on a LAN talk directly with a hint: one is given the
@@ -159,8 +172,8 @@ async fn two_chats_talk_directly_with_a_hint() {
     assert_eq!(wait_for(&mut b, "[").await, "[direct] on the lan");
     b.input.send("and back".into()).await.unwrap();
     assert_eq!(wait_for(&mut a, "[").await, "[direct] and back");
-    let _ = std::fs::remove_file(ka);
-    let _ = std::fs::remove_file(kb);
+    remove(ka);
+    remove(kb);
 }
 
 #[test]
@@ -168,6 +181,11 @@ fn the_command_line_is_parsed_strictly() {
     let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     assert!(chat::parse_args(&args(&["--key"])).is_err());
     assert!(chat::parse_args(&args(&["--peer", "abc"])).is_err());
+    let address = "11".repeat(32);
+    // A peer without its key's hash is refused, and so is a relay.
+    assert!(chat::parse_args(&args(&["--peer", &address])).is_err());
+    let relay = format!("{address}@127.0.0.1:7400");
+    assert!(chat::parse_args(&args(&["--relay", &relay])).is_err());
     assert!(chat::parse_args(&args(&["--relay", "no-at-sign"])).is_err());
     assert!(chat::parse_args(&args(&["--loud", "yes"])).is_err());
     assert!(chat::parse_args(&args(&["--direct", "192.0.2.1:7400"])).is_ok());

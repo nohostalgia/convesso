@@ -551,6 +551,36 @@ fn a_stranger_never_vouched_for_is_closed_at_the_expiry() {
     assert_eq!(mesh.nodes[0].endpoint.session_count(), 1);
 }
 
+/// Scenario: a server closes a session never vouched for, as a board does:
+/// its closes wait in a table without bound. Its poll then waits for later,
+/// not for the expiry gone by.
+#[test]
+fn a_server_closes_a_session_never_vouched_for() {
+    let mut mesh: Mesh<Server> = Mesh::new(2);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(mesh.got(0, b"from 1"));
+    run_to(&mut mesh, 5100);
+    assert_eq!(
+        mesh.closes(0, CLOSE_NOT_VOUCHED, false),
+        1,
+        "the server is told"
+    );
+    assert_eq!(mesh.closes(1, CLOSE_NOT_VOUCHED, true), 1, "and the peer");
+    assert_eq!(mesh.nodes[0].endpoint.session_count(), 0);
+    let now = mesh.t();
+    let node = &mut mesh.nodes[0];
+    let mut out = [0u8; 2048];
+    match node
+        .endpoint
+        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
+    {
+        Poll::Wait(at) => assert!(at > now, "a wait for {at:?} at {now:?}"),
+        Poll::Idle => {}
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Scenario: a stranger evicts no vouched session. Peer 1 is vouched for;
 /// the stranger, peer 3, takes the free slot and is not. When peer 2 comes,
 /// the stranger goes, not peer 1. Peer 2 vouched for too, the stranger's

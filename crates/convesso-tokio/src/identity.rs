@@ -1,5 +1,14 @@
 //! An identity kept in a file: a 32-byte Ed25519 seed, created from the
-//! operating system's generator on first use, readable only by its owner.
+//! operating system's generator on first use, readable only by its owner;
+//! and beside it, in `<file>.mlkem`, the 64-byte seed of the node's static
+//! ML-KEM key ([`PqKey`]), created the same way and kept the same way.
+//!
+//! A file that cannot be read, or holds the wrong number of bytes, stops the
+//! start: it is never made again in silence, which would change the node's
+//! identity or its key's `pq_key_hash`, so that peers that pinned it, and the
+//! relay that keeps it, refuse the node. A file is created only when it is
+//! missing; the key's seed file is written whole or not at all (a temporary
+//! file, then a rename), private from the moment it exists.
 //!
 //! On Unix the file is created with mode 0600, and a file that its group or
 //! others can read is refused. On Windows it is created with an access list of
@@ -8,12 +17,15 @@
 //! Guests or Anonymous read it is refused. The administrators, whom a file in
 //! a user's profile inherits, are not others.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use convesso_core::identity::Identity;
 use zeroize::Zeroizing;
+
+use crate::kem::{PQ_SEED_LEN, PqKey};
 
 /// Why an identity file could not be used.
 #[derive(Debug)]
@@ -28,6 +40,15 @@ pub enum IdentityFileError {
     Entropy(String),
     /// The seed gives no usable identity.
     Invalid,
+    /// Reading or writing the static ML-KEM key's file (`<file>.mlkem`)
+    /// failed.
+    PqIo(io::Error),
+    /// The static ML-KEM key's file is not 64 bytes.
+    PqWrongLength(usize),
+    /// Its group or others can read the static ML-KEM key's file.
+    PqReadableByOthers,
+    /// The static ML-KEM key's seed gives no key.
+    PqInvalid,
 }
 
 impl std::fmt::Display for IdentityFileError {
@@ -43,6 +64,16 @@ impl std::fmt::Display for IdentityFileError {
             ),
             Self::Entropy(error) => write!(f, "the operating system's generator failed: {error}"),
             Self::Invalid => f.write_str("the identity file's seed gives no usable identity"),
+            Self::PqIo(error) => write!(f, "the ML-KEM key file: {error}"),
+            Self::PqWrongLength(len) => write!(
+                f,
+                "the ML-KEM key file holds {len} bytes, not a {PQ_SEED_LEN}-byte seed"
+            ),
+            Self::PqReadableByOthers => f.write_str(
+                "the ML-KEM key file can be read by others than its owner; make it readable by \
+                 its owner alone (mode 0600 on Unix)",
+            ),
+            Self::PqInvalid => f.write_str("the ML-KEM key file's seed gives no key"),
         }
     }
 }
@@ -55,13 +86,34 @@ impl From<io::Error> for IdentityFileError {
     }
 }
 
-/// Loads the identity in `path`, or creates it there. Returns the identity and
-/// whether it was created.
+/// Loads the identity in `path` and the static ML-KEM key in
+/// [`pq_key_path`]`(path)`, creating each one that is missing. Returns them,
+/// and whether the identity was created.
+///
+/// An identity whose key file is missing, as one made before the upgrade,
+/// gets a key. The application that keeps its keys elsewhere gives the seed
+/// to [`PqKey::from_seed`] and needs neither file.
 ///
 /// # Errors
 ///
-/// An [`IdentityFileError`] when the file cannot be read, written, or trusted.
-pub fn load_or_create(path: &Path) -> Result<(Identity, bool), IdentityFileError> {
+/// An [`IdentityFileError`] when a file cannot be read, written, or trusted,
+/// or holds the wrong number of bytes: nothing is created in its place.
+pub fn load_or_create(path: &Path) -> Result<(Identity, PqKey, bool), IdentityFileError> {
+    let (identity, created) = load_or_create_identity(path)?;
+    let pq = load_or_create_pq(&pq_key_path(path))?;
+    Ok((identity, pq, created))
+}
+
+/// Where [`load_or_create`] keeps the static ML-KEM key of the identity in
+/// `path`: beside it, with `.mlkem` added to its name.
+#[must_use]
+pub fn pq_key_path(path: &Path) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(".mlkem");
+    PathBuf::from(name)
+}
+
+fn load_or_create_identity(path: &Path) -> Result<(Identity, bool), IdentityFileError> {
     match fs::read(path) {
         Ok(read) => {
             // The seed is erased once the identity is made, whatever happens.
@@ -80,7 +132,7 @@ pub fn load_or_create(path: &Path) -> Result<(Identity, bool), IdentityFileError
             let mut seed = Zeroizing::new([0u8; 32]);
             getrandom::fill(seed.as_mut_slice())
                 .map_err(|e| IdentityFileError::Entropy(e.to_string()))?;
-            write_private(path, &seed)?;
+            write_private(path, seed.as_slice())?;
             let identity =
                 Identity::from_ed25519_seed(&seed).map_err(|_| IdentityFileError::Invalid)?;
             Ok((identity, true))
@@ -89,8 +141,56 @@ pub fn load_or_create(path: &Path) -> Result<(Identity, bool), IdentityFileError
     }
 }
 
+/// The static ML-KEM key in `path`, created there when missing.
+fn load_or_create_pq(path: &Path) -> Result<PqKey, IdentityFileError> {
+    match fs::read(path) {
+        Ok(read) => {
+            let read = Zeroizing::new(read);
+            check_permissions(path).map_err(|error| match error {
+                IdentityFileError::ReadableByOthers => IdentityFileError::PqReadableByOthers,
+                IdentityFileError::Io(error) => IdentityFileError::PqIo(error),
+                other => other,
+            })?;
+            let seed: Zeroizing<[u8; PQ_SEED_LEN]> = Zeroizing::new(
+                read.as_slice()
+                    .try_into()
+                    .map_err(|_| IdentityFileError::PqWrongLength(read.len()))?,
+            );
+            PqKey::from_seed(&seed).map_err(|_| IdentityFileError::PqInvalid)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut seed = Zeroizing::new([0u8; PQ_SEED_LEN]);
+            getrandom::fill(seed.as_mut_slice())
+                .map_err(|e| IdentityFileError::Entropy(e.to_string()))?;
+            write_private_atomic(path, seed.as_slice()).map_err(IdentityFileError::PqIo)?;
+            PqKey::from_seed(&seed).map_err(|_| IdentityFileError::PqInvalid)
+        }
+        Err(error) => Err(IdentityFileError::PqIo(error)),
+    }
+}
+
+/// Writes `bytes` to `path` whole or not at all: into a temporary file beside
+/// it, private from its creation, then renamed into place. A temporary file
+/// left by an interrupted write is replaced.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(".tmp");
+    let temporary = PathBuf::from(name);
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    write_private(&temporary, bytes)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn write_private(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
+fn write_private(path: &Path, seed: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -102,7 +202,7 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn write_private(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
+fn write_private(path: &Path, seed: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -119,7 +219,7 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn write_private(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
+fn write_private(path: &Path, seed: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -326,26 +426,90 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("convesso-identity-{}-{name}", std::process::id()));
         let _ = fs::remove_file(&dir);
+        let _ = fs::remove_file(pq_key_path(&dir));
         dir
+    }
+
+    fn remove(path: &Path) {
+        fs::remove_file(path).unwrap();
+        let _ = fs::remove_file(pq_key_path(path));
     }
 
     #[test]
     fn a_first_use_creates_and_a_second_loads_the_same() {
         let path = scratch("create");
-        let (first, created) = load_or_create(&path).unwrap();
+        let (first, first_pq, created) = load_or_create(&path).unwrap();
         assert!(created);
-        let (second, created) = load_or_create(&path).unwrap();
+        let (second, second_pq, created) = load_or_create(&path).unwrap();
         assert!(!created);
         assert_eq!(first.address(), second.address());
+        assert_eq!(first_pq.pq_key_hash(), second_pq.pq_key_hash());
+        assert_eq!(fs::read(pq_key_path(&path)).unwrap().len(), PQ_SEED_LEN);
         #[cfg(unix)]
-        {
+        for file in [path.clone(), pq_key_path(&path)] {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
-        fs::remove_file(&path).unwrap();
+        let mut temporary = pq_key_path(&path).into_os_string();
+        temporary.push(".tmp");
+        assert!(!Path::new(&temporary).exists());
+        remove(&path);
+    }
+
+    /// Scenario: an identity without its key file, as one made before the
+    /// upgrade, gets one; the identity is the same.
+    #[test]
+    fn an_identity_without_its_key_file_gets_one() {
+        let path = scratch("upgrade");
+        let (first, first_pq, _) = load_or_create(&path).unwrap();
+        fs::remove_file(pq_key_path(&path)).unwrap();
+        let (second, second_pq, created) = load_or_create(&path).unwrap();
+        assert!(!created);
+        assert_eq!(first.address(), second.address());
+        assert_ne!(first_pq.pq_key_hash(), second_pq.pq_key_hash());
+        assert!(pq_key_path(&path).exists());
+        remove(&path);
+    }
+
+    /// Scenario: a key file of the wrong length stops the start, and is left
+    /// as it was: never made again in silence.
+    #[test]
+    fn a_key_file_of_the_wrong_length_is_refused_and_kept() {
+        let path = scratch("pq-length");
+        load_or_create(&path).unwrap();
+        let key = pq_key_path(&path);
+        fs::write(&key, [5u8; 63]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(
+            load_or_create(&path),
+            Err(IdentityFileError::PqWrongLength(63))
+        ));
+        assert_eq!(fs::read(&key).unwrap(), vec![5u8; 63]);
+        remove(&path);
+    }
+
+    /// Scenario: a key file that cannot be read stops the start: here a
+    /// directory in its place.
+    #[test]
+    fn a_key_file_that_cannot_be_read_is_refused() {
+        let path = scratch("pq-unreadable");
+        load_or_create(&path).unwrap();
+        let key = pq_key_path(&path);
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        assert!(matches!(
+            load_or_create(&path),
+            Err(IdentityFileError::PqIo(_))
+        ));
+        fs::remove_dir(&key).unwrap();
+        remove(&path);
     }
 
     #[test]
@@ -361,7 +525,7 @@ mod tests {
             load_or_create(&path),
             Err(IdentityFileError::WrongLength(31))
         ));
-        fs::remove_file(&path).unwrap();
+        remove(&path);
     }
 
     /// Scenario: a Windows identity file is the owner's alone. Created in the
@@ -372,10 +536,12 @@ mod tests {
     fn a_windows_identity_file_is_the_owners_alone() {
         let path = scratch("acl");
         load_or_create(&path).unwrap();
-        let mut readers = acl::readers(&path).unwrap().unwrap();
-        readers.sort();
-        assert_eq!(readers, vec!["S-1-3-4".to_owned(), "S-1-5-18".to_owned()]);
-        fs::remove_file(&path).unwrap();
+        for file in [path.clone(), pq_key_path(&path)] {
+            let mut readers = acl::readers(&file).unwrap().unwrap();
+            readers.sort();
+            assert_eq!(readers, vec!["S-1-3-4".to_owned(), "S-1-5-18".to_owned()]);
+        }
+        remove(&path);
     }
 
     /// Scenario: a Windows identity file others can read is refused, here
@@ -395,7 +561,26 @@ mod tests {
             load_or_create(&path),
             Err(IdentityFileError::ReadableByOthers)
         ));
-        fs::remove_file(&path).unwrap();
+        remove(&path);
+    }
+
+    /// Scenario: a key file others can read is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_key_file_users_can_read_is_refused() {
+        let path = scratch("pq-users");
+        load_or_create(&path).unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(pq_key_path(&path))
+            .args(["/grant", "*S-1-5-32-545:R"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        assert!(matches!(
+            load_or_create(&path),
+            Err(IdentityFileError::PqReadableByOthers)
+        ));
+        remove(&path);
     }
 
     /// Scenario: an identity file in the user's profile still loads: one
@@ -409,7 +594,7 @@ mod tests {
         let readers = acl::readers(&path).unwrap().unwrap();
         assert!(!readers.is_empty(), "inherited from the profile");
         load_or_create(&path).unwrap();
-        fs::remove_file(&path).unwrap();
+        remove(&path);
     }
 
     #[cfg(unix)]
@@ -423,6 +608,12 @@ mod tests {
             load_or_create(&path),
             Err(IdentityFileError::ReadableByOthers)
         ));
-        fs::remove_file(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(pq_key_path(&path), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_or_create(&path),
+            Err(IdentityFileError::PqReadableByOthers)
+        ));
+        remove(&path);
     }
 }

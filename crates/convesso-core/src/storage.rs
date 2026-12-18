@@ -1161,8 +1161,10 @@ impl Server {
         source_burst: 20,
         load_cap_per_second: 4000,
         load_cap_burst: 4000,
-        // A table without bound never evicts.
-        farewells: 0,
+        // Without bound: a server evicts no session to make room, but closes
+        // each session opened under `VerifyUpperLayer` and not vouched for in
+        // time, and that close waits here for the next poll.
+        farewells: usize::MAX,
         // A server restarted under thousands of sessions tells them fast.
         signal_rate_per_second: 1000,
         signal_burst: 1000,

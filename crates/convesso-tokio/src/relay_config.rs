@@ -3,7 +3,9 @@
 //! ```toml
 //! udp = "0.0.0.0:7400"
 //! tcp = "0.0.0.0:7400"
-//! identity = "relay.key"          # a 32-byte seed, created on first start
+//! identity = "relay.key"          # a 32-byte seed, created on first start, and beside it
+//!                                 # relay.key.mlkem, the seed of the static ML-KEM key
+//! tofu = "relay.key.tofu"         # optional: the clients' stable keys, by default beside the identity
 //! open = true                     # admit every key; or give an [allowlist], never both
 //!
 //! [limits]                        # optional, each field: the defaults of convesso-relay
@@ -30,6 +32,10 @@
 //! seekers_per_recipient = 32      # clients told when a recipient they sought arrives
 //! asked_per_sender = 64           # recipients not connected remembered per sender
 //! asked_total = 200000            # pairs remembered over all senders, ~500 bytes each
+//! tofu_probation = 100000         # client keys first seen, in memory, ~150 bytes each
+//! tofu_stable = 100000            # client keys kept across restarts, ~100 bytes each
+//! tofu_new_per_prefix_hour = 16   # keys first seen an hour from one prefix
+//! client_keys = 4096              # clients' static keys cached, ~1.2 KB each
 //!
 //! [allowlist]                     # optional: only these clients
 //! keys = ["d75a9801..."]          # Ed25519 addresses, in hex
@@ -42,6 +48,10 @@
 //!
 //! TLS authenticates nothing: clients accept any certificate, and trust the
 //! relay's key alone (`PROTOCOL.md §6`). A self-signed certificate does.
+//!
+//! Clients pin the relay by its address and by its static ML-KEM key's
+//! `pq_key_hash`, which the binary prints at each start: a location is
+//! `<address>@<host:port>`, with the hash beside it.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -58,6 +68,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::entropy::OsEntropy;
 use crate::identity::{IdentityFileError, load_or_create};
+use crate::relay_server::{CLIENT_KEYS, Notice, RelayKeys};
 
 /// The configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -67,8 +78,11 @@ pub struct FileConfig {
     pub udp: SocketAddr,
     /// Where to listen for TCP links.
     pub tcp: SocketAddr,
-    /// The identity file.
+    /// The identity file; the static ML-KEM key's seed is beside it.
     pub identity: PathBuf,
+    /// Where the clients' stable keys are kept across restarts:
+    /// `<identity>.tofu` when not given.
+    pub tofu: Option<PathBuf>,
     /// Limits, over the defaults.
     #[serde(default)]
     pub limits: LimitsFile,
@@ -145,6 +159,16 @@ pub struct LimitsFile {
     pub asked_per_sender: Option<usize>,
     /// Pairs of sender and recipient remembered over all senders; at least 1.
     pub asked_total: Option<usize>,
+    /// Client keys on probation, in memory; at least 1.
+    pub tofu_probation: Option<usize>,
+    /// Client keys kept across restarts; at least 1.
+    pub tofu_stable: Option<usize>,
+    /// Keys first seen an hour that one prefix may put on probation; at
+    /// least 1.
+    pub tofu_new_per_prefix_hour: Option<u64>,
+    /// Clients' static keys cached for the encapsulations to them; at
+    /// least 1.
+    pub client_keys: Option<usize>,
 }
 
 /// The `[allowlist]` table.
@@ -336,6 +360,37 @@ impl FileConfig {
             seekers_per_recipient: l.seekers_per_recipient.unwrap_or(d.seekers_per_recipient),
             asked_per_sender,
             asked_total,
+            tofu_probation: at_least_one("tofu_probation", l.tofu_probation, d.tofu_probation)?,
+            tofu_stable: at_least_one("tofu_stable", l.tofu_stable, d.tofu_stable)?,
+            tofu_new_per_prefix_hour: at_least(
+                "tofu_new_per_prefix_hour",
+                l.tofu_new_per_prefix_hour,
+                d.tofu_new_per_prefix_hour,
+                1,
+            )?,
+        })
+    }
+
+    /// How many clients' static keys the relay caches.
+    ///
+    /// # Errors
+    ///
+    /// A message naming `limits.client_keys` when it is 0.
+    pub fn client_keys(&self) -> Result<usize, String> {
+        match self.limits.client_keys {
+            Some(0) => Err("limits.client_keys: 0 is below 1".into()),
+            Some(keys) => Ok(keys),
+            None => Ok(CLIENT_KEYS),
+        }
+    }
+
+    /// Where the clients' stable keys are kept.
+    #[must_use]
+    pub fn tofu_file(&self) -> PathBuf {
+        self.tofu.clone().unwrap_or_else(|| {
+            let mut name = self.identity.as_os_str().to_owned();
+            name.push(".tofu");
+            PathBuf::from(name)
         })
     }
 
@@ -418,6 +473,9 @@ pub struct Started {
     pub address: Address,
     /// Whether the identity file was created now.
     pub created: bool,
+    /// The `pq_key_hash` of the relay's static ML-KEM key, which clients
+    /// pin beside its address.
+    pub pq_key_hash: [u8; 32],
     /// The bound UDP address.
     pub udp: SocketAddr,
     /// The bound TCP address.
@@ -445,14 +503,28 @@ impl Started {
 ///
 /// A [`RelayStartError`].
 pub async fn start(config: &FileConfig) -> Result<Started, RelayStartError> {
+    start_with_notices(config, None).await
+}
+
+/// As [`start`], with the operator's notices sent to `notices`.
+///
+/// # Errors
+///
+/// A [`RelayStartError`].
+pub async fn start_with_notices(
+    config: &FileConfig,
+    notices: Option<tokio::sync::mpsc::UnboundedSender<Notice>>,
+) -> Result<Started, RelayStartError> {
     let policy = config.policy().map_err(RelayStartError::Config)?;
     let limits = config.relay_config().map_err(RelayStartError::Config)?;
+    let client_keys = config.client_keys().map_err(RelayStartError::Config)?;
     // Before the identity and the sockets: a relay that cannot serve what it
     // is configured for creates nothing and binds nothing.
     let tls = config.tls.as_ref().map(load_tls).transpose()?;
-    let (identity, created) =
+    let (identity, pq, created) =
         load_or_create(&config.identity).map_err(RelayStartError::Identity)?;
     let address = *identity.address();
+    let pq_key_hash = pq.pq_key_hash();
     let udp = UdpSocket::bind(config.udp)
         .await
         .map_err(RelayStartError::Bind)?;
@@ -465,6 +537,7 @@ pub async fn start(config: &FileConfig) -> Result<Started, RelayStartError> {
     );
     let relay = Relay::new(
         identity,
+        pq_key_hash,
         policy,
         OsEntropy,
         limits,
@@ -474,13 +547,20 @@ pub async fn start(config: &FileConfig) -> Result<Started, RelayStartError> {
     relay
         .set_boot_epoch(crate::node::unix_millis())
         .map_err(|error| RelayStartError::Config(error.to_string()))?;
+    let keys = RelayKeys {
+        pq,
+        client_keys,
+        tofu_file: Some(config.tofu_file()),
+        notices,
+    };
     Ok(Started {
         address,
         created,
+        pq_key_hash,
         udp: udp_at,
         tcp: tcp_at,
         tls: tls.is_some(),
-        serve: serve(relay, udp, listener, tls),
+        serve: serve(relay, keys, udp, listener, tls),
     })
 }
 
@@ -495,21 +575,25 @@ type Acceptor = std::convert::Infallible;
 #[cfg(feature = "tls")]
 fn serve(
     relay: Relay<FilePolicy, OsEntropy>,
+    keys: RelayKeys,
     udp: UdpSocket,
     listener: TcpListener,
     tls: Option<Acceptor>,
 ) -> Serving {
-    Box::pin(crate::relay_server::serve_with(relay, udp, listener, tls))
+    Box::pin(crate::relay_server::serve_with(
+        relay, keys, udp, listener, tls,
+    ))
 }
 
 #[cfg(not(feature = "tls"))]
 fn serve(
     relay: Relay<FilePolicy, OsEntropy>,
+    keys: RelayKeys,
     udp: UdpSocket,
     listener: TcpListener,
     _tls: Option<Acceptor>,
 ) -> Serving {
-    Box::pin(crate::relay_server::serve(relay, udp, listener))
+    Box::pin(crate::relay_server::serve(relay, keys, udp, listener))
 }
 
 /// The certificate and the key of `[tls]`, read and checked.
@@ -566,9 +650,11 @@ fn private(_path: &std::path::Path) -> Result<(), RelayStartError> {
 /// An address in hex, as the configuration and the binary print it.
 #[must_use]
 pub fn hex(address: &Address) -> String {
-    address
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_bytes(address.as_bytes())
+}
+
+/// Bytes in hex, as the binary prints a `pq_key_hash`.
+#[must_use]
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

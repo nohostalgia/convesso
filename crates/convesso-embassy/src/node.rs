@@ -346,6 +346,15 @@ impl<M: RawMutex, T: Tables> Admission for Policies<'_, '_, M, T> {
         self.of(context)
             .and_then(|policy| policy.psk(peer, context))
     }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
+        match self.of(context) {
+            Some(policy) => policy.pq(peer, context),
+            // As in `admit`: unauthenticated, explicitly, until the
+            // embedded access names how.
+            None => BoundPq::EphemeralUnauthenticated,
+        }
+    }
 }
 
 /// What the core and its buffers are, behind one lock.
@@ -821,7 +830,9 @@ where
     if let Some(relay) = config.relay {
         inner
             .endpoint
-            .pin_relay(relay.address, now())
+            // The embedded relay location names no `BoundPq` yet:
+            // unauthenticated, explicitly.
+            .pin_relay(relay.address, BoundPq::EphemeralUnauthenticated, now())
             .map_err(StartError::Core)?;
         inner
             .endpoint
@@ -1059,7 +1070,8 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
     /// [`NodeError::Relay`] with the core's error; the old relay then stays.
     pub async fn set_relay(&self, relay: Option<RelayLocation>) -> Result<(), NodeError> {
         let mut inner = self.shared.inner.lock().await;
-        let address = relay.map(|location| location.address);
+        // As at start: no `BoundPq` in the embedded location yet.
+        let address = relay.map(|location| (location.address, BoundPq::EphemeralUnauthenticated));
         inner
             .endpoint
             .set_relay(address, now())
@@ -2033,6 +2045,9 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                         inner.deliver(&self.shared.events_ready, context, event);
                     }
                 }
+                // The embedded driver runs no KEM operation yet: the
+                // upgrade that asked fails at the operation's deadline.
+                Poll::Kem(_) => {}
                 Poll::OpenRelayLink => self.link_state = LinkState::Connecting,
                 Poll::CloseRelayLink => {
                     self.link.close();

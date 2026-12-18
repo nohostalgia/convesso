@@ -4,12 +4,14 @@
 //! convesso-relay [relay.toml]
 //! ```
 //!
-//! On first start it creates its identity and prints its address, which
-//! clients pin.
+//! On first start it creates its identity and its static ML-KEM key. At each
+//! start it prints its address and its key's `pq_key_hash`, which clients
+//! pin together; and, as they happen, the notices for the operator's log.
 
 use std::process::ExitCode;
 
-use convesso_tokio::relay_config::{hex, parse, start};
+use convesso_tokio::relay_config::{hex, hex_bytes, parse, start_with_notices};
+use convesso_tokio::relay_server::Notice;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -30,7 +32,23 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let started = match start(&config).await {
+    let (notices, mut notes) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(notice) = notes.recv().await {
+            match notice {
+                Notice::Conflict { peer, kept } => eprintln!(
+                    "convesso-relay: client {} presented another static key than the one kept \
+                     ({}); its session was closed",
+                    hex_bytes(peer.as_bytes()),
+                    hex_bytes(&kept)
+                ),
+                Notice::TofuWrite(error) => {
+                    eprintln!("convesso-relay: writing a client's stable key: {error}");
+                }
+            }
+        }
+    });
+    let started = match start_with_notices(&config, Some(notices)).await {
         Ok(started) => started,
         Err(error) => {
             eprintln!("convesso-relay: {error}");
@@ -41,6 +59,7 @@ async fn main() -> ExitCode {
         println!("created a new identity in {}", config.identity.display());
     }
     println!("convesso relay {}", hex(&started.address));
+    println!("pq_key_hash {}", hex_bytes(&started.pq_key_hash));
     let tls = if started.tls { ", TLS too" } else { "" };
     println!(
         "listening on udp {} and tcp {}{tls}",

@@ -24,6 +24,7 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 getrandom = "0.4.3"
 if-addrs = "0.15.0"
 convesso-core = { path = "../convesso-core", version = "0.0.0", features = ["alloc", "ed25519-seed"] }
+convesso-mlkem-native = { path = "../convesso-mlkem-native", version = "0.0.0" }
 convesso-relay = { path = "../convesso-relay", version = "0.0.0" }
 convesso-stream = { path = "../convesso-stream", version = "0.0.0", features = ["alloc"], optional = true }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"], optional = true }
@@ -52,6 +53,8 @@ windows-sys = { version = "0.61.2", features = [
 # The TLS tests: an Ed25519 certificate made at each run, so that no key is
 # committed and nothing of TLS is built without the feature.
 ed25519-dalek.workspace = true
+# The ML-KEM vectors a static key is checked against.
+serde_json.workspace = true
 convesso-embassy = { path = "../convesso-embassy", version = "0.0.0" }
 tokio = { version = "1.53.3", features = ["io-util", "io-std", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 

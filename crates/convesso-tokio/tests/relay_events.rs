@@ -11,12 +11,16 @@ use convesso_core::handshake::{DialError, RefusalCode};
 use convesso_core::identity::{Identity, PeerId};
 use convesso_relay::{Admit, Config as RelayConfig, Open, Policy, Relay};
 use convesso_tokio::entropy::OsEntropy;
-use convesso_tokio::{Config, Events, Node, NodeEvent, RelayLocation};
+use convesso_tokio::{BoundPq, Config, Events, Node, NodeEvent, PqKey, RelayLocation};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::{Instant, timeout_at};
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 /// A relay shedding load: it refuses everyone, as busy.
@@ -38,17 +42,26 @@ async fn relay_with<P: Policy + Send + 'static>(policy: P) -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         policy,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -57,6 +70,7 @@ async fn relay_with<P: Policy + Send + 'static>(policy: P) -> RelayLocation {
 async fn node(seed: u8, relay: &RelayLocation) -> (Node, Events) {
     convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: Some(relay.clone()),
