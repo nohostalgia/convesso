@@ -143,6 +143,7 @@ version = "0.0.0"
 dependencies = [
  "chacha20",
  "convesso-core",
+ "convesso-mlkem-native",
  "convesso-stream",
  "embassy-futures",
  "embassy-net",

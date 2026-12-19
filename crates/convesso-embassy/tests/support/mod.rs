@@ -55,6 +55,9 @@ struct State {
     /// reading, and the writers waiting.
     stalled: HashSet<IpAddr>,
     stalled_writers: Vec<Waker>,
+    /// Sources whose datagrams each take this many milliseconds to leave,
+    /// as a board's KEM operations pace a burst.
+    slow: HashMap<IpAddr, u64>,
     next_port: u16,
 }
 
@@ -129,6 +132,11 @@ impl Net {
                 waker.wake();
             }
         }
+    }
+
+    /// Makes each datagram sent from `ip` take `ms` milliseconds to leave.
+    pub fn slow_sends_from(&self, ip: IpAddr, ms: u64) {
+        self.0.borrow_mut().slow.insert(ip, ms);
     }
 
     /// Makes every send from `ip` fail, or stop failing.
@@ -233,6 +241,10 @@ impl Datagrams for MemDatagrams {
             .ok_or(SocketError::SendFailed)?;
         if self.net.0.borrow().failing.contains(&from.ip()) {
             return Err(SocketError::SendFailed);
+        }
+        let slow = self.net.0.borrow().slow.get(&from.ip()).copied();
+        if let Some(ms) = slow {
+            embassy_time::Timer::after_millis(ms).await;
         }
         self.net.deliver(from, to, packet);
         Ok(())
@@ -478,9 +490,53 @@ pub fn identity(i: usize) -> convesso_core::identity::Identity {
     let key = &vectors["keys"][i];
     let mut record = [0u8; convesso_embassy::record::RECORD_LEN];
     record[..32].copy_from_slice(&hex(&key["x25519_scalar"]));
-    record[32..].copy_from_slice(&hex(&key["address"]));
+    record[32..64].copy_from_slice(&hex(&key["address"]));
     convesso_embassy::record::identity(&record).unwrap()
 }
+
+/// The seed of node `i`'s static ML-KEM key: never blank.
+pub fn pq_seed(i: usize) -> [u8; 64] {
+    let mut seed = [0x5a; 64];
+    seed[0] = i as u8;
+    seed[1] = (i >> 8) as u8;
+    seed
+}
+
+/// Node `i`'s static ML-KEM key pair: its encapsulation key and its
+/// decapsulation key.
+pub fn pq_pair(i: usize) -> (Box<[u8; EK_LEN]>, Box<[u8; DK_LEN]>) {
+    let mut ek = Box::new([0u8; EK_LEN]);
+    let mut dk = Box::new([0u8; DK_LEN]);
+    convesso_mlkem_native::keygen_derand(&pq_seed(i), &mut ek, &mut dk).unwrap();
+    (ek, dk)
+}
+
+/// Node `i`'s static ML-KEM key, as the device is given it.
+pub fn pq_key(i: usize) -> convesso_embassy::PqKey<'static> {
+    let seed: &'static [u8; 64] = Box::leak(Box::new(pq_seed(i)));
+    let ek: &'static [u8; EK_LEN] = Box::leak(pq_pair(i).0);
+    convesso_embassy::PqKey::new(seed, ek)
+}
+
+/// The `pq_key_hash` of node `i`'s static key.
+pub fn pq_hash(i: usize) -> [u8; 32] {
+    pq_key(i).pq_key_hash()
+}
+
+/// Two slots for peers' keys, and no store for the relay's.
+pub fn known() -> convesso_embassy::KnownKeys<'static, ()> {
+    convesso_embassy::KnownKeys {
+        peers: Box::leak(Box::new([
+            convesso_embassy::PeerKey::EMPTY,
+            convesso_embassy::PeerKey::EMPTY,
+        ])),
+        relay: (),
+    }
+}
+
+/// Bytes of a decapsulation key.
+pub const DK_LEN: usize = convesso_mlkem_native::DECAPSULATION_KEY_LEN;
+pub use convesso_embassy::kem::EK_LEN;
 
 /// Deterministic entropy for the relay host.
 pub struct Counter(pub u64);
@@ -506,6 +562,8 @@ pub fn now() -> convesso_core::time::Instant {
 #[derive(Clone)]
 pub struct RelayHost {
     pub address: convesso_core::identity::Address,
+    /// The `pq_key_hash` of its static KEM key.
+    pub pq_hash: [u8; 32],
     /// Its UDP addresses, one per family; its TCP listener is on the first.
     pub udp: Vec<SocketAddr>,
 }
@@ -520,8 +578,12 @@ pub fn spawn_relay(net: &Net, ips: &[IpAddr], port: u16) -> RelayHost {
 pub fn spawn_relay_with(net: &Net, key: usize, ips: &[IpAddr], port: u16) -> RelayHost {
     let identity = identity(key);
     let address = *identity.address();
+    // The relay's static KEM key, of a seed apart from the nodes'.
+    let pq = 1000 + key;
+    let pq_hash = pq_hash(pq);
     let relay = convesso_relay::Relay::new(
         identity,
+        pq_hash,
         convesso_relay::Open,
         Counter(7),
         convesso_relay::Config::default(),
@@ -532,39 +594,180 @@ pub fn spawn_relay_with(net: &Net, key: usize, ips: &[IpAddr], port: u16) -> Rel
     let addresses = udp.addresses().to_vec();
     net.0.borrow_mut().relay_ips.extend(ips.iter().copied());
     let listener = net.listen(addresses[0]);
-    tokio::task::spawn_local(serve(relay, udp, listener));
+    tokio::task::spawn_local(serve(relay, RelayKem::new(pq), udp, listener));
     RelayHost {
         address,
+        pq_hash,
         udp: addresses,
     }
 }
 
+/// The relay host's KEM: its own key, and the clients' keys it was given,
+/// by hash. It never binds a client to a key: its clients are named by
+/// their hashes.
+pub struct RelayKem {
+    ek: Box<[u8; EK_LEN]>,
+    dk: Box<[u8; DK_LEN]>,
+    keys: HashMap<[u8; 32], Box<[u8; EK_LEN]>>,
+    frame: Vec<u8>,
+}
+
+impl RelayKem {
+    fn new(pq: usize) -> Self {
+        let (ek, dk) = pq_pair(pq);
+        Self {
+            ek,
+            dk,
+            keys: HashMap::new(),
+            frame: vec![0; 2048],
+        }
+    }
+
+    /// Answers `request` for `relay`.
+    fn answer<P: convesso_relay::Policy>(
+        &mut self,
+        relay: &mut convesso_relay::Relay<P, Counter>,
+        request: &convesso_core::upgrade::KemRequest,
+    ) {
+        use convesso_core::upgrade::{CT_LEN, KemKey, KemOp, KemResult, KemSecret, OBJECT_AT};
+        use convesso_mlkem_native as mlkem;
+        let hash =
+            |ek: &[u8]| convesso_core::pq::pq_key_hash(convesso_core::pq::ALG_ML_KEM_768, ek);
+        let input = relay.kem_input(request.handle).map(<[u8]>::to_vec);
+        let object = &mut self.frame[OBJECT_AT..];
+        let (result, len) = match request.op {
+            KemOp::Keygen { seed } => {
+                let mut dk = [0u8; DK_LEN];
+                let ek: &mut [u8; EK_LEN] = (&mut object[..EK_LEN]).try_into().unwrap();
+                mlkem::keygen_derand(&seed, ek, &mut dk).unwrap();
+                (KemResult::Written, EK_LEN)
+            }
+            KemOp::OwnKey => {
+                object[..EK_LEN].copy_from_slice(&self.ek[..]);
+                (KemResult::Written, EK_LEN)
+            }
+            KemOp::Encaps { to, coins } => {
+                let ek: Option<[u8; EK_LEN]> = match to {
+                    KemKey::Given => {
+                        let ek: [u8; EK_LEN] = input.unwrap().try_into().unwrap();
+                        self.keys.insert(hash(&ek), Box::new(ek));
+                        Some(ek)
+                    }
+                    KemKey::Held { hash: Some(h), .. } => self.keys.get(&h).map(|ek| **ek),
+                    KemKey::Held { hash: None, .. } => None,
+                };
+                match ek {
+                    None => (KemResult::NotHeld, 0),
+                    Some(ek) => {
+                        let ct: &mut [u8; CT_LEN] = (&mut object[..CT_LEN]).try_into().unwrap();
+                        let mut shared = [0u8; 32];
+                        mlkem::enc_derand(&ek, &coins, ct, &mut shared).unwrap();
+                        (
+                            KemResult::Encapsulated {
+                                shared,
+                                key_hash: hash(&ek),
+                            },
+                            CT_LEN,
+                        )
+                    }
+                }
+            }
+            KemOp::Decaps { with } => {
+                let ct: [u8; CT_LEN] = input.unwrap().try_into().unwrap();
+                let mut shared = [0u8; 32];
+                match with {
+                    KemSecret::Static => mlkem::dec(&self.dk, &ct, &mut shared).unwrap(),
+                    KemSecret::Ephemeral { seed } => {
+                        let (mut ek, mut dk) = ([0u8; EK_LEN], [0u8; DK_LEN]);
+                        mlkem::keygen_derand(&seed, &mut ek, &mut dk).unwrap();
+                        mlkem::dec(&dk, &ct, &mut shared).unwrap();
+                    }
+                }
+                (KemResult::Decapsulated { shared }, 0)
+            }
+        };
+        let object = self.frame[OBJECT_AT..OBJECT_AT + len].to_vec();
+        relay.kem_done(request.handle, &result, &object, now());
+    }
+}
+
+/// The relay's actions until it has none: each KEM operation answered as it
+/// comes. Returns whether one was, after which the relay is polled again.
+async fn act(
+    relay: &mut convesso_relay::Relay<convesso_relay::Open, Counter>,
+    kem: &mut RelayKem,
+    udp: &MemDatagrams,
+    links: &mut HashMap<convesso_relay::LinkId, Accepted>,
+) -> bool {
+    let mut answered = false;
+    while let Some(action) = relay.next_action() {
+        match action {
+            convesso_relay::Action::Udp { to, packet } => {
+                let _ = udp.send_to(&packet, to).await;
+            }
+            convesso_relay::Action::Link { id, bytes } => {
+                if let Some(link) = links.get(&id) {
+                    link.write(&bytes);
+                }
+            }
+            convesso_relay::Action::Close { id } => {
+                if let Some(link) = links.remove(&id) {
+                    link.close();
+                }
+            }
+            convesso_relay::Action::Kem(request) => {
+                kem.answer(relay, &request);
+                answered = true;
+            }
+            convesso_relay::Action::Remember { .. }
+            | convesso_relay::Action::Forget { .. }
+            | convesso_relay::Action::Conflict { .. } => {}
+        }
+    }
+    answered
+}
+
 async fn serve(
     mut relay: convesso_relay::Relay<convesso_relay::Open, Counter>,
+    mut kem: RelayKem,
     udp: MemDatagrams,
     listener: MemListener,
 ) {
     let mut links: HashMap<convesso_relay::LinkId, Accepted> = HashMap::new();
     let mut next_id = 1;
     loop {
-        let now = now();
+        let at = now();
         while let Some(accepted) = listener.try_accept(None) {
             let id = next_id;
             next_id += 1;
-            if relay.link_opened(id, accepted.from, now) {
+            if relay.link_opened(id, accepted.from, at) {
                 links.insert(id, accepted);
             } else {
                 accepted.close();
             }
         }
         let mut closed = Vec::new();
-        for (id, link) in &links {
+        let ids: Vec<_> = links.keys().copied().collect();
+        for id in ids {
+            let Some(link) = links.get(&id) else {
+                continue;
+            };
             let (bytes, gone) = link.take(None);
-            if !bytes.is_empty() {
-                relay.link_bytes(*id, &bytes, now);
+            // The relay stops after a packet that asked for a KEM
+            // operation: answered, the rest is given again.
+            let mut taken = 0;
+            while taken < bytes.len() {
+                let step = relay.link_bytes(id, &bytes[taken..], now());
+                if step == 0 {
+                    break;
+                }
+                taken += step;
+                while act(&mut relay, &mut kem, &udp, &mut links).await {
+                    relay.poll(now());
+                }
             }
             if gone {
-                closed.push(*id);
+                closed.push(id);
             }
         }
         for id in closed {
@@ -572,25 +775,14 @@ async fn serve(
             links.remove(&id);
         }
         while let Some((packet, from)) = udp.try_recv() {
-            relay.udp(&packet, from, now);
-        }
-        let deadline = relay.poll(now);
-        while let Some(action) = relay.next_action() {
-            match action {
-                convesso_relay::Action::Udp { to, packet } => {
-                    let _ = udp.send_to(&packet, to).await;
-                }
-                convesso_relay::Action::Link { id, bytes } => {
-                    if let Some(link) = links.get(&id) {
-                        link.write(&bytes);
-                    }
-                }
-                convesso_relay::Action::Close { id } => {
-                    if let Some(link) = links.remove(&id) {
-                        link.close();
-                    }
-                }
+            relay.udp(&packet, from, now());
+            while act(&mut relay, &mut kem, &udp, &mut links).await {
+                relay.poll(now());
             }
+        }
+        let mut deadline = relay.poll(now());
+        while act(&mut relay, &mut kem, &udp, &mut links).await {
+            deadline = relay.poll(now());
         }
         // Until something arrives, or the relay's deadline.
         let activity = poll_fn(|cx| {

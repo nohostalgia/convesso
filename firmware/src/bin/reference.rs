@@ -14,6 +14,8 @@ use convesso_core::wire::{
 };
 use panic_halt as _;
 
+#[path = "../exchange.rs"]
+mod exchange;
 #[path = "../handshake.rs"]
 mod handshake;
 #[path = "../relay.rs"]
@@ -48,10 +50,11 @@ fn main() -> ! {
     black_box(handshake::run());
     // The same responder under load: cookie reply and cookie (PROTOCOL.md §4).
     black_box(handshake::under_load());
-    // Two endpoints: handshake, datagrams both ways, close (PROTOCOL.md §5).
+    // Two endpoints: handshake and its upgrade, datagrams both ways, close
+    // (PROTOCOL.md §3, §5).
     black_box(handshake::endpoints());
-    // A client with a pinned relay: a wake, a forward and a deliver each way
-    // (PROTOCOL.md §6).
+    // A client with a pinned relay: a wake, both sessions upgraded, a forward
+    // and a deliver each way (PROTOCOL.md §6).
     black_box(relay::client());
 
     loop {}

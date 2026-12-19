@@ -9,6 +9,8 @@
 
 mod support;
 
+use convesso_core::pq::BoundPq;
+
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -144,9 +146,11 @@ async fn node_with(
     let slot: &'static Slot<'static, NoopRawMutex, Mcu> = leak(Slot::new());
     let (node, runner, _node_events) = convesso_embassy::start(
         support::identity(key),
+        support::pq_key(key),
         Config {
             relay: Some(RelayLocation {
                 address: relay.address,
+                pq: BoundPq::ExpectedHash(relay.pq_hash),
                 primary: relay.udp[0],
                 other: relay.udp.get(1).copied(),
             }),
@@ -155,6 +159,7 @@ async fn node_with(
         datagrams,
         net.stream(ips[0]),
         interfaces,
+        support::known(),
         leak(TestRng(key as u64 * 1000 + u64::from(port))),
         leak(vec![0u8; 64]).as_mut_slice(),
         slot,
@@ -172,7 +177,9 @@ async fn open(node: TestNode, name: &[u8], events: usize) -> (TestContext, TestE
     node.context(
         name,
         ContextOptions {
-            access: convesso_embassy::Access::Everyone,
+            access: convesso_embassy::Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            },
             events: leak(vec![0u8; events]).as_mut_slice(),
             slot: leak(ContextSlot::new()),
             #[cfg(feature = "stream")]
@@ -395,9 +402,11 @@ async fn generator_failure() {
     let slot: &'static Slot<'static, NoopRawMutex, Mcu> = leak(Slot::new());
     let result = convesso_embassy::start(
         support::identity(1),
+        support::pq_key(1),
         Config {
             relay: Some(RelayLocation {
                 address: relay.address,
+                pq: BoundPq::ExpectedHash(relay.pq_hash),
                 primary: relay.udp[0],
                 other: None,
             }),
@@ -406,6 +415,7 @@ async fn generator_failure() {
         datagrams,
         net.stream(ip("10.0.0.1")),
         MemInterfaces::new(&[ip("10.0.0.1")]),
+        support::known(),
         leak(BrokenRng),
         leak(vec![0u8; 64]).as_mut_slice(),
         slot,
@@ -427,6 +437,7 @@ fn start_on<M: embassy_sync::blocking_mutex::raw::RawMutex>(
     let ips = [ip("10.0.0.1")];
     let started = convesso_embassy::start(
         support::identity(key),
+        support::pq_key(key),
         Config {
             relay: None,
             ..Default::default()
@@ -434,6 +445,7 @@ fn start_on<M: embassy_sync::blocking_mutex::raw::RawMutex>(
         leak(net.bind(&ips, port)),
         net.stream(ips[0]),
         MemInterfaces::new(&ips),
+        support::known(),
         leak(TestRng(key as u64)),
         leak(vec![0u8; 64]).as_mut_slice(),
         slot,
@@ -566,8 +578,20 @@ async fn a_relay_in_both_families() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         a.send(&b.address().await, b"hello").await.unwrap();
         datagram(&mut b_events, 5).await;
+        // No frame goes to the relay before its session's upgrade ends
+        // (`PROTOCOL.md §6`): A's session opened with this send, so the
+        // question due at once waits for the schedule's next step, a second
+        // later.
+        let v6 = || net.sent(|from, to| from.ip() == ips[1] && to == relay.udp[1]);
+        timeout(Duration::from_secs(3), async {
+            while v6() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the question over the other family");
         let v4 = net.sent(|from, to| from.ip() == ips[0] && to == relay.udp[0]);
-        let v6 = net.sent(|from, to| from.ip() == ips[1] && to == relay.udp[1]);
+        let v6 = v6();
         assert!(v4 >= 2, "the relay's traffic on the first address: {v4}");
         assert!(
             (1..=2).contains(&v6),
@@ -730,6 +754,7 @@ async fn a_device_reset_mid_session_is_reached_again() {
 fn location(relay: &RelayHost) -> RelayLocation {
     RelayLocation {
         address: relay.address,
+        pq: BoundPq::ExpectedHash(relay.pq_hash),
         primary: relay.udp[0],
         other: relay.udp.get(1).copied(),
     }
@@ -787,7 +812,9 @@ async fn open_plain(node: TestNode) -> (TestContext, TestEvents) {
     node.context(
         b"plain",
         ContextOptions {
-            access: convesso_embassy::Access::Everyone,
+            access: convesso_embassy::Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            },
             events: leak(vec![0u8; 8192]).as_mut_slice(),
             slot: leak(ContextSlot::new()),
             #[cfg(feature = "stream")]
@@ -931,6 +958,7 @@ async fn contexts_opened<T: convesso_core::storage::Config + 'static>(
     let slot: &'static Slot<'static, NoopRawMutex, T> = leak(Slot::new());
     let (node, _runner, _events) = convesso_embassy::start(
         support::identity(key),
+        support::pq_key(key),
         Config {
             relay: None,
             sizes: Some(sizes),
@@ -939,6 +967,7 @@ async fn contexts_opened<T: convesso_core::storage::Config + 'static>(
         leak(net.bind(&ips, port)),
         net.stream(ips[0]),
         MemInterfaces::new(&ips),
+        support::known(),
         leak(TestRng(key as u64)),
         leak(vec![0u8; 64]).as_mut_slice(),
         slot,
@@ -950,7 +979,9 @@ async fn contexts_opened<T: convesso_core::storage::Config + 'static>(
             .context(
                 name,
                 ContextOptions {
-                    access: convesso_embassy::Access::Everyone,
+                    access: convesso_embassy::Access::Everyone {
+                        pq: BoundPq::EphemeralUnauthenticated,
+                    },
                     events: leak(vec![0u8; 512]).as_mut_slice(),
                     slot: leak(ContextSlot::new()),
                     #[cfg(feature = "stream")]
@@ -1009,12 +1040,28 @@ async fn a_held_session_survives_a_full_board() {
         peers[0].send(&to, b"kept").await.unwrap();
         assert_eq!(datagram(&mut board_events, 5).await.0, b"kept".to_vec());
         board.app.hold(kept, true).await.unwrap();
+        // A session is closed to make room as the newcomer's handshake is
+        // answered, before its upgrade and its datagram.
+        let mut closed = Vec::new();
         for peer in &peers[1..] {
             tokio::time::sleep(Duration::from_millis(200)).await;
             peer.send(&to, b"more").await.unwrap();
-            assert_eq!(datagram(&mut board_events, 5).await.0, b"more".to_vec());
+            timeout(Duration::from_secs(5), async {
+                let mut buf = [0u8; 1500];
+                loop {
+                    match board_events.next(&mut buf).await {
+                        Some(ContextEvent::Datagram { data, .. }) => {
+                            assert_eq!(data, b"more");
+                            break;
+                        }
+                        Some(ContextEvent::Closed { peer, code, .. }) => closed.push((peer, code)),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the datagram");
         }
-        let mut closed = Vec::new();
         let _ = timeout(Duration::from_millis(500), async {
             let mut buf = [0u8; 1500];
             loop {

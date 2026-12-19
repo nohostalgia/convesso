@@ -12,6 +12,8 @@ use cortex_m_rt::entry;
 #[cfg(target_arch = "riscv32")]
 use riscv_rt::entry;
 
+#[path = "../exchange.rs"]
+mod exchange;
 #[path = "../handshake.rs"]
 mod handshake;
 #[path = "../mlkem_vectors.rs"]
@@ -198,7 +200,7 @@ fn main() -> ! {
                 && relay::client() =>
         {
             println!(
-                "ok: {} vectors, {} relay vectors, {} stream vectors, {} ML-KEM vectors, a complete handshake, a cookie under load, two endpoints, and a client through a relay",
+                "ok: {} vectors, {} relay vectors, {} stream vectors, {} ML-KEM vectors, a complete handshake, a cookie under load, two endpoints upgraded, and a client upgraded through a relay",
                 checked,
                 relay_vectors().unwrap_or(0),
                 stream_vectors().unwrap_or(0),

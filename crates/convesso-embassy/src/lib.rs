@@ -12,13 +12,16 @@
 //! (`DESIGN.md §2`). It reaches the
 //! network through the [`socket`] interface, implemented over `embassy-net`
 //! (feature `embassy-net`, on by default), so that a network with its own
-//! TCP/IP stack can be plugged in later. The device is given its identity, as
-//! a [`record`]; its entropy is the chip's generator, as a [`rng::SecureRng`].
+//! TCP/IP stack can be plugged in later. The device is given its identity and
+//! its static ML-KEM key, as a [`record`]; its entropy is the chip's
+//! generator, as a [`rng::SecureRng`]. The runner answers the upgrade's KEM
+//! operations (`PROTOCOL.md §3`) itself, with mlkem-native ([`kem`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 mod events;
+pub mod kem;
 #[cfg(feature = "embassy-net")]
 pub mod net;
 mod node;
@@ -27,6 +30,7 @@ pub mod rng;
 pub mod socket;
 
 pub use events::{ContextEvent, ENTRIES, HELD, NODE_ENTRIES, NODE_HELD, NodeError, NodeEvent};
+pub use kem::{KeyStore, KnownKeys, PeerKey, PqKey};
 pub use node::{
     Access, Config, Context, ContextEvents, ContextOptions, ContextSlot, DIRECT_PATH_MAX, DROPPED,
     EVENTS_LEN, Events, Node, RelayLocation, Runner, Slot, StartError, Stats, start,

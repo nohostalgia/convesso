@@ -254,6 +254,7 @@ version = "0.0.0"
 dependencies = [
  "chacha20 0.10.2",
  "convesso-core",
+ "convesso-mlkem-native",
  "convesso-relay",
  "convesso-stream",
  "critical-section",
@@ -308,7 +309,9 @@ dependencies = [
  "convesso-mlkem-native",
  "convesso-relay",
  "convesso-stream",
+ "critical-section",
  "ed25519-dalek",
+ "embassy-time",
  "getrandom 0.4.3",
  "if-addrs",
  "rustls",

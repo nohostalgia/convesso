@@ -11,6 +11,8 @@
 
 mod support;
 
+use convesso_core::pq::BoundPq;
+
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -115,9 +117,11 @@ async fn node_with(
     let slot: &'static Slot<'static, NoopRawMutex, Mcu> = leak(Slot::new());
     let (node, runner, _node_events) = convesso_embassy::start(
         support::identity(key),
+        support::pq_key(key),
         Config {
             relay: Some(RelayLocation {
                 address: relay.address,
+                pq: BoundPq::ExpectedHash(relay.pq_hash),
                 primary: relay.udp[0],
                 other: relay.udp.get(1).copied(),
             }),
@@ -126,6 +130,7 @@ async fn node_with(
         datagrams,
         net.stream(ips[0]),
         MemInterfaces::new(&ips),
+        support::known(),
         leak(TestRng(key as u64 * 977)),
         leak(vec![0u8; 64]).as_mut_slice(),
         slot,
@@ -138,7 +143,9 @@ async fn node_with(
         .context(
             b"app",
             ContextOptions {
-                access: Access::Everyone,
+                access: Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                },
                 events: leak(vec![0u8; events]).as_mut_slice(),
                 slot: leak(ContextSlot::new()),
                 credit,

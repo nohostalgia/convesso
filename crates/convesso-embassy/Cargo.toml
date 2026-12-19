@@ -34,6 +34,8 @@ embassy-sync = "0.8.0"
 embassy-time = "0.5.1"
 embedded-io-async = "0.7.0"
 convesso-core = { path = "../convesso-core", version = "0.0.0" }
+# ML-KEM-768 for the upgrade, built from C with the target's GCC.
+convesso-mlkem-native = { path = "../convesso-mlkem-native", version = "0.0.0" }
 convesso-stream = { path = "../convesso-stream", version = "0.0.0", optional = true }
 # The generator's stream cipher: the ChaCha20 the core links already.
 chacha20 = { version = "0.10.2", default-features = false, features = ["cipher", "zeroize"] }

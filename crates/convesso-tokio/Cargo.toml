@@ -56,6 +56,10 @@ ed25519-dalek.workspace = true
 # The ML-KEM vectors a static key is checked against.
 serde_json.workspace = true
 convesso-embassy = { path = "../convesso-embassy", version = "0.0.0" }
+# What the embedded driver links against on a board, std's on the host: the
+# record's reader shares its code units with the driver's.
+critical-section = { version = "1.2.0", features = ["std"] }
+embassy-time = { version = "0.5.1", features = ["std", "generic-queue-64"] }
 tokio = { version = "1.53.3", features = ["io-util", "io-std", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [[bin]]
