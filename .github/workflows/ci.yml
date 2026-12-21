@@ -222,9 +222,11 @@ jobs:
       - name: Stack within budget
         # llvm-objdump reads the calls; the script builds the firmware again
         # with each function's frame recorded, and compares its code with the
-        # build above.
+        # build above. The C library's frames come from the call graph GCC
+        # writes, whose reading its own tests check first.
         run: |
           rustup component add llvm-tools
+          python3 scripts/test_stack.py
           python3 scripts/stack.py
 
   # Every decoder of network input, fuzzed for a bounded time: the targets of

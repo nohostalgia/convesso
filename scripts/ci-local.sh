@@ -90,6 +90,10 @@ sh scripts/run-vectors-qemu.sh thumbv7em-none-eabihf
 sh scripts/run-vectors-qemu.sh riscv32imc-unknown-none-elf
 step "embedded: footprint within budget"
 python3 scripts/footprint.py
+step "embedded: stack within budget"
+rustup component add llvm-tools >/dev/null 2>&1
+python3 scripts/test_stack.py
+python3 scripts/stack.py
 
 # job: fuzz
 step "fuzz: install cargo-fuzz and the pinned nightly"
