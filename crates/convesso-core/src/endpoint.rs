@@ -741,8 +741,9 @@ pub struct Endpoint<C: Config> {
     /// The `pq_key_hash` of this node's static KEM key, which its driver
     /// keeps.
     pq_key: Maybe<[u8; 32]>,
-    /// Whether the relay's TCP link takes a frame now, as the driver says.
-    link_ready: bool,
+    /// Whether the relay's TCP link takes no frame now, as the driver says:
+    /// false until it does, so that the empty state is all zero bytes.
+    link_busy: bool,
     /// Whether each poll checks the index against a walk of every session.
     #[cfg(any(test, feature = "testing"))]
     check_index: bool,
@@ -796,7 +797,7 @@ impl<C: Config> Endpoint<C> {
         upgrades: Upgrades::EMPTY,
         kem_rates: crate::dos::KemRates::EMPTY,
         pq_key: Maybe::None,
-        link_ready: true,
+        link_busy: false,
         #[cfg(any(test, feature = "testing"))]
         check_index: true,
     };
@@ -1572,7 +1573,7 @@ impl<C: Config> Endpoint<C> {
     /// TCP link, which the driver says is busy: the session is the relay's,
     /// or reaches the peer through it, and UDP to the relay is not proven.
     fn waits_for_link(&self, key: Key, to: &Hop, now: Instant) -> bool {
-        waits_for_link(self.relay.as_ref(), self.link_ready, key, to, now)
+        waits_for_link(self.relay.as_ref(), !self.link_busy, key, to, now)
     }
 
     /// What `key`'s upgrade does next at `now`, if anything.
@@ -2864,7 +2865,7 @@ impl<C: Config> Endpoint<C> {
         // looked at again before the sessions below.
         let mut stepped = false;
         loop {
-            let (relay, link_ready, sessions) = (&self.relay, self.link_ready, &self.sessions);
+            let (relay, link_ready, sessions) = (&self.relay, !self.link_busy, &self.sessions);
             let due_upgrade = self.upgrades.next_due(now, |key, upgrade| {
                 let Maybe::Some(upgrade) = upgrade else {
                     return Due::Waits;
@@ -3471,7 +3472,7 @@ impl<C: Config> Endpoint<C> {
     /// computed only once the last has left. Poll once it does again. A
     /// driver whose link never fills need not call this.
     pub fn set_link_ready(&mut self, ready: bool) {
-        self.link_ready = ready;
+        self.link_busy = !ready;
     }
 
     /// Whether a packet changed an upgrade since a poll last found none with

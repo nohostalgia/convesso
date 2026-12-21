@@ -31,6 +31,7 @@ use crate::identity::PeerId;
 use crate::noise::hkdf3;
 use crate::pq::{ALG_ML_KEM_768, BoundPq, pq_key_hash};
 use crate::session::KeyPair;
+use crate::storage::Maybe;
 use crate::time::Instant;
 use crate::transport::{self, ReplayWindow, inner};
 
@@ -609,24 +610,26 @@ impl Op {
 }
 
 /// An object received that waits for its operation: one per upgrade, for
-/// the time of the operation (D7).
+/// the time of the operation (D7). Its empty state is all zero bytes
+/// (`DESIGN.md §2`): an `Option` would mark `None` in a spare value of
+/// [`Op`]'s tag.
 struct KemSlot {
     /// The operation it waits for.
-    op: Option<Op>,
+    op: Maybe<Op>,
     len: usize,
     bytes: [u8; EK_LEN],
 }
 
 impl KemSlot {
     const EMPTY: Self = Self {
-        op: None,
+        op: Maybe::None,
         len: 0,
         bytes: [0; EK_LEN],
     };
 
     /// The object waiting for the operation `op`.
     fn input(&self, op: Op) -> Option<&[u8]> {
-        if self.op != Some(op) {
+        if self.op != Maybe::Some(op) {
             return None;
         }
         self.bytes.get(..self.len)
@@ -643,7 +646,7 @@ impl KemSlot {
         };
         field.copy_from_slice(object);
         self.len = object.len();
-        self.op = Some(op);
+        self.op = Maybe::Some(op);
         true
     }
 
@@ -657,7 +660,7 @@ impl KemSlot {
         if self.op.is_some() {
             self.bytes.zeroize();
             self.len = 0;
-            self.op = None;
+            self.op = Maybe::None;
         }
     }
 }

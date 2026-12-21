@@ -117,6 +117,10 @@ pub struct Config {
 /// Who may reach this node in a context, and how the upgrade authenticates
 /// each peer (`PROTOCOL.md §3`): there is no default, and an unauthenticated
 /// binding is named, [`BoundPq::EphemeralUnauthenticated`].
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_embassy::Access::default();
+/// ```
 pub enum Access<'d> {
     /// Every peer, each authenticated as `pq` says, and so are the peers
     /// this context dials.
@@ -2511,3 +2515,6 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces, S: Key
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

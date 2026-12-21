@@ -83,11 +83,22 @@ impl core::fmt::Display for ResponderError {
 }
 
 /// Who may reach this endpoint in a context it serves.
+///
+/// Its tag is a byte of its own, `0` for [`Access::Policy`]: the empty state
+/// of a context served is all zero bytes (`DESIGN.md §2`), where the compiler
+/// would mark `Policy` in a spare value of [`BoundPq`]'s tag. That zero is a
+/// free slot's, never a context's access by default: `Access` has no
+/// `Default`, and each context served names its own.
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_core::handshake::Access::default();
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Access {
     /// Whoever the application's [`Admission`] accepts, asked for each first
     /// contact.
-    Policy,
+    Policy = 0,
     /// This peer alone: a first contact from any other is met with silence,
     /// and admission is not asked. The `PeerId` only names the peer to route
     /// to; the upgrade authenticates it as `pq` says.
@@ -96,7 +107,7 @@ pub enum Access {
         peer: PeerId,
         /// How the upgrade authenticates the peer's static ML-KEM key.
         pq: BoundPq,
-    },
+    } = 1,
 }
 
 /// A context served: who may reach it.

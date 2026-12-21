@@ -54,7 +54,7 @@ bytes and the next deadline come out.
   fills while it reopens is lent to it, and given back when it empties: the few sessions that
   reopen at once share a handful of queues.
 - **State lives where the integrator puts it, never on the stack.** A microcontroller's task gets
-  a few kilobytes of stack, and an endpoint of the `Mcu` profile is about 19 KB. So every table,
+  a few kilobytes of stack, and an endpoint of the `Mcu` profile is about 23 KB. So every table,
   the endpoint, the stream layer's channels and the embedded driver's slot can be built at compile
   time, in a `static`, and are started in place. An entry of a table is made from its type's
   empty constant straight in its slot and filled there: the compiler copies a constant into its
@@ -374,7 +374,19 @@ a device that does not need it does not carry it.
   function's frame recorded, its calls are read from the disassembly, and the deepest chain from
   each of its roots is compared with `stack-budget.toml`. A call through a trait object or a
   function pointer counts as the deepest of the targets declared for it, and convesso's own are
-  counted, so that a new one is seen in review (`scripts/stack.py`).
+  counted, so that a new one is seen in review (`scripts/stack.py`). The C library's frames come
+  from the call graph GCC writes beside each object (`-fcallgraph-info=su`); a call that graph
+  cannot resolve, or a frame of unbounded size, fails the check.
+- **An overflow at run time is not checked.** The vectors run under QEMU with nothing below the
+  stack to catch it: an overflow there writes into static memory, and no check fails. The budget
+  is what CI guarantees, and an embedded integrator gives each task at least its figure and
+  guards the floor of the stack on the device:
+  - on Cortex-M, with `flip-link`, which places the stack below static memory so that an
+    overflow faults at the start of RAM, or with an MPU region at the floor of each stack;
+  - on the ESP32-C3, with the ASSIST_DEBUG stack pointer monitor (`DebugAssist` in esp-hal),
+    which interrupts as the stack pointer passes a bound, or ESP-IDF's
+    `CONFIG_ESP_SYSTEM_HW_STACK_GUARD`, which uses it. esp-hal's default guard watches a single
+    word near the floor, and a frame larger than the distance to it can step over it.
 - **A check that the core needs no allocator** runs on every change.
 - **Every change reaches `main` through a pull request,** checked as merged with `main`. Each
   check runs when the files it covers change: the host checks always, the embedded ones for what

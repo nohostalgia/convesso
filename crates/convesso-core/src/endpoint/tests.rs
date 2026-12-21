@@ -4770,6 +4770,59 @@ fn an_endpoint_started_in_place_opens_a_session() {
     assert_eq!(datagrams(&a.events), vec![b"to a".to_vec()]);
 }
 
+/// Scenario: an endpoint built from its empty state and started with one
+/// context meets a first contact for a context it never registered, named or
+/// empty, with silence: no answer, no admission asked, nothing pending, no
+/// upgrade. A free slot of the contexts' table is all zero bytes, the empty
+/// name and [`Access::Policy`]; it serves nothing.
+#[test]
+fn a_first_contact_to_an_unregistered_context_meets_silence() {
+    let now = Instant::from_millis(0);
+    // The context served last: the same first contact is answered.
+    for context in [&b"unserved"[..], &b""[..], &b"session"[..]] {
+        let served = context == b"session";
+        let mut a: Peer<Mcu> = Peer::new(identity(0), [192, 0, 2, 1, 0x1f, 0x40], 1);
+        let mut b: Peer<Mcu> = Peer::new(identity(1), [192, 0, 2, 2, 0x1f, 0x40], 2);
+        b.endpoint = Endpoint::EMPTY;
+        b.endpoint.start(identity(1), &[b"session"]).unwrap();
+        assert_eq!(b.endpoint.serves(context), served);
+        let b_address = b.address();
+        a.endpoint
+            .set_hints(b_address.peer_id(), &[&b.source], now)
+            .unwrap();
+        let mut out = [0u8; 2048];
+        let first = match a
+            .endpoint
+            .send(
+                Target::Address(&b_address),
+                context,
+                b"hello",
+                PATH,
+                now,
+                &mut a.policy,
+                &mut a.entropy,
+                &mut out,
+            )
+            .unwrap()
+        {
+            Output::Transmit { len, .. } => out[..len].to_vec(),
+            _ => panic!("the first contact goes out at once"),
+        };
+        let answer = b.take(&first, a.source, now);
+        if served {
+            assert!(answer.is_some(), "the context served answers");
+            assert_eq!(b.policy.asked, 1);
+            continue;
+        }
+        assert_eq!(answer, None, "{context:?}");
+        assert!(b.events.is_empty(), "{context:?}");
+        assert_eq!(b.policy.asked, 0, "{context:?}: admission is not asked");
+        assert_eq!(b.endpoint.responder.pending_count(), 0, "{context:?}");
+        assert_eq!(b.endpoint.upgrades.len(), 0, "{context:?}");
+        assert!(b.drain(now).is_empty(), "{context:?}");
+    }
+}
+
 /// Scenario: an endpoint not started is silent: it answers no first contact,
 /// polls idle, and refuses every send.
 #[test]

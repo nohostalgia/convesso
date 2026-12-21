@@ -274,6 +274,10 @@ pub(crate) fn unix_millis() -> u64 {
 /// each peer's static ML-KEM key (`PROTOCOL.md §3`). There is no default:
 /// every context names how it authenticates its peers, the ones it accepts
 /// and the ones it dials.
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_tokio::Access::default();
+/// ```
 pub enum Access {
     /// Every peer, each authenticated as `pq` says, and so are the peers
     /// this context dials.
@@ -3783,5 +3787,85 @@ mod tests {
                 .all(|address| !address.ip().is_loopback())
         );
         std::println!("interfaces: {:?}", interface_addresses(7500, true));
+    }
+
+    /// An application's policy that admits everyone, and counts each
+    /// question.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl super::Admission for Counting {
+        fn admit(&mut self, _: &super::PeerId, _: &[u8]) -> super::Decision {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::Decision::Accept {
+                psk: None,
+                pq: super::BoundPq::EphemeralUnauthenticated,
+            }
+        }
+
+        fn psk(&mut self, _: &super::PeerId, _: &[u8]) -> Option<convesso_core::handshake::Psk> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+
+        fn pq(&mut self, _: &super::PeerId, _: &[u8]) -> super::BoundPq {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::BoundPq::EphemeralUnauthenticated
+        }
+    }
+
+    /// Scenario: the driver holds a context with the application's policy and
+    /// one open to everyone; a first contact for a context it does not hold,
+    /// named or empty, is refused, given no pre-shared key and no binding but
+    /// a key no one holds, and the policy is never asked. The contexts it
+    /// holds are answered as their access says.
+    #[test]
+    fn a_context_the_driver_does_not_hold_is_refused() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{Admission, BoundPq, Decision, NO_KEY, Name, Policies, Policy, RefusalCode};
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut table = std::collections::HashMap::new();
+        table.insert(
+            Name::new(b"served").unwrap(),
+            Policy::Admit(Box::new(Counting(asked.clone()))),
+        );
+        table.insert(
+            Name::new(b"everyone").unwrap(),
+            Policy::Every(BoundPq::EphemeralUnauthenticated),
+        );
+        let mut policies = Policies(table);
+        let mut key = [0u8; 32];
+        key[0] = 9;
+        let peer = super::PeerId::from_static(key).unwrap();
+        for context in [&b"unserved"[..], &b""[..]] {
+            assert_eq!(
+                policies.admit(&peer, context),
+                Decision::Refuse {
+                    code: RefusalCode::CAPACITY_EXHAUSTED,
+                    psk: None
+                },
+                "{context:?}"
+            );
+            assert_eq!(policies.psk(&peer, context), None, "{context:?}");
+            assert_eq!(policies.pq(&peer, context), NO_KEY, "{context:?}");
+        }
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            0,
+            "the policy is never asked"
+        );
+        let accept = Decision::Accept {
+            psk: None,
+            pq: BoundPq::EphemeralUnauthenticated,
+        };
+        assert_eq!(policies.admit(&peer, b"served"), accept);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(policies.admit(&peer, b"everyone"), accept);
+        assert_eq!(
+            policies.pq(&peer, b"everyone"),
+            BoundPq::EphemeralUnauthenticated
+        );
     }
 }
