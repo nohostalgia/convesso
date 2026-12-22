@@ -200,7 +200,7 @@ fn main() -> ! {
                 && relay::client() =>
         {
             println!(
-                "ok: {} vectors, {} relay vectors, {} stream vectors, {} ML-KEM vectors, a complete handshake, a cookie under load, two endpoints upgraded, and a client upgraded through a relay",
+                "ok: {} vectors, {} relay vectors, {} stream vectors, {} ML-KEM vectors, a complete handshake, a cookie under load, two endpoints upgraded, and a client upgraded through a relay pinned by its KEM key",
                 checked,
                 relay_vectors().unwrap_or(0),
                 stream_vectors().unwrap_or(0),

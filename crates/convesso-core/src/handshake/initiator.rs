@@ -54,7 +54,9 @@ pub enum DialError {
     /// The responder does not speak version 2; it names what it speaks.
     UnsupportedVersion(UnsupportedVersion),
     /// The handshake completed and its post-quantum upgrade failed: no
-    /// session results (`PROTOCOL.md §3`).
+    /// session results. A renewal answered `02 00 00` whose upgrade found
+    /// another static key also closes the session it renewed
+    /// (`PROTOCOL.md §3`).
     Upgrade(crate::upgrade::UpgradeError),
 }
 

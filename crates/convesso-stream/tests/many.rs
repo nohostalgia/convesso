@@ -109,8 +109,9 @@ impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
                 ..
             } => {
                 if connected {
+                    let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
                     self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                        .session_opened(peer, context, awaits, &mut self.entropy);
                 }
                 self.channels.handle_frame(peer, context, kind, data, now);
             }
@@ -120,9 +121,11 @@ impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
                 context,
                 connected: true,
                 ..
-            } => self
-                .channels
-                .session_opened(peer, context, &mut self.entropy),
+            } => {
+                let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
+                self.channels
+                    .session_opened(peer, context, awaits, &mut self.entropy);
+            }
             CoreEvent::Idle { peer, context } => {
                 self.channels.session_idle(peer, context, &mut self.entropy);
             }

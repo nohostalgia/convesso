@@ -14,7 +14,9 @@ use convesso_core::pq::{ALG_ML_KEM_768, BoundPq, pq_key_hash};
 use convesso_core::relay::{self, Frame, Link};
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
-use convesso_core::upgrade::{CT_LEN, EK_LEN, KemKey, KemOp, KemResult, KemSecret, OBJECT_AT};
+use convesso_core::upgrade::{
+    CT_LEN, EK_LEN, KemKey, KemOp, KemResult, KemSecret, OBJECT_AT, SEED_LEN,
+};
 use convesso_mlkem_native as mlkem;
 
 /// The buffers a packet and an endpoint's output are written into.
@@ -129,6 +131,8 @@ pub(crate) struct Net<const N: usize> {
     /// Where each is, as the others see its packets come from.
     sources: [&'static [u8]; N],
     entropy: [Sequence; N],
+    /// The seed of each one's static ML-KEM key, for those that have one.
+    statics: [Option<[u8; SEED_LEN]>; N],
     pub(crate) seen: [Seen; N],
     pub(crate) now: Instant,
     /// A packet on its way, and the output of the endpoint handling it.
@@ -149,10 +153,20 @@ impl<const N: usize> Net<N> {
             roles,
             sources,
             entropy,
+            statics: [None; N],
             seen: [Seen::default(); N],
             now,
             carry: [0; BUFFER],
             out: [0; BUFFER],
+        }
+    }
+
+    /// Endpoint `id` holds the static ML-KEM key of `seed`, which its
+    /// driver would keep: it writes the key when asked, and decapsulates with
+    /// it. The endpoint is told the key's hash with [`static_key_hash`].
+    pub(crate) fn holds_static(&mut self, id: usize, seed: [u8; SEED_LEN]) {
+        if let Some(held) = self.statics.get_mut(id) {
+            *held = Some(seed);
         }
     }
 
@@ -205,6 +219,7 @@ impl<const N: usize> Net<N> {
     /// `None` when it has nothing to do now.
     fn poll(&mut self, id: usize) -> Option<Output<'static>> {
         let now = self.now;
+        let own = self.statics.get(id).copied().flatten();
         let endpoint = self.endpoints.get_mut(id)?;
         let entropy = self.entropy.get_mut(id)?;
         match endpoint.poll(now, &mut AcceptAll, entropy, &mut self.out) {
@@ -213,6 +228,7 @@ impl<const N: usize> Net<N> {
             Poll::Kem(request) => {
                 let result = answer(
                     &request.op,
+                    own.as_ref(),
                     endpoint.kem_input(request.handle),
                     &mut self.out,
                 );
@@ -366,26 +382,42 @@ impl<const N: usize> Net<N> {
 /// [`OBJECT_AT`]: the ephemeral exchange's key generation, encapsulation and
 /// decapsulation. Not inlined, so that its stack is its own.
 #[inline(never)]
-fn answer(op: &KemOp, input: Option<&[u8]>, frame: &mut [u8]) -> KemResult {
+fn answer(
+    op: &KemOp,
+    own: Option<&[u8; SEED_LEN]>,
+    input: Option<&[u8]>,
+    frame: &mut [u8],
+) -> KemResult {
     let mut dk = [0u8; mlkem::DECAPSULATION_KEY_LEN];
     let result = match op {
         KemOp::Keygen { seed } => {
-            match object(frame).map(|ek| mlkem::keygen_derand(seed, ek, &mut dk)) {
-                Some(Ok(())) => KemResult::Written,
-                _ => KemResult::Failed,
-            }
+            written(object(frame).map(|ek| mlkem::keygen_derand(seed, ek, &mut dk)))
         }
+        // This node's static key, derived from its seed into the frame.
+        KemOp::OwnKey => written(
+            own.zip(object(frame))
+                .map(|(seed, ek)| mlkem::keygen_derand(seed, ek, &mut dk)),
+        ),
         KemOp::Encaps {
             to: KemKey::Given,
             coins,
         } => encaps(input, coins, frame),
-        KemOp::Decaps {
-            with: KemSecret::Ephemeral { seed },
-        } => {
+        // No peer's static key is kept: the core asks the peer for it.
+        KemOp::Encaps {
+            to: KemKey::Held { .. },
+            ..
+        } => KemResult::NotHeld,
+        KemOp::Decaps { with } => {
+            let seed = match with {
+                KemSecret::Ephemeral { seed } => Some(seed),
+                KemSecret::Static => own,
+            };
             let ct = input.and_then(|input| <&[u8; CT_LEN]>::try_from(input).ok());
             let mut shared = [0u8; mlkem::SHARED_SECRET_LEN];
             // The encapsulation key is derived into the frame's field, unused.
-            let derived = object(frame).map(|ek| mlkem::keygen_derand(seed, ek, &mut dk));
+            let derived = seed
+                .zip(object(frame))
+                .map(|(seed, ek)| mlkem::keygen_derand(seed, ek, &mut dk));
             match (ct, derived) {
                 (Some(ct), Some(Ok(()))) if mlkem::dec(&dk, ct, &mut shared).is_ok() => {
                     KemResult::Decapsulated { shared }
@@ -393,11 +425,30 @@ fn answer(op: &KemOp, input: Option<&[u8]>, frame: &mut [u8]) -> KemResult {
                 _ => KemResult::Failed,
             }
         }
-        _ => KemResult::Failed,
     };
     dk.fill(0);
     black_box(&dk);
     result
+}
+
+fn written(made: Option<Result<(), mlkem::Refused>>) -> KemResult {
+    match made {
+        Some(Ok(())) => KemResult::Written,
+        _ => KemResult::Failed,
+    }
+}
+
+/// The `pq_key_hash` of the static ML-KEM key derived from `seed`, which a
+/// node is told it holds (`Endpoint::set_pq_key`) and its peers pin.
+#[inline(never)]
+pub(crate) fn static_key_hash(seed: &[u8; SEED_LEN]) -> Option<[u8; 32]> {
+    let mut ek = [0u8; EK_LEN];
+    let mut dk = [0u8; mlkem::DECAPSULATION_KEY_LEN];
+    let made = mlkem::keygen_derand(seed, &mut ek, &mut dk);
+    dk.fill(0);
+    black_box(&dk);
+    made.ok()?;
+    Some(pq_key_hash(ALG_ML_KEM_768, &ek))
 }
 
 fn encaps(input: Option<&[u8]>, coins: &[u8; 32], frame: &mut [u8]) -> KemResult {

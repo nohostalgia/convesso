@@ -107,11 +107,11 @@ optional = true
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference/riscv32imc-unknown-none-elf"]
-"main" = 36384
+"main" = 36752
 
 ["reference/riscv32imc-unknown-none-elf".indirect]
 
 ["reference/thumbv7em-none-eabihf"]
-"main" = 36432
+"main" = 36816
 
 ["reference/thumbv7em-none-eabihf".indirect]

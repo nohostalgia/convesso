@@ -103,7 +103,10 @@ pub enum ContextEvent<'a> {
         /// Whether the peer closed it.
         by_peer: bool,
     },
-    /// A dial failed; what it had queued is discarded.
+    /// A dial failed; what it had queued is discarded. Also raised, with the
+    /// upgrade's key mismatch, when a renewal answered as an opening came
+    /// with another static key than the session's: the session is closed
+    /// (`PROTOCOL.md §3`).
     ReopenFailed {
         /// The peer.
         peer: PeerId,

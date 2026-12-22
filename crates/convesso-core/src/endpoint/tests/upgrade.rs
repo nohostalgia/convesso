@@ -1812,6 +1812,155 @@ fn a_renewal_become_an_opening_with_another_key_clears_the_vouch() {
     assert!(!pair.a.endpoint.is_vouched(&b, b"session"));
 }
 
+/// Scenario: a renewal answered `02 00 00` with the same static key keeps
+/// the vouch as it was. A's application vouched once and vouches no more;
+/// B restarted, and proves the key A authenticated. A is told of a
+/// connection under a new binding; its vouch keeps its first instant, the
+/// session outlives the 5 s given to one not vouched for, and a vouch under
+/// the new binding is taken without moving that instant.
+#[test]
+fn a_renewal_answered_as_an_opening_with_the_same_key_keeps_the_vouch_as_it_was() {
+    let mut pair = verified(true);
+    let (_, b) = pair.ids();
+    let at = vouched_at(&pair.a, b);
+    assert!(at.is_some());
+    pair.a.vouches = false;
+    let binding = pair.binding(b"session");
+    let connected = connections(&pair.a);
+    restart_b(&mut pair, b_seed());
+    a_keeps_sending(&mut pair, 110, 130, &mut clean);
+    let renewed = pair.binding(b"session");
+    assert_ne!(renewed, binding, "opened afresh");
+    assert!(connections(&pair.a) > connected, "told of a connection");
+    assert_eq!(vouched_at(&pair.a, b), at);
+    a_keeps_sending(&mut pair, 140, 160, &mut clean);
+    assert!(
+        !pair.a.events.iter().any(|ev| matches!(ev, Ev::Closed(..))),
+        "{:?}",
+        pair.a.events
+    );
+    assert!(pair.b.datagrams().contains(&b"t160".to_vec()));
+    assert!(pair.a.endpoint.is_vouched(&b, b"session"));
+    let now = pair.t();
+    assert!(pair.a.endpoint.vouch(&b, b"session", &renewed, now));
+    assert_eq!(vouched_at(&pair.a, b), at, "a second vouch moves nothing");
+    assert!(
+        !pair.a.endpoint.vouch(&b, b"session", &binding, now),
+        "the old binding"
+    );
+}
+
+/// Scenario: a renewal answered `02 00 00` with another static key closes
+/// the session and its queue. A verifies B in the upper layer, its cache
+/// cold; B is replaced by a party holding B's X25519 key and another ML-KEM
+/// key. A's renewal is answered as an opening, and while its upgrade waits
+/// for A's KEM the keys expire, so that A's next datagram waits in the
+/// queue. The party's key fails the upgrade: A's session ends at once, with
+/// the reason, no key is derived and nothing reaches the party. The
+/// datagram queued is gone, and A's next opening carries only what is sent
+/// after it.
+#[test]
+fn a_renewal_answered_with_another_key_closes_the_session_and_its_queue() {
+    let mut pair = verified(false);
+    let (_, b) = pair.ids();
+    let key = (b, ctx());
+    restart_b(&mut pair, [9; SEED_LEN]);
+    pair.a.hold = true;
+    pair.now = 178_000;
+    pair.a_sends(b"live", &mut clean);
+    assert!(
+        matches!(pair.a.endpoint.upgrades.get(&key), Some(Maybe::Some(upgrade)) if upgrade.keeps()),
+        "the renewal, answered as an opening, upgrades pinned to B's key"
+    );
+    pair.now = 181_000;
+    pair.a_sends(b"queued", &mut clean);
+    assert!(!pair.a.endpoint.queues.is_empty(&key));
+    pair.a.hold = false;
+    pair.answer_all(true);
+    pair.at(181_000, &mut clean);
+    assert!(
+        pair.a.events.contains(&Ev::ReopenFailed(
+            b"session".to_vec(),
+            DialError::Upgrade(UpgradeError::KeyMismatch)
+        )),
+        "{:?}",
+        pair.a.events
+    );
+    assert!(pair.a.endpoint.queues.is_empty(&key));
+    assert!(
+        pair.a
+            .endpoint
+            .sessions
+            .get(&key)
+            .is_none_or(|session| session.dormant() && session.binding.is_none())
+    );
+    assert!(pair.b.datagrams().is_empty());
+    assert_eq!(connections(&pair.b), 0);
+    pair.now = 190_000;
+    pair.a_sends(b"after", &mut clean);
+    assert_eq!(pair.b.datagrams(), [b"after".to_vec()]);
+}
+
+/// Scenario: the responder keeps the static key too. B verifies A in the
+/// upper layer, its cache cold. A renewal from a party holding A's X25519
+/// key and another ML-KEM key reaches B as B's keys stop being usable
+/// (their counter spent here), before B's next poll would tell the session
+/// idle. B answers `02 00 00`, which holds the session back from idling,
+/// pins the key it authenticated, and the party's key fails the upgrade:
+/// B's session ends at once, B's application is told why, and no
+/// connection follows.
+#[test]
+fn a_responder_closes_a_renewal_answered_as_an_opening_with_another_key() {
+    let mut pair = Pair::new();
+    pair.b.authenticates(BoundPq::VerifyUpperLayer);
+    pair.b.kem.cache = false;
+    a_keeps_sending(&mut pair, 0, 100, &mut clean);
+    let (a, _) = pair.ids();
+    let key = (a, ctx());
+    assert!(
+        pair.b
+            .endpoint
+            .sessions
+            .get(&key)
+            .unwrap()
+            .peer_pq_hash
+            .is_some()
+    );
+    let connected = connections(&pair.b);
+    pair.a.kem = ToyKem::new([9; SEED_LEN]);
+    let hash = pair.a.kem.key_hash();
+    pair.a.endpoint.set_pq_key(Some(hash));
+    let mut spent = false;
+    a_keeps_sending(&mut pair, 130, 130, &mut |pair, to_b, packet| {
+        if to_b
+            && !spent
+            && first_contact(&packet) == Some(crate::handshake::messages::TYPE_RENEWAL)
+        {
+            spent = true;
+            let session = pair.b.endpoint.sessions.get_mut(&key).unwrap();
+            session.current.as_mut().unwrap().next_counter = crate::transport::MAX_COUNTER;
+        }
+        vec![packet]
+    });
+    assert!(spent);
+    assert!(
+        pair.b.events.contains(&Ev::ReopenFailed(
+            b"session".to_vec(),
+            DialError::Upgrade(UpgradeError::KeyMismatch)
+        )),
+        "{:?}",
+        pair.b.events
+    );
+    assert!(
+        pair.b
+            .endpoint
+            .sessions
+            .get(&key)
+            .is_none_or(|session| session.dormant() && session.binding.is_none())
+    );
+    assert_eq!(connections(&pair.b), connected);
+}
+
 // --- the rate of upgrades ---------------------------------------------------
 
 /// Scenario: a peer's retransmissions draw on its bucket. A's ephemeral key

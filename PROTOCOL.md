@@ -1,6 +1,6 @@
 # Protocol
 
-The bytes convesso puts on the wire, in version 1. The code cites these sections as
+The bytes convesso puts on the wire, in version 2. The code cites these sections as
 `PROTOCOL.md §3`; the numbers stay stable because they are cited. The reasons behind the choices
 are in [DESIGN.md](DESIGN.md).
 
@@ -17,7 +17,7 @@ Conventions:
 | Byte 0 | Meaning |
 |---|---|
 | `0x00` | the "version not supported" message, below |
-| `0x01` to `0xFE` | a protocol version; this document describes `0x01` |
+| `0x01` to `0xFE` | a protocol version; this document describes `0x02` |
 | `0xFF` | reserved, never sent |
 
 An empty packet, or one that starts with `0xFF`, is dropped without an answer.
@@ -54,6 +54,10 @@ authenticated response that comes completes the dial as usual; a dial that gives
 reports the peer's versions, instead of no response. It never retries with another version by
 itself.
 
+**Version 1 is retired.** An endpoint speaks version 2 alone. A version 1 first contact with a
+valid `mac1` is answered with the message above, listing version 2, and any other packet of
+version 1 is dropped without an answer: a version 1 peer learns why it cannot connect.
+
 Vectors: `wire-format.json`.
 
 ## 2. Identities
@@ -73,27 +77,29 @@ Vectors: `identity.json`.
 
 ## 3. The handshake
 
-Version 1 runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` (Noise, revision 34), with the responder's
-peer id as the pre-message.
+Version 2 runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` (Noise, revision 34), with the responder's
+peer id as the pre-message, then an upgrade with ML-KEM-768 (below). Until the upgrade completes,
+the keys of the handshake carry nothing but the upgrade.
 
 **The prologue** binds the handshake to an application's *context*, a name of 0 to 32 bytes that
 both sides must use, and to the first contact's type:
 
 ```text
-"convesso" (8 bytes: 63 6f 6e 76 65 73 73 6f) || 0x01 || type (1 byte) || L (1 byte) || context (L bytes)
+"convesso" (8 bytes: 63 6f 6e 76 65 73 73 6f) || 0x02 || type (1 byte) || L (1 byte) || context (L bytes)
 ```
 
-`type` is byte 1 of the first contact (`0x01`, `0x05` or `0x06`). A first contact whose type was
+`type` is byte 1 of the first contact (`0x01` or `0x06`). A first contact whose type was
 changed on the way does not decrypt: `mac1`, which anyone who knows the responder's address can
 compute, does not protect it.
 
-The pre-shared key is the one the application holds for the peer, or 32 zero bytes.
+The pre-shared key is the one the application holds for the peer, or 32 zero bytes; a renewal's
+is chained to the session's resumption secret (below).
 
 **The first contact** is exactly 154 bytes:
 
 | Offset | Length | Content |
 |---|---|---|
-| 0 | 1 | `0x01`, the version |
+| 0 | 1 | `0x02`, the version |
 | 1 | 1 | `0x01`, an opening; `0x06`, a renewal |
 | 2 | 8 | the initiator's index |
 | 10 | 32 | the initiator's ephemeral public key |
@@ -102,7 +108,7 @@ The pre-shared key is the one the application holds for the peer, or 32 zero byt
 | 122 | 16 | `mac1` (§1) |
 | 138 | 16 | `mac2` (§4), or zeros |
 
-**Freshness.** The Noise payload of every first contact starts with 16 bytes:
+**Freshness.** The Noise payload of every first contact is these 16 bytes:
 
 | Offset | Length | Content |
 |---|---|---|
@@ -117,8 +123,8 @@ the two random boots seen last, in a table bounded by its configuration. A first
 remembered, or when nothing is remembered of the peer; it then updates the record. Freshness is
 judged after admission, and a stale first contact is answered as a fresh one would be, so that no
 clock or epoch ever refuses a connection. A stale first contact has no effect before its
-handshake is confirmed: its payload is not handed over, its pending result never displaces a
-fresh one, and through the relay it wakes nobody (§6). A responder that restarted, or that forgot
+handshake is confirmed: its pending result never displaces a fresh one, and through the relay it
+wakes nobody (§6). A responder that restarted, or that forgot
 the peer, takes its next first contact as fresh.
 
 **Indices.** An index is 8 bytes, little-endian, chosen by the side that receives under it; its
@@ -129,46 +135,34 @@ under a key derived once from its own X25519 scalar, as keyed BLAKE2s-256 of the
 identity or of other sessions. A random index passes as one's own once in 2^32 (§5).
 
 **Opening or renewal.** The initiator says which: a renewal (`0x06`) renews keys it still holds
-for the peer in the context, and every other first contact opens a session. A renewal never
-carries a payload. The type byte is outside the Noise message, and `mac1` covers it.
+for the peer in the context, and every other first contact opens a session. The type byte is
+outside the Noise message; `mac1` covers it, and the prologue binds it.
 
-**A first contact may carry a payload** of 1 to 1,200 bytes, where the context allows it. Its type
-byte is `0x05`, and the payload follows the freshness, encrypted with it under one tag, so the
-packet is `154 + n` bytes. Such a payload is authenticated, and handed over only from a fresh first
-contact. It can still be replayed to a responder that no longer remembers the initiator (after a
-restart, or once its table has forgotten that peer), and it loses its secrecy if the responder's
-key is ever stolen; the application is told it is *unconfirmed*. The relay uses it to deliver a
-first packet in one datagram (§6).
-
-**Early data.** An application may declare a context to carry it, on both sides. A dial in such a
-context, started by a datagram, carries the oldest queued datagram as the payload of its first
-contacts when the first contact fits the path, and every retry carries it again under a fresh
-ephemeral key. Once the dial completes with the payload taken (`00 00 00`), that datagram counts
-as sent; answered `00 01 00`, it stays at the head of the queue and leaves under the session's
-keys. The responder hands it over as an early datagram, before the connection: it can arrive once
-for each fresh attempt admitted, and never from a stale one. A context not declared drops a first
-contact with a payload in silence.
+**A first contact carries no data.** Its Noise payload is the freshness alone: one whose payload
+decrypts to anything else is dropped in silence, as is a packet of type `0x05` (version 1's first
+contact with a payload). Under threat B (`DESIGN.md §3`) nothing travels under keys that X25519
+alone protects. A datagram that starts a dial waits in the session's queue, and leaves under the
+keys the upgrade derives (§5).
 
 **The response** is exactly 69 bytes:
 
 | Offset | Length | Content |
 |---|---|---|
-| 0 | 1 | `0x01`, the version |
+| 0 | 1 | `0x02`, the version |
 | 1 | 1 | `0x02`, response |
 | 2 | 8 | the responder's index |
 | 10 | 8 | the initiator's index |
 | 18 | 32 | the responder's ephemeral public key |
 | 50 | 19 | the decision, encrypted: 3 bytes and a tag |
 
-The decision is `00 00 00` to accept, or `01` and a 2-byte refusal code. A first contact with a
-payload that was stale is answered `00 01 00`: accepted, the payload not taken (byte 1 of an
-acceptance is a set of flags, bit 0 for that). To a renewal, a responder that holds no live keys
-for that peer in that context answers `02 00 00`: accepted, as opening a session. An initiator
-takes `02 00 00` in answer to anything but a renewal, and `00 01 00` to anything but a first
-contact with a payload, as malformed. `03` and a 2-byte wait, little-endian, in milliseconds, is
-BUSY: admitted, with no room for a session yet (§5), or for its upgrade in the responder's KEM
-budget (§4); nothing is kept. The initiator keeps its dial
-and its queue, and sends a new attempt after the wait, held between 250 ms and 5 s, plus up to
+The decision is `00 00 00` to accept, or `01` and a 2-byte refusal code. To a renewal, a
+responder that holds no live keys for that peer in that context answers `02 00 00`: accepted, as
+opening a session. An initiator takes `02 00 00` in answer to anything but a renewal as
+malformed, and so any value not listed here, `00 01 00` (version 1's acceptance of a first
+contact whose payload was not taken) included. `03` and a 2-byte wait, little-endian, in
+milliseconds, is BUSY: admitted, with no room for a session yet (§5), or for its upgrade in the
+responder's KEM budget (§4); nothing is kept. The initiator keeps its dial and its queue, and
+sends a new attempt after the wait, held between 250 ms and 5 s, plus up to
 100 ms drawn from its attempt's random index and scaled by the share of its dial's 15 seconds
 left: dials told the same wait come back apart, and one that has waited longer is likelier to come
 first, so that none is outrun at every turn until it gives up. Each BUSY replaces the wait; once
@@ -195,8 +189,13 @@ Accepting, refusing and BUSY are the same length. Codes `0x0001` (capacity exhau
   these is sent at once; never more than eight, nor any after 15 seconds. Each attempt's index is
   drawn at most 8 times to differ from the attempts kept; when all 8 collide, as with a generator
   that repeats, that attempt is not sent.
-- **Channel binding.** Both sides expose the Noise handshake hash, 32 bytes, equal at both ends
-  and different for every handshake.
+- **Channel binding.** A 32-byte hash of the upgrade's transcript (below), which holds the Noise
+  handshake hash: equal at both ends, different for every handshake, and chosen by neither. A side
+  exposes it only once its upgrade is confirmed, by the first packet of the peer's that opens under
+  the session keys (§5), never before. A session keeps the binding of the opening that gave it
+  keys through its chained renewals; it takes a new one only with a new opening, a renewal
+  answered `02 00 00` included, and the application is then told of a connection (§5), so that what
+  it checks, and the vouch it names the binding in, is never an older binding.
 - **Both ends agree on what a handshake does.** It opens a session when the first contact was an
   opening, or a renewal answered `02 00 00`; otherwise it renews one. The initiator learns it from
   the decision, so both ends always agree, whatever the delays.
@@ -208,16 +207,14 @@ Accepting, refusing and BUSY are the same length. Codes `0x0001` (capacity exhau
   replayed opening's does, the dial goes on as if the opening had never come. One handshake
   completes, and both ends hold its binding.
 
-Vectors: `cacophony-ikpsk2.json` (the official Noise vectors) and `handshake-v1.json` (whole
-transcripts, each checked against `snow`).
+Vectors: `cacophony-ikpsk2.json` (the official Noise vectors), and `handshake-v2.json` with
+`pq-v2.json` (below).
 
-### The post-quantum upgrade (version 2)
+### The post-quantum upgrade
 
-In version 2, byte 0 of every packet and the prologue's version byte are `0x02`, and the
-handshake above is followed by an upgrade with ML-KEM-768 (FIPS 203). Until the upgrade completes,
-the keys of the handshake (the *classical keys*) carry only the upgrade. Every other packet waits
-for the keys the upgrade derives (the *session keys*). A first contact never carries a payload:
-type `0x05` and the decision `00 01 00` do not exist in version 2.
+The handshake above is followed by an upgrade with ML-KEM-768 (FIPS 203). Until the upgrade
+completes, the keys of the handshake (the *classical keys*) carry only the upgrade. Every other
+packet waits for the keys the upgrade derives (the *session keys*).
 
 **What the classical keys carry.** Under the classical keys a side accepts inner types `0x09`
 (an object), `0x0A` (a state) and `0x02` (a close), and drops anything else that opens under them:
@@ -343,9 +340,16 @@ key first, then under the application's key, and takes:
   computes X25519.
 
 Anything else is malformed. After `02 00 00`, a side that authenticated the peer in the session
-being renewed requires a static key with the same `pq_key_hash`; under `VerifyUpperLayer`, where
-no local policy pins the hash, this is what keeps the peer the application checked. A different
-hash closes the session; the application may then open a new one, and check its key again.
+being renewed requires a static key with the same `pq_key_hash`, at either end and whatever its
+policy; under `VerifyUpperLayer`, where no local policy pins the hash, this is what keeps the peer
+the application checked. A responder that answered `02 00 00` holds the session back from going
+idle until that upgrade ends. A different hash fails the upgrade and closes the session at once,
+without taking the new keys: an attacker who computes X25519 could answer `02 00 00` with a KEM
+key of its own, and what the session was about to send would otherwise leave under keys it holds.
+The session's queued datagrams are discarded, never sent in a later opening, and the application
+is told the session's reopening failed, the upgrade's key mismatch the reason. It may then open a
+new session, which starts as any other, and check its key again. With the same hash the vouch
+stays as it was (§5).
 
 Vectors: `pq-v2.json` and `handshake-v2.json`, generated by `generate_pq.py`. That generator
 implements ML-KEM-768 checked against NIST's ACVP vectors, and a Noise that reproduces
@@ -386,7 +390,7 @@ senders prove they can receive at the address they claim.
 
 | Offset | Length | Content |
 |---|---|---|
-| 0 | 1 | `0x01`, the version |
+| 0 | 1 | `0x02`, the version |
 | 1 | 1 | `0x03`, cookie reply |
 | 2 | 8 | the initiator's index |
 | 10 | 24 | a random nonce |
@@ -450,13 +454,14 @@ Vectors: `dos-v2.json`.
 
 | Offset | Length | Content |
 |---|---|---|
-| 0 | 1 | `0x01`, the version |
+| 0 | 1 | `0x02`, the version |
 | 1 | 1 | `0x04`, transport |
 | 2 | 8 | the receiver's index for the session |
 | 10 | 8 | the counter |
 | 18 | `1 + n + 16` | ChaCha20-Poly1305 of the inner type and `n` bytes of data, and its tag |
 
-The key is the sender's, from the handshake. The nonce is 4 zero bytes and the counter. The 18
+The key is the sender's: its classical key for the upgrade's packets, then its session key (§3).
+The nonce is 4 zero bytes and the counter. The 18
 header bytes are the associated data. There is no padding: a packet is 35 bytes longer than its
 data.
 
@@ -498,7 +503,7 @@ Other values are reserved: such a packet is counted against replay, and its cont
 
   | Offset | Length | Content |
   |---|---|---|
-  | 0 | 1 | `0x01`, the version |
+  | 0 | 1 | `0x02`, the version |
   | 1 | 1 | `0x07`, unknown index |
   | 2 | 8 | the index of the packet answered |
 
@@ -541,8 +546,12 @@ Other values are reserved: such a packet is counted against replay, and its cont
 - **Vouching.** The application vouches for a session once it has verified it, naming the
   session's channel binding; a vouch naming another binding, or for a session gone, is ignored. A
   session whose upgrade checked the peer's key against an expected hash is vouched for by itself.
-  A vouch survives renewals, and a renewal answered as an opening (`02 00 00`) whose peer has the
-  same static key hash; any other new session starts without one. A session opened under
+  A vouch survives renewals. A renewal answered as an opening (`02 00 00`), which keeps the static
+  key hash (§3), leaves the vouch as it was: vouched or not, the instant of the first vouch, and
+  the 5 seconds below. The application is told of a connection, with the new binding; a vouch
+  naming it is taken but changes nothing, so that a peer that forces `02 00 00` never lengthens
+  its minimum stay, and a vouched session not vouched again is not closed for want of one. Any
+  other new session starts without a vouch. A session opened under
   `VerifyUpperLayer` and not vouched for within 5 seconds of its upgrade is closed with code
   `0x0004`. One under `EphemeralUnauthenticated` and not vouched for is never closed so: it is the
   first to make room.
@@ -825,6 +834,13 @@ is ignored whole.
   at idle cannot be: it was sent more than 120 seconds into the keys' life, so it started a
   renewal, which holds idle back, or earlier, and then 30 seconds without progress reset the
   channel before the keys' 180 seconds.
+- **Carried data waits for a vouch.** A new session opened under `VerifyUpperLayer` and not yet
+  vouched for (§5) may have another peer behind it than the session before, as after a renewal
+  whose static key changed (§3). A channel that carries data from an earlier session into it,
+  sent and not acknowledged or a message begun, sends no data until the session is vouched for,
+  only acknowledgements, and its sending timers stand still meanwhile. Without a vouch the
+  session closes after 5 seconds, and the channel is reset with it. A channel that carries
+  nothing sends at once.
 - **Silent at rest.** With everything acknowledged, the channel holds no timer and sends nothing.
 - **The channel does not delay datagrams.**
 
@@ -844,7 +860,10 @@ both embedded targets.
 | `crates/convesso-core/vectors/wire-format.json` | `mac1`, the "version not supported" message (§1) |
 | `crates/convesso-core/vectors/identity.json` | addresses, peer ids, refused encodings (§2) |
 | `crates/convesso-core/vectors/cacophony-ikpsk2.json` | the Noise layer, official vectors (§3) |
-| `crates/convesso-core/vectors/handshake-v1.json` | whole handshakes, checked against `snow` (§3) |
+| `crates/convesso-core/vectors/handshake-v2.json` | whole handshakes and their upgrades, under each policy (§3) |
+| `crates/convesso-core/vectors/pq-v2.json` | upgrade objects, states, the transcript, the key's hash and the derivation (§3) |
+| `crates/convesso-core/vectors/fips203-acvp-768.json` | ML-KEM-768, NIST's ACVP vectors (§3) |
+| `crates/convesso-core/vectors/handshake-v1.json` | version 1 handshakes, checked against `snow`: the reference the generator of the two above reproduces its Noise against |
 | `crates/convesso-core/vectors/dos-v2.json` | cookies, `mac2`, the cookie reply (§4) |
 | `crates/convesso-core/vectors/transport-v2.json` | transport packets (§5) |
 | `crates/convesso-core/vectors/relay-v1.json` | relay frames and the TCP link (§6) |

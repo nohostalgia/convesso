@@ -14,10 +14,11 @@ use convesso_core::pq::BoundPq;
 use convesso_core::relay;
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::SEED_LEN;
 
 use static_cell::StaticCell;
 
-use crate::exchange::{AcceptAll, Net, Role, Sequence};
+use crate::exchange::{AcceptAll, Net, Role, Sequence, static_key_hash};
 use crate::handshake::hex32;
 
 const RELAY_SCALAR: [u8; 32] =
@@ -32,6 +33,10 @@ const PEER_SCALAR: [u8; 32] =
     hex32("909a8b755ed902849023a55b15c23d11ba4d7f4ec5c2f51b1325a181991ea99c");
 const PEER_ADDRESS: [u8; 32] =
     hex32("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+
+/// The seed of the relay's static ML-KEM key, by whose hash the client pins
+/// it.
+const RELAY_SEED: [u8; SEED_LEN] = [0x52; SEED_LEN];
 
 const CLIENT_SOURCE: &[u8] = &[10, 0, 0, 1, 0, 1];
 const RELAY_SOURCE: &[u8] = &[10, 0, 0, 9, 0, 9];
@@ -68,12 +73,14 @@ fn run() -> Option<()> {
     let relay_ep = RELAY_EP.init_with(|| const { Endpoint::EMPTY });
     relay_ep.start(relay_identity, &[]).ok()?;
     relay_ep.serve_relay_context().ok()?;
+    let relay_pq = static_key_hash(&RELAY_SEED)?;
+    relay_ep.set_pq_key(Some(relay_pq));
     let client = CLIENT_EP.init_with(|| const { Endpoint::EMPTY });
     client.start(client_identity, &[b"session"]).ok()?;
-    // The relay's static key is not checked here: the scenario's relay has
-    // none, and its session is upgraded with an ephemeral key alone.
+    // The relay pinned by its static key's hash: the client holds no copy of
+    // the key, so it asks the relay for it, and encapsulates to it.
     client
-        .pin_relay(relay_address, BoundPq::EphemeralUnauthenticated, now)
+        .pin_relay(relay_address, BoundPq::ExpectedHash(relay_pq), now)
         .ok()?;
     let peer = PEER_EP.init_with(|| const { Endpoint::EMPTY });
     peer.start(peer_identity, &[b"session"]).ok()?;
@@ -98,6 +105,7 @@ fn run() -> Option<()> {
         ],
         now,
     );
+    net.holds_static(RELAY, RELAY_SEED);
 
     // The wake: the client dials the peer, and the core opens the relay
     // session first and upgrades it; the first contact for the peer waits
@@ -111,6 +119,11 @@ fn run() -> Option<()> {
         || !net.seen.get(CLIENT)?.connected
         || !net.seen.get(PEER)?.connected
     {
+        return None;
+    }
+    // The relay proved the key the client pinned.
+    let (client, _, _) = net.at(CLIENT)?;
+    if client.peer_pq_hash(&relay_address.peer_id(), relay::CONTEXT) != Some(relay_pq) {
         return None;
     }
 

@@ -727,6 +727,10 @@ pub(crate) struct Start<W> {
     /// Whether the handshake opens the session: only an opening exchanges
     /// static keys.
     pub(crate) opens: bool,
+    /// Whether it is a renewal answered as an opening (`02 00 00`) of a
+    /// session that authenticated the peer by its static key: `pq` pins
+    /// that key, and the session's vouch stays as it was (`PROTOCOL.md §3`).
+    pub(crate) keeps: bool,
     pub(crate) pq: BoundPq,
     /// This node's static key's hash, if it has one.
     pub(crate) own_key: Option<[u8; 32]>,
@@ -745,6 +749,9 @@ pub(crate) struct Upgrade<W> {
     responder: bool,
     pub(crate) peer: PeerId,
     pub(crate) opens: bool,
+    /// A renewal answered as an opening, pinned to the static key the
+    /// session authenticated ([`Start::keeps`]).
+    keeps: bool,
     /// Whether this side authenticates the peer by its static key.
     authenticates: bool,
     expected: Option<[u8; 32]>,
@@ -845,6 +852,7 @@ impl<W: ReplayWindow> Upgrade<W> {
             responder: start.responder,
             peer: start.peer,
             opens: start.opens,
+            keeps: start.keeps,
             authenticates,
             expected,
             own_key: start.own_key,
@@ -896,6 +904,13 @@ impl<W: ReplayWindow> Upgrade<W> {
     /// The object waiting for the operation `op`, when it has one.
     pub(crate) fn kem_input(&self, op: Op) -> Option<&[u8]> {
         self.slot.input(op)
+    }
+
+    /// Whether it is a renewal answered as an opening, pinned to the static
+    /// key the session authenticated: the session's vouch stays as it was,
+    /// neither given nor taken (`PROTOCOL.md §3`, §5).
+    pub(crate) const fn keeps(&self) -> bool {
+        self.keeps
     }
 
     /// Whether it authenticates the peer against an expected hash: once

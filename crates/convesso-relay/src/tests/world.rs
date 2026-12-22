@@ -804,7 +804,8 @@ impl<P: Policy> World<P> {
                 Ev::Connected(peer) | Ev::Datagram { peer, .. } | Ev::Frame { peer, .. },
             ) = (opens, &event)
             {
-                stream.session_opened(*peer, context, &mut client.entropy);
+                let awaits = client.endpoint.awaits_vouch(peer, SESSION);
+                stream.session_opened(*peer, context, awaits, &mut client.entropy);
             }
             match &event {
                 Ev::Idle(peer) => stream.session_idle(*peer, context, &mut client.entropy),

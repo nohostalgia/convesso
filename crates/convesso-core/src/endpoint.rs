@@ -505,6 +505,11 @@ pub enum Event<'a> {
     /// reach it through the relay. Raised again after each new registration.
     RelayAvailable,
     /// A dial to reopen a session failed; the datagrams queued are discarded.
+    /// Raised at either end, with
+    /// [`UpgradeError::KeyMismatch`](crate::upgrade::UpgradeError::KeyMismatch),
+    /// when a renewal answered `02 00 00` came with another static key than
+    /// the one the session authenticated: the session is closed, its keys and
+    /// its queue gone (`PROTOCOL.md §3`).
     ReopenFailed {
         /// The peer.
         peer: PeerId,
@@ -1284,9 +1289,14 @@ impl<C: Config> Endpoint<C> {
         now: Instant,
         entropy: &mut impl Entropy,
     ) -> Output<'a, Hop> {
-        let (address, pq, started) = match self.dials.get(&key) {
-            Some(dial) => (Some(*dial.remote()), dial.pq(), dial.started()),
-            None => (None, None, now),
+        let (address, pq, started, renewal) = match self.dials.get(&key) {
+            Some(dial) => (
+                Some(*dial.remote()),
+                dial.pq(),
+                dial.started(),
+                dial.is_renewal(),
+            ),
+            None => (None, None, now, false),
         };
         let source = source.filter(|source| self.may_be_path(Some(*source)));
         self.remove_dial(key);
@@ -1307,6 +1317,9 @@ impl<C: Config> Endpoint<C> {
         if address.is_some() {
             session.address = address;
         }
+        // A renewal answered `02 00 00` of a session that authenticated the
+        // peer: its dial pinned that static key (`PROTOCOL.md §3`).
+        let keeps = renewal && established.opens() && session.peer_pq_hash.is_some();
         // The response authenticated the peer: where it came from is where
         // the session is heard from.
         if source.is_some() {
@@ -1317,6 +1330,7 @@ impl<C: Config> Endpoint<C> {
             responder: false,
             peer: key.0,
             opens: established.opens(),
+            keeps,
             pq,
             own_key: self.pq_key.into(),
             chaining_key: *established.chaining_key(),
@@ -1401,30 +1415,32 @@ impl<C: Config> Endpoint<C> {
 
     /// `key`'s upgrade failed, its close sent when it was owed: it is
     /// dropped, and the initiator's application told its dial failed
-    /// (`PROTOCOL.md §3`). The responder's application never heard of it.
+    /// (`PROTOCOL.md §3`). The responder's application never heard of it,
+    /// unless the upgrade was a renewal answered `02 00 00` that ended the
+    /// session the application knew.
     fn upgrade_failed(
         &mut self,
         key: Key,
         error: UpgradeError,
         responder: bool,
     ) -> Option<Event<'static>> {
+        let keeps =
+            matches!(self.upgrades.get(&key), Some(Maybe::Some(upgrade)) if upgrade.keeps());
         self.remove_upgrade(key);
-        if responder {
+        // A renewal answered as an opening found another static key than the
+        // session's: the peer the application checked is gone, and so is the
+        // session, at either end. Its keys end and nothing it queued leaves,
+        // now or in a later opening; the application is told why
+        // (`PROTOCOL.md §3`).
+        let changed = keeps && error == UpgradeError::KeyMismatch;
+        if changed {
+            self.end_keys(key);
+            self.remove_dial(key);
+        } else if responder {
             if error == UpgradeError::KeyMismatch {
                 self.last_opened = Maybe::Some((key, Last::KeyRefused));
             }
             return None;
-        }
-        // A renewal answered as an opening found another static key than the
-        // session's: the peer the application checked is gone, and so is the
-        // session (`PROTOCOL.md §3`).
-        if error == UpgradeError::KeyMismatch
-            && self
-                .sessions
-                .get(&key)
-                .is_some_and(|session| session.current.is_some())
-        {
-            self.end_keys(key);
         }
         if let Some(relay) = self.relay.as_mut()
             && relay.is(&key)
@@ -1496,24 +1512,18 @@ impl<C: Config> Endpoint<C> {
         };
         let (opens, responder) = (upgrade.opens, upgrade.is_responder());
         let (vouches, awaits_vouch) = (upgrade.vouches(), upgrade.awaits_vouch());
+        let keeps = upgrade.keeps();
         let queued = !self.queues.is_empty(&key);
         let session = self.sessions.get_mut(&key)?;
-        if opens {
-            // A new connection starts without a vouch. A renewal that became
-            // an opening keeps its vouch only with the same static key; a
-            // confirmed `ExpectedHash` vouches by itself, and
-            // `VerifyUpperLayer` waits for the application's
-            // (`PROTOCOL.md §5`).
-            let same_key =
-                session.connected && peer_pq_hash.is_some() && session.peer_pq_hash == peer_pq_hash;
-            if !same_key {
-                session.vouched_at = None;
-            }
-            if vouches {
-                session.vouched_at.get_or_insert(now);
-            }
-            session.vouch_by = (awaits_vouch && session.vouched_at.is_none())
-                .then(|| now.saturating_add(VOUCH_WITHIN));
+        // A new connection starts without a vouch: a confirmed
+        // `ExpectedHash` vouches by itself, and `VerifyUpperLayer` waits for
+        // the application's. A renewal answered `02 00 00`, which proved the
+        // static key the session authenticated (a different one fails the
+        // upgrade), leaves the vouch, its instant and its deadline as they
+        // were: forcing one gains a peer no longer stay (`PROTOCOL.md §5`).
+        if opens && !keeps {
+            session.vouched_at = vouches.then_some(now);
+            session.vouch_by = awaits_vouch.then(|| now.saturating_add(VOUCH_WITHIN));
         }
         session.accepted = responder;
         let local_index = pair.local_index;
@@ -1920,6 +1930,7 @@ impl<C: Config> Endpoint<C> {
         };
         let (peer, context) = (*pending.peer(), *pending.context());
         let opens = pending.opens();
+        let answered_as_new = pending.answered_as_new();
         let chaining_key = *pending.chaining_key();
         let handshake_hash = *pending.handshake_hash();
         let mut pair: KeyPair<C::ReplayWindow> = KeyPair::new(
@@ -1973,12 +1984,20 @@ impl<C: Config> Endpoint<C> {
             session.last_source = source.key();
         }
         session.upgrade_source = source.key();
+        // A renewal answered `02 00 00` of a session that authenticated the
+        // peer requires the same static key, whatever the policy: under
+        // `VerifyUpperLayer` nothing else keeps the peer the application
+        // checked (`PROTOCOL.md §3`).
+        let kept = session.peer_pq_hash.filter(|_| answered_as_new);
+        let keeps = kept.is_some();
+        let pq = kept.map_or(pq, crate::pq::BoundPq::ExpectedHash);
         let deadline = pair.created.saturating_add(crate::handshake::GIVE_UP_AFTER);
         let start = Start {
             classical: pair,
             responder: true,
             peer,
             opens,
+            keeps,
             pq,
             own_key,
             chaining_key,
@@ -2710,6 +2729,19 @@ impl<C: Config> Endpoint<C> {
             .ok()
             .and_then(|context| self.sessions.get(&(*peer, context)))
             .is_some_and(|session| session.vouched_at.is_some())
+    }
+
+    /// Whether the session with `peer` in `context` waits for the
+    /// application's vouch: opened under
+    /// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer)
+    /// and not vouched for yet. Until it is, a stream layer sends into it
+    /// nothing carried from an earlier session (`PROTOCOL.md §8`).
+    #[must_use]
+    pub fn awaits_vouch(&self, peer: &PeerId, context: &[u8]) -> bool {
+        Context::new(context)
+            .ok()
+            .and_then(|context| self.sessions.get(&(*peer, context)))
+            .is_some_and(|session| session.vouched_at.is_none() && session.vouch_by.is_some())
     }
 
     /// Does what is due at `now`: dial retries and failures, confirmations,

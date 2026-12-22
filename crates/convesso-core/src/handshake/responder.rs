@@ -167,6 +167,9 @@ pub struct Pending {
     accepted: u64,
     completed: Completed,
     opens: bool,
+    /// Whether it is a renewal answered `02 00 00`: it opens the session,
+    /// and keeps the static key the session authenticated (`PROTOCOL.md §3`).
+    answered_as_new: bool,
     /// Whether its first contact was fresh: a stale one never displaces a
     /// fresh one, and is the first to give way (`PROTOCOL.md §3`).
     fresh: bool,
@@ -186,6 +189,7 @@ impl crate::storage::Empty for Pending {
         accepted: 0,
         completed: Completed::EMPTY,
         opens: false,
+        answered_as_new: false,
         fresh: false,
         pq: Maybe::None,
     };
@@ -296,6 +300,13 @@ impl Pending {
     #[must_use]
     pub const fn opens(&self) -> bool {
         self.opens
+    }
+
+    /// Whether it is a renewal this responder answered `02 00 00`, having no
+    /// keys to renew: it opens the session, which keeps the peer's static key
+    /// (`PROTOCOL.md §3`).
+    pub(crate) const fn answered_as_new(&self) -> bool {
+        self.answered_as_new
     }
 
     #[cfg(test)]
@@ -743,6 +754,7 @@ impl<C: Config> Responder<C> {
                 accepted: self.accepted,
                 completed,
                 opens: !first.renewal || decision == WireDecision::AcceptAsNew,
+                answered_as_new: first.renewal && decision == WireDecision::AcceptAsNew,
                 fresh,
                 pq: pq.into(),
             };
@@ -1025,7 +1037,9 @@ impl<C: Config> Responder<C> {
     pub(crate) fn renewal_pending(&self, peer: &PeerId, context: &Context) -> bool {
         let mut found = false;
         self.pending.for_each(|_, pending| {
-            found |= pending.peer == *peer && pending.context == *context && !pending.opens;
+            found |= pending.peer == *peer
+                && pending.context == *context
+                && (!pending.opens || pending.answered_as_new);
         });
         found
     }

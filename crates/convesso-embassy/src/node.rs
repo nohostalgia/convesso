@@ -551,9 +551,11 @@ impl<'d, M: RawMutex, T: Tables> Inner<'d, M, T> {
                 context,
                 connected: true,
                 ..
-            } => self
-                .channels
-                .session_opened(peer, context, &mut self.entropy),
+            } => {
+                let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
+                self.channels
+                    .session_opened(peer, context, awaits, &mut self.entropy);
+            }
             Core::Idle { peer, context } => {
                 self.channels.session_idle(peer, context, &mut self.entropy);
             }
@@ -1674,9 +1676,15 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
     /// vouch for another binding than the live session's changes nothing.
     pub async fn vouch(&self, peer: PeerId, binding: ChannelBinding) -> bool {
         let mut inner = self.shared.inner.lock().await;
-        inner
+        let vouched = inner
             .endpoint
-            .vouch(&peer, self.name.as_bytes(), &binding, now())
+            .vouch(&peer, self.name.as_bytes(), &binding, now());
+        // What the channel held back for the vouch may leave.
+        #[cfg(feature = "stream")]
+        if vouched {
+            inner.channels.vouched(peer, self.name);
+        }
+        vouched
     }
 
     /// Sends a reliable message to the peer at `to` (feature `stream`): it
@@ -2125,9 +2133,10 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces, S: Key
                 ..
             }) => {
                 if connected {
+                    let awaits = inner.endpoint.awaits_vouch(&peer, context.as_bytes());
                     inner
                         .channels
-                        .session_opened(peer, context, &mut inner.entropy);
+                        .session_opened(peer, context, awaits, &mut inner.entropy);
                 }
                 inner
                     .channels

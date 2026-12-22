@@ -17,8 +17,10 @@ Encrypted connections between two devices that know each other's public key.
 The name is Italian for *convex*: a set where the straight line between any two points stays
 inside it.
 
-> **Status:** early. The protocol is version 1 and has not been audited yet; an external audit is
-> planned before 1.0. The crates are not published yet.
+> **Status:** early. The protocol is version 2: a Noise handshake upgraded with ML-KEM-768, so
+> that a session holds against an attacker who breaks X25519 where the application pins its peers'
+> keys. It has not been audited yet; an external audit is planned before 1.0. The crates are not
+> published yet.
 
 ## The crates
 
@@ -29,31 +31,48 @@ inside it.
 | `convesso-tokio` | the driver for servers, desktops and phones; the `convesso-relay` binary |
 | `convesso-embassy` | the driver for microcontrollers |
 | `convesso-relay` | the relay server's logic |
+| `convesso-mlkem-native` | ML-KEM-768, from `mlkem-native`, for both drivers |
 
 ## A first look
 
 ```rust
 use convesso_tokio::identity::load_or_create;
-use convesso_tokio::{Config, NodeEvent, RelayLocation};
+use convesso_tokio::{Access, BoundPq, Config, ContextEvent, ContextOptions, RelayLocation};
 
-// An identity is a key, kept in a file created on first use.
-let (identity, _created) = load_or_create("alice.key".as_ref())?;
+// An identity is a key, with a static ML-KEM key, kept in files created on first use.
+let (identity, pq, _created) = load_or_create("alice.key".as_ref())?;
 println!("my address: {:?}", identity.address());
+println!("my KEM key's hash: {:02x?}", pq.pq_key_hash()); // what peers pin
 
-let (node, mut events) = convesso_tokio::start(
+let (node, _node_events) = convesso_tokio::start(
     identity,
+    pq,
     Config {
-        context: b"chat".to_vec(),               // both sides use the same
-        relay: Some(RelayLocation { address: relay_address, host: "relay.example:7400".into() }),
+        relay: Some(RelayLocation {
+            address: relay_address,
+            pq: BoundPq::ExpectedHash(relay_pq_key_hash), // published with the relay
+            host: "relay.example:7400".into(),
+            tls: false,
+        }),
         ..Config::default()
     },
 )
 .await?;
 node.set_reachable(true).await?;                 // peers can reach us through the relay
 
-node.send(peer_address, b"hello".to_vec()).await?;
+// A context both sides use, here open to one peer, its KEM key checked against its hash.
+let (chat, mut events) = node
+    .context(
+        b"chat",
+        ContextOptions::new(Access::Bound {
+            peer: peer_address.peer_id(),
+            pq: BoundPq::ExpectedHash(peer_pq_key_hash),
+        }),
+    )
+    .await?;
+chat.send(peer_address, b"hello".to_vec()).await?;
 while let Some(event) = events.next().await {
-    if let NodeEvent::Datagram { data, relayed, .. } = event {
+    if let ContextEvent::Datagram { data, relayed, .. } = event {
         println!("{} ({})", String::from_utf8_lossy(&data), if relayed { "relayed" } else { "direct" });
     }
 }
@@ -62,7 +81,7 @@ while let Some(event) = events.next().await {
 The whole program is `crates/convesso-tokio/examples/chat.rs`:
 
 ```sh
-cargo run --example chat -- --key alice.key --relay <relay-address>@<host:port> --peer <bob-address>
+cargo run --example chat -- --key alice.key --relay <relay>.<relay-pq>@<host:port> --peer <bob>.<bob-pq>
 ```
 
 ## A relay
@@ -71,11 +90,11 @@ cargo run --example chat -- --key alice.key --relay <relay-address>@<host:port> 
 docker build -f docker/relay/Dockerfile -t convesso-relay .
 docker run -d --name convesso-relay -p 7400:7400/udp -p 7400:7400/tcp \
     -v convesso-relay-data:/data convesso-relay
-docker logs convesso-relay      # prints the relay's address, which clients are given
+docker logs convesso-relay      # prints the relay's address and its KEM key's hash, which clients are given
 ```
 
 A relay forwards sealed packets between keys: it cannot read them. Clients are given its public
-key, and accept no other relay in its place. Who may use it, every key (`open = true`) or the
+key and the hash of its static KEM key, and accept no other relay in its place. Who may use it, every key (`open = true`) or the
 keys of an `[allowlist]`, and its limits are set in `docker/relay/relay.toml`; a relay that says
 neither does not start.
 
@@ -92,7 +111,8 @@ sh scripts/ci-local.sh          # the whole CI in a container: needs Docker
 ```
 
 The CI also builds the reference firmware for both embedded targets, runs the test vectors on them
-under QEMU, checks flash and RAM against `footprint-budget.toml`, and runs every fuzz target.
+under QEMU, checks flash and RAM against `footprint-budget.toml` and each task's stack against
+`stack-budget.toml`, and runs every fuzz target.
 
 ## Security
 

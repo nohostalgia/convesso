@@ -551,7 +551,10 @@ pub enum ContextEvent {
         /// Whether the peer closed it.
         by_peer: bool,
     },
-    /// A dial failed; what it had queued is discarded.
+    /// A dial failed; what it had queued is discarded. Also raised, with the
+    /// upgrade's key mismatch, when a renewal answered as an opening came
+    /// with another static key than the session's: the session is closed
+    /// (`PROTOCOL.md §3`).
     ReopenFailed {
         /// The peer.
         peer: PeerId,
@@ -2585,6 +2588,11 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 let vouched = self
                     .endpoint
                     .vouch(&peer, context.as_bytes(), &binding, now);
+                // What the channel held back for the vouch may leave.
+                #[cfg(feature = "stream")]
+                if vouched {
+                    self.channels.vouched(peer, context);
+                }
                 let _ = reply.send(vouched);
             }
             Command::PeerPqHash(context, peer, reply) => {
@@ -3403,8 +3411,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 let now = self.now();
                 if connected {
                     self.learn_key(peer, context);
-                    self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                    self.channels.session_opened(
+                        peer,
+                        context,
+                        self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                        &mut self.entropy,
+                    );
                 }
                 self.channels.handle_frame(peer, context, kind, &data, now);
                 if connected {
@@ -3423,8 +3435,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 }
                 #[cfg(feature = "stream")]
                 if connected {
-                    self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                    self.channels.session_opened(
+                        peer,
+                        context,
+                        self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                        &mut self.entropy,
+                    );
                 }
                 if self.per_peer(&context) {
                     if connected {
@@ -3460,8 +3476,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                     // A session's end, or a new one: the channel's
                     // incarnations retire (`PROTOCOL.md §8`).
                     ContextEvent::Connected { peer } => {
-                        self.channels
-                            .session_opened(peer, context, &mut self.entropy);
+                        self.channels.session_opened(
+                            peer,
+                            context,
+                            self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                            &mut self.entropy,
+                        );
                     }
                     ContextEvent::Idle { peer } => {
                         self.channels.session_idle(peer, context, &mut self.entropy);

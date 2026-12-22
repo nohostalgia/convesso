@@ -193,6 +193,9 @@ pub async fn run(
                     let how = if relayed { "relayed" } else { "direct" };
                     output(format!("[{how}] {}", String::from_utf8_lossy(&data)));
                 }
+                Some(ContextEvent::ReopenFailed { error, .. }) => {
+                    output(format!("the session with the peer failed: {error}"));
+                }
                 Some(_) => {}
                 None => return Err("the node stopped".into()),
             },
