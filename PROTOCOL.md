@@ -551,7 +551,11 @@ Other values are reserved: such a packet is counted against replay, and its cont
   the 5 seconds below. The application is told of a connection, with the new binding; a vouch
   naming it is taken but changes nothing, so that a peer that forces `02 00 00` never lengthens
   its minimum stay, and a vouched session not vouched again is not closed for want of one. Any
-  other new session starts without a vouch. A session opened under
+  other new session starts without a vouch, an opening of the peer's that replaces a session with
+  live keys included, whatever its key. Until a session under `VerifyUpperLayer` is vouched for,
+  who sent what arrives on it is authenticated only classically, and under threat B may be an
+  impostor: the application uses it only for its own verification, and takes none of it as the
+  peer's data. A session opened under
   `VerifyUpperLayer` and not vouched for within 5 seconds of its upgrade is closed with code
   `0x0004`. One under `EphemeralUnauthenticated` and not vouched for is never closed so: it is the
   first to make room.
@@ -840,7 +844,8 @@ is ignored whole.
   sent and not acknowledged or a message begun, sends no data until the session is vouched for,
   only acknowledgements, and its sending timers stand still meanwhile. Without a vouch the
   session closes after 5 seconds, and the channel is reset with it. A channel that carries
-  nothing sends at once.
+  nothing sends at once. What a channel receives is delivered as it arrives, before the vouch as
+  after (§5).
 - **Silent at rest.** With everything acknowledged, the channel holds no timer and sends nothing.
 - **The channel does not delay datagrams.**
 

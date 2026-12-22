@@ -506,7 +506,7 @@ pub enum Event<'a> {
     RelayAvailable,
     /// A dial to reopen a session failed; the datagrams queued are discarded.
     /// Raised at either end, with
-    /// [`UpgradeError::KeyMismatch`](crate::upgrade::UpgradeError::KeyMismatch),
+    /// [`UpgradeError::KeyMismatch`],
     /// when a renewal answered `02 00 00` came with another static key than
     /// the one the session authenticated: the session is closed, its keys and
     /// its queue gone (`PROTOCOL.md §3`).
@@ -2736,6 +2736,12 @@ impl<C: Config> Endpoint<C> {
     /// [`BoundPq::VerifyUpperLayer`](crate::pq::BoundPq::VerifyUpperLayer)
     /// and not vouched for yet. Until it is, a stream layer sends into it
     /// nothing carried from an earlier session (`PROTOCOL.md §8`).
+    ///
+    /// Meanwhile, who sent what arrives on the session is authenticated
+    /// only classically, and under threat B may be an impostor: the
+    /// application uses it only for its own verification, and treats none
+    /// of it as the peer's data until it has vouched. Datagrams and stream
+    /// messages are delivered all the same.
     #[must_use]
     pub fn awaits_vouch(&self, peer: &PeerId, context: &[u8]) -> bool {
         Context::new(context)

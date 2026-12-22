@@ -74,7 +74,8 @@ use index::Indexed;
 /// Something the application should know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
-    /// A whole message, in order.
+    /// A whole message, in order. Delivered whether or not its session is
+    /// vouched for: see [`Channels`] on a session that awaits a vouch.
     Message {
         /// The peer.
         peer: PeerId,
@@ -147,6 +148,15 @@ impl convesso_core::storage::Empty for Limits {
 }
 
 /// Every channel of an endpoint.
+///
+/// On a session opened under `VerifyUpperLayer` and not yet vouched for
+/// (the core's `Endpoint::awaits_vouch`), the channels hold back what they
+/// send from an earlier session until [`Channels::vouched`], but deliver
+/// what they receive as it arrives: they do not hold received messages for
+/// the vouch. Who sent a message received before the vouch is authenticated
+/// only classically, and under threat B may be an impostor; the application
+/// uses it only for its own verification, and treats none of it as the
+/// peer's data until it has vouched (`PROTOCOL.md §5`, §8).
 pub struct Channels<C: StreamConfig> {
     /// The channels, with the index of what is due among them.
     table: Indexed<C>,

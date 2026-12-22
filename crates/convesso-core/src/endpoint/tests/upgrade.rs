@@ -1850,6 +1850,58 @@ fn a_renewal_answered_as_an_opening_with_the_same_key_keeps_the_vouch_as_it_was(
     );
 }
 
+/// Scenario: an opening of the peer's against live keys starts without a
+/// vouch, whatever its key. A verifies B in the upper layer and vouched;
+/// B restarts with the same ML-KEM key and opens the session afresh while
+/// A's keys are live. A is told of a connection under a new binding, the
+/// session is not vouched for, and the application must vouch again.
+#[test]
+fn an_opening_against_live_keys_starts_without_a_vouch() {
+    let mut pair = verified(true);
+    let (_, b) = pair.ids();
+    assert!(vouched_at(&pair.a, b).is_some());
+    pair.a.vouches = false;
+    let binding = pair.binding(b"session");
+    restart_b(&mut pair, b_seed());
+    pair.now = 110_000;
+    let address = *pair.a.endpoint.identity().unwrap().address();
+    let mut out = [0u8; 2048];
+    let now = pair.t();
+    let output = pair
+        .b
+        .endpoint
+        .send(
+            Target::Address(&address),
+            b"session",
+            b"from b",
+            PATH,
+            now,
+            &mut pair.b.policy,
+            &mut pair.b.entropy,
+            &mut out,
+        )
+        .unwrap();
+    let Output::Transmit { len, .. } = output else {
+        panic!("B dials");
+    };
+    let first = out[..len].to_vec();
+    assert_eq!(
+        first_contact(&first),
+        Some(crate::handshake::messages::TYPE_INITIATION)
+    );
+    pair.run(VecDeque::from([(false, first)]), &mut clean);
+    assert_ne!(pair.binding(b"session"), binding, "a new session");
+    assert!(pair.a.datagrams().contains(&b"from b".to_vec()));
+    let session = pair.a.endpoint.sessions.get(&(b, ctx())).unwrap();
+    assert_eq!(
+        session.peer_pq_hash,
+        Some(pair.b.kem.key_hash()),
+        "the same key"
+    );
+    assert_eq!(vouched_at(&pair.a, b), None);
+    assert!(pair.a.endpoint.awaits_vouch(&b, b"session"));
+}
+
 /// Scenario: a renewal answered `02 00 00` with another static key closes
 /// the session and its queue. A verifies B in the upper layer, its cache
 /// cold; B is replaced by a party holding B's X25519 key and another ML-KEM

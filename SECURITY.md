@@ -31,7 +31,9 @@ and credit in the advisory if you want it.
   - `VerifyUpperLayer`: the same, once the application has checked the hash the session reports
     and vouched for it. Until then the data is secret from the network, but the peer may be
     whoever holds the key reported: an application sends nothing it must keep from an impostor
-    before it checks. A session not vouched for within 5 seconds is closed. A renewal answered as
+    before it checks, and takes nothing it receives before then as the peer's data, only as
+    material for its check. Datagrams and stream messages are delivered before the vouch as
+    after. A session not vouched for within 5 seconds is closed. A renewal answered as
     an opening (`02 00 00`), which an attacker who breaks X25519 can force, must prove the static
     key the session authenticated: another key closes the session at once, at either end, before
     any of its data leaves under the new keys, and its queued datagrams are discarded rather than

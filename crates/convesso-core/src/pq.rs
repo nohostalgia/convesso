@@ -43,8 +43,18 @@ pub enum BoundPq {
     /// differs.
     ExpectedHash([u8; 32]),
     /// The side encapsulates to the peer's static key, whatever it is, and
-    /// exposes its hash on the session. The application checks it before
-    /// acting on any data from that session: the check is the caller's.
+    /// exposes its hash on the session. The application checks it, then
+    /// vouches for the session
+    /// ([`Endpoint::vouch`](crate::endpoint::Endpoint::vouch)): the check is
+    /// the caller's.
+    ///
+    /// Until the vouch, who sent what arrives on the session is
+    /// authenticated only classically: the peer proved its X25519 key, and a
+    /// KEM key nobody has checked yet. Against an attacker who breaks
+    /// X25519 (threat B) it may be an impostor. The application uses what
+    /// arrives before its vouch only for its own verification, and treats
+    /// none of it as the peer's data until it has vouched. The core, and
+    /// the stream layer, deliver it all the same.
     VerifyUpperLayer,
     /// The explicit opt-out: the ephemeral exchange alone. The session holds
     /// against a passive attacker, not against an active one who breaks

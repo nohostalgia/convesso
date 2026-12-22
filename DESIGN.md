@@ -119,7 +119,9 @@ The crates are layered so that a microcontroller links only what it needs:
 - **Every binding says how it authenticates.** A context bound to one peer, an acceptance, a
   context open to everyone, a context that only dials and the pinned relay each name a `BoundPq`:
   `ExpectedHash` (the peer's KEM key must have this hash), `VerifyUpperLayer` (the hash is handed
-  to the application, which vouches for the session once it has checked it) or
+  to the application, which vouches for the session once it has checked it; until then, who sent
+  what arrives is authenticated only classically, and under threat B may be an impostor, so the
+  application uses it only for its own check and takes none of it as the peer's data) or
   `EphemeralUnauthenticated` (without a secret pre-shared key, secrecy against recording, and
   nobody authenticated against an attacker who computes X25519; while X25519 holds, the Noise
   handshake still authenticates the peer by its static X25519 key). None is a default, and none
@@ -427,7 +429,9 @@ a device that does not need it does not carry it.
 - **What a channel carries waits for a vouch.** A new session under `VerifyUpperLayer` may have
   another peer behind it than the old one. A channel that still carries data from the old
   session sends none of it into the new one until the application vouches for it; the driver
-  tells the channel both, as it tells it of every connection.
+  tells the channel both, as it tells it of every connection. What a channel receives is not
+  held: messages arrive before the vouch as after, and the application, as for datagrams, uses
+  those that came before only for its own check.
 
 ## 9. How it is checked
 
