@@ -3,7 +3,8 @@
 //!
 //! Each run opens a real relay session first: the client wakes the relay with
 //! a forward, the relay (a core endpoint serving the relay context) answers,
-//! and the client confirms. Then the relay seals the fuzzed bytes as a datagram
+//! and the two upgrade the session, each proving its static key, the client
+//! pinning the relay's. Then the relay seals the fuzzed bytes as a datagram
 //! of that session, which is how a relay frame reaches a client; half the time
 //! the bytes start with the deliver header, so that the fuzzer reaches the
 //! packet a deliver carries.
@@ -14,9 +15,11 @@ use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Event, Output, Poll, Target, To};
 use convesso_core::handshake::{Admission, Decision, Entropy};
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::{self, Link};
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
 use libfuzzer_sys::fuzz_target;
 
 const RELAY_SCALAR: [u8; 32] =
@@ -28,6 +31,9 @@ const CLIENT_SCALAR: [u8; 32] =
 const CLIENT_ADDRESS: [u8; 32] =
     hex32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
 const CLIENT_SOURCE: [u8; 6] = [10, 0, 0, 1, 0, 1];
+/// The seeds of the static KEM keys.
+const RELAY_KEM: [u8; 64] = [0x52; 64];
+const CLIENT_KEM: [u8; 64] = [0x43; 64];
 
 const fn hex32(text: &str) -> [u8; 32] {
     let bytes = text.as_bytes();
@@ -63,7 +69,13 @@ impl Entropy for Counter {
 struct Accept;
 impl Admission for Accept {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: BoundPq::VerifyUpperLayer,
+        }
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::VerifyUpperLayer
     }
 }
 
@@ -72,17 +84,22 @@ fn identity(scalar: [u8; 32], address: [u8; 32]) -> Identity {
 }
 
 /// Drains `endpoint`, returning the packets it sends.
-fn drain(endpoint: &mut Endpoint<Mcu>, now: Instant, entropy: &mut Counter) -> Vec<Vec<u8>> {
+fn drain(
+    endpoint: &mut Endpoint<Mcu>,
+    kem: &mut ToyKem,
+    now: Instant,
+    entropy: &mut Counter,
+) -> Vec<Vec<u8>> {
     let mut sent = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match endpoint.poll(now, &mut Accept, entropy, &mut out) {
+        match kem.poll(endpoint, now, &mut Accept, entropy, &mut out) {
             Poll::Transmit { to, len } if !matches!(to, To::RelayKeepAlive) => {
                 sent.push(out[..len].to_vec());
             }
             Poll::Transmit { .. } | Poll::Event(_) | Poll::OpenRelayLink | Poll::CloseRelayLink => {
             }
-            Poll::Wait(_) | Poll::Idle => break,
+            Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
         }
     }
     sent
@@ -94,9 +111,19 @@ fuzz_target!(|data: &[u8]| {
     let mut relay: Endpoint<Mcu> =
         Endpoint::new(identity(RELAY_SCALAR, RELAY_ADDRESS), &[]).expect("context");
     relay.serve_relay_context().expect("served");
+    let mut relay_kem = ToyKem::new(RELAY_KEM);
+    relay.set_pq_key(Some(relay_kem.key_hash()));
     let mut client: Endpoint<Mcu> =
         Endpoint::new(identity(CLIENT_SCALAR, CLIENT_ADDRESS), &[b"session"]).expect("context");
-    client.pin_relay(relay_address, now).expect("pinned");
+    let mut client_kem = ToyKem::new(CLIENT_KEM);
+    client.set_pq_key(Some(client_kem.key_hash()));
+    client
+        .pin_relay(
+            relay_address,
+            BoundPq::ExpectedHash(relay_kem.key_hash()),
+            now,
+        )
+        .expect("pinned");
     let (mut re, mut ce) = (Counter(1), Counter(2));
 
     // The wake: a forward of a dummy packet to some peer.
@@ -112,31 +139,47 @@ fuzz_target!(|data: &[u8]| {
     ) else {
         return;
     };
-    let mut wake = out[..len].to_vec();
     let client_peer = client.identity().unwrap().peer_id();
-    let _ = relay.handle_packet(
-        &mut wake,
-        Source::Direct(&CLIENT_SOURCE),
-        now,
-        &mut Accept,
-        &mut re,
-        &mut out,
+    // The handshake and the upgrade, until neither side has more to send:
+    // each side polled after each packet, its KEM answered, as a driver does
+    // (an upgrade's slot holds one object at a time).
+    let mut to_relay = vec![out[..len].to_vec()];
+    for _ in 0..8 {
+        let mut to_client = Vec::new();
+        for mut packet in to_relay.drain(..) {
+            if let Output::Transmit { len, .. } = relay.handle_packet(
+                &mut packet,
+                Source::Direct(&CLIENT_SOURCE),
+                now,
+                &mut Accept,
+                &mut re,
+                &mut out,
+            ) {
+                to_client.push(out[..len].to_vec());
+            }
+            to_client.extend(drain(&mut relay, &mut relay_kem, now, &mut re));
+        }
+        for mut packet in to_client {
+            if let Output::Transmit { len, .. } = client.handle_relay_packet(
+                &mut packet,
+                Link::Udp,
+                now,
+                &mut Accept,
+                &mut ce,
+                &mut out,
+            ) {
+                to_relay.push(out[..len].to_vec());
+            }
+            to_relay.extend(drain(&mut client, &mut client_kem, now, &mut ce));
+        }
+        if to_relay.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        relay.is_live(&client_peer, relay::CONTEXT, now),
+        "the relay session upgraded"
     );
-    for mut packet in drain(&mut relay, now, &mut re) {
-        let _ =
-            client.handle_relay_packet(&mut packet, Link::Udp, now, &mut Accept, &mut ce, &mut out);
-    }
-    for mut packet in drain(&mut client, now, &mut ce) {
-        let _ = relay.handle_packet(
-            &mut packet,
-            Source::Direct(&CLIENT_SOURCE),
-            now,
-            &mut Accept,
-            &mut re,
-            &mut out,
-        );
-    }
-    let _ = drain(&mut relay, now, &mut re);
 
     // The fuzzed frame, sealed by the relay in the client's session.
     let Some((&mode, rest)) = data.split_first() else {
@@ -168,10 +211,10 @@ fuzz_target!(|data: &[u8]| {
         {
             assert_ne!(peer, relay_address.peer_id());
         }
-        let _ = drain(&mut client, now, &mut ce);
+        let _ = drain(&mut client, &mut client_kem, now, &mut ce);
     }
     // And the bytes as they are, on either link.
     let mut raw = rest.to_vec();
     let _ = client.handle_relay_packet(&mut raw, link, now, &mut Accept, &mut ce, &mut out);
-    let _ = drain(&mut client, now, &mut ce);
+    let _ = drain(&mut client, &mut client_kem, now, &mut ce);
 });

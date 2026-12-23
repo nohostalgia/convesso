@@ -1,4 +1,4 @@
-"""Generates dos-v1.json: the vectors of convesso's denial-of-service protection (PROTOCOL.md §4).
+"""Generates dos-v2.json: the vectors of convesso's denial-of-service protection (PROTOCOL.md §4).
 
     python crates/convesso-core/vectors/generate_dos.py
 
@@ -18,7 +18,7 @@ import struct
 import sys
 
 HERE = pathlib.Path(__file__).parent
-OUT = HERE / "dos-v1.json"
+OUT = HERE / "dos-v2.json"
 GENERATED = HERE.parent.parent / "convesso-vectors" / "src" / "generated.rs"
 COOKIE_LABEL = b"convesso-cookie"
 
@@ -149,7 +149,7 @@ def mac2(cookie_value, prefix):
 def cookie_reply(address, initiator_index, nonce, cookie_value, mac1):
     key = hashlib.blake2s(COOKIE_LABEL + address).digest()
     ciphertext, tag = xchacha20_poly1305_seal(key, nonce, cookie_value, mac1)
-    return bytes([0x01, 0x03]) + struct.pack("<Q", initiator_index) + nonce + ciphertext + tag
+    return bytes([0x02, 0x03]) + struct.pack("<Q", initiator_index) + nonce + ciphertext + tag
 
 
 def main():

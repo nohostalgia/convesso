@@ -1,9 +1,11 @@
 //! Parsing and opening a transport packet on arbitrary input never panics, and
-//! whatever is sealed opens back to the same inner type and data.
+//! whatever is sealed opens back to the same inner type and data. An upgrade
+//! object or state opened is decoded as the endpoint decodes it.
 
 #![no_main]
 
-use convesso_core::transport::{self, OVERHEAD};
+use convesso_core::transport::{self, OVERHEAD, inner};
+use convesso_core::upgrade::{self, State};
 use libfuzzer_sys::fuzz_target;
 
 const KEY: [u8; 32] = [0x42; 32];
@@ -22,5 +24,14 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(opened.inner_type, inner_type);
         assert_eq!(opened.data, body);
         assert_eq!(opened.header.counter, counter);
+        match opened.inner_type {
+            inner::UPGRADE_OBJECT => {
+                let _ = upgrade::decode_object(opened.data);
+            }
+            inner::UPGRADE_STATE => {
+                let _ = State::decode(opened.data);
+            }
+            _ => {}
+        }
     }
 });

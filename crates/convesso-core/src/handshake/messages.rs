@@ -1,43 +1,38 @@
-//! Version 1's handshake messages, byte for byte (`PROTOCOL.md §3`).
+//! Version 2's handshake messages, byte for byte (`PROTOCOL.md §3`).
 //!
 //! ```text
-//! first contact, 154 bytes:
-//!   0x01 | 0x01 | initiator index (8, LE) | e (32) | s, encrypted (48)
+//! first contact, 154 bytes (0x01 an opening, 0x06 a renewal):
+//!   0x02 | 0x01 | initiator index (8, LE) | e (32) | s, encrypted (48)
 //!        | freshness, encrypted (16 + 16) | mac1 (16) | mac2 (16)
 //! response, 69 bytes:
-//!   0x01 | 0x02 | responder index (8, LE) | initiator index (8, LE) | e (32)
+//!   0x02 | 0x02 | responder index (8, LE) | initiator index (8, LE) | e (32)
 //!        | decision, encrypted (3 + 16)
-//! decision: 00 00 00 accept | 00 01 00 accept, payload not taken
-//!         | 02 00 00 accept as new | 01 code-lo code-hi refuse
-//! first contact with a payload, 154 + n bytes, 1 <= n <= 1200:
-//!   0x01 | 0x05 | initiator index (8, LE) | e (32) | s, encrypted (48)
-//!        | freshness and payload, encrypted (16 + n + 16) | mac1 (16) | mac2 (16)
+//! decision: 00 00 00 accept | 02 00 00 accept as new | 01 code-lo code-hi refuse
+//!           | 03 ms-lo ms-hi busy, try again after ms
 //! ```
+//!
+//! A first contact never carries a payload: type `0x05` and the decision
+//! `00 01 00` of version 1 do not exist.
 //!
 //! Decoders check lengths and header bytes only; authentication is the Noise
 //! layer's. None panics or allocates on any input.
 
-use super::{FIRST_CONTACT_LEN, INDEX_LEN, Index, MAX_PAYLOAD, RESPONSE_LEN, RefusalCode};
+use super::{FIRST_CONTACT_LEN, INDEX_LEN, Index, RESPONSE_LEN, RefusalCode};
 use crate::wire::{MAC_LEN, Mac1Key};
 
 /// Byte 1 of a first contact.
 pub const TYPE_INITIATION: u8 = 0x01;
 /// Byte 1 of a response.
 pub const TYPE_RESPONSE: u8 = 0x02;
-/// Byte 1 of a first contact with a payload.
-pub const TYPE_INITIATION_PAYLOAD: u8 = 0x05;
 /// Byte 1 of a first contact that renews keys the initiator still holds: the
-/// 154 bytes of [`TYPE_INITIATION`], with no payload.
+/// 154 bytes of [`TYPE_INITIATION`].
 pub const TYPE_RENEWAL: u8 = 0x06;
 
-/// Whether byte 1 of a version 1 packet names a first contact: an opening,
-/// one with a payload, or a renewal.
+/// Whether byte 1 of a version 2 packet names a first contact: an opening or
+/// a renewal.
 #[must_use]
 pub const fn is_first_contact_type(kind: u8) -> bool {
-    matches!(
-        kind,
-        TYPE_INITIATION | TYPE_INITIATION_PAYLOAD | TYPE_RENEWAL
-    )
+    matches!(kind, TYPE_INITIATION | TYPE_RENEWAL)
 }
 
 /// The Noise part of a first contact: `e`, `s` encrypted, and its freshness
@@ -48,14 +43,14 @@ pub const RESPONSE_NOISE_LEN: usize = 32 + DECISION_LEN + 16;
 /// The plaintext decision.
 pub const DECISION_LEN: usize = 3;
 
-const VERSION: u8 = 0x01;
+use crate::wire::VERSION_BYTE as VERSION;
 const INITIATION_NOISE_AT: usize = 2 + INDEX_LEN;
 const RESPONSE_NOISE_AT: usize = 2 + 2 * INDEX_LEN;
 
-/// Why bytes are not a version 1 handshake message.
+/// Why bytes are not a version 2 handshake message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageError {
-    /// Byte 0 is not `0x01`.
+    /// Byte 0 is not `0x02`.
     WrongVersion,
     /// Byte 1 is not the expected message type.
     WrongType,
@@ -73,7 +68,7 @@ pub enum MessageError {
 pub enum DecisionError {
     /// Not 3 bytes.
     WrongLength,
-    /// The status byte is none of `0x00`, `0x01` and `0x02`.
+    /// The status byte is none of `0x00`, `0x01`, `0x02` and `0x03`.
     UnknownStatus,
     /// Acceptance, or acceptance as a new session, with a non-zero code.
     AcceptWithCode,
@@ -86,15 +81,15 @@ pub enum DecisionError {
 pub enum WireDecision {
     /// `00 00 00`.
     Accept,
-    /// `00 01 00`: accepted, the first contact's payload not taken, since
-    /// the first contact was stale (`PROTOCOL.md §3`). Answers only a first
-    /// contact with a payload.
-    AcceptNotTaken,
     /// `02 00 00`: a renewal accepted as a new session, since the responder
     /// holds no live keys to renew.
     AcceptAsNew,
     /// `01` and the code, little-endian.
     Refuse(RefusalCode),
+    /// `03` and a wait in milliseconds, little-endian: no room for a session
+    /// now, and the responder expects some after that wait
+    /// (`PROTOCOL.md §5`).
+    Busy(u16),
 }
 
 /// A first contact, its header checked.
@@ -107,24 +102,6 @@ pub struct FirstContact<'a> {
     pub initiator_index: Index,
     /// `e`, `s` encrypted and the freshness encrypted.
     pub noise: &'a [u8; INITIATION_NOISE_LEN],
-}
-
-/// A first contact with a payload, its header and length checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PayloadFirstContact<'a> {
-    /// The initiator's index.
-    pub initiator_index: Index,
-    /// `e`, `s` encrypted and the payload encrypted: `INITIATION_NOISE_LEN + n`
-    /// bytes, for a payload of `n`.
-    pub noise: &'a [u8],
-}
-
-impl PayloadFirstContact<'_> {
-    /// The payload's plaintext length.
-    #[must_use]
-    pub const fn payload_len(&self) -> usize {
-        self.noise.len() - INITIATION_NOISE_LEN
-    }
 }
 
 /// A response, its header checked.
@@ -167,7 +144,7 @@ pub(crate) fn index_at(packet: &[u8], at: usize) -> Option<Index> {
 ///
 /// # Errors
 ///
-/// A [`MessageError`] when it is not exactly a version 1 first contact.
+/// A [`MessageError`] when it is not exactly a version 2 first contact.
 pub fn parse_first_contact(packet: &[u8]) -> Result<FirstContact<'_>, MessageError> {
     let renewal = packet.get(1) == Some(&TYPE_RENEWAL);
     check(
@@ -193,43 +170,11 @@ pub fn parse_first_contact(packet: &[u8]) -> Result<FirstContact<'_>, MessageErr
     })
 }
 
-/// Reads the header of a first contact with a payload, checking its length,
-/// `155 ..= 1354` bytes, before anything else.
-///
-/// # Errors
-///
-/// A [`MessageError`] when it is not a version 1 first contact with a payload
-/// of 1 to [`MAX_PAYLOAD`] bytes; `expected` then names the nearest valid length.
-pub fn parse_payload_first_contact(packet: &[u8]) -> Result<PayloadFirstContact<'_>, MessageError> {
-    match packet {
-        [VERSION, TYPE_INITIATION_PAYLOAD, ..] => {}
-        [VERSION, ..] => return Err(MessageError::WrongType),
-        _ => return Err(MessageError::WrongVersion),
-    }
-    let shortest = FIRST_CONTACT_LEN + 1;
-    let longest = FIRST_CONTACT_LEN + MAX_PAYLOAD;
-    if packet.len() < shortest || packet.len() > longest {
-        return Err(MessageError::WrongLength {
-            expected: packet.len().clamp(shortest, longest),
-            actual: packet.len(),
-        });
-    }
-    let length = MessageError::WrongLength {
-        expected: shortest,
-        actual: packet.len(),
-    };
-    let noise_end = packet.len() - 2 * MAC_LEN;
-    Ok(PayloadFirstContact {
-        initiator_index: index_at(packet, 2).ok_or(length)?,
-        noise: packet.get(INITIATION_NOISE_AT..noise_end).ok_or(length)?,
-    })
-}
-
 /// Reads a response's header.
 ///
 /// # Errors
 ///
-/// A [`MessageError`] when it is not exactly a version 1 response.
+/// A [`MessageError`] when it is not exactly a version 2 response.
 pub fn parse_response(packet: &[u8]) -> Result<Response<'_>, MessageError> {
     check(packet, TYPE_RESPONSE, RESPONSE_LEN)?;
     let length = MessageError::WrongLength {
@@ -250,16 +195,17 @@ pub fn parse_response(packet: &[u8]) -> Result<Response<'_>, MessageError> {
 ///
 /// # Errors
 ///
-/// A [`DecisionError`] for anything but `00 00 00` and `01` with a non-zero code.
+/// A [`DecisionError`] for anything but `00 00 00`, `02 00 00`, `01` with a
+/// non-zero code, and `03` with any wait.
 pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> {
     match plaintext {
         [0x00, 0x00, 0x00] => Ok(WireDecision::Accept),
-        [0x00, 0x01, 0x00] => Ok(WireDecision::AcceptNotTaken),
         [0x02, 0x00, 0x00] => Ok(WireDecision::AcceptAsNew),
         [0x00 | 0x02, _, _] => Err(DecisionError::AcceptWithCode),
         [0x01, lo, hi] => RefusalCode::from_wire(u16::from_le_bytes([*lo, *hi]))
             .map(WireDecision::Refuse)
             .ok_or(DecisionError::RefuseWithoutCode),
+        [0x03, lo, hi] => Ok(WireDecision::Busy(u16::from_le_bytes([*lo, *hi]))),
         [_, _, _] => Err(DecisionError::UnknownStatus),
         _ => Err(DecisionError::WrongLength),
     }
@@ -270,40 +216,36 @@ pub fn decode_decision(plaintext: &[u8]) -> Result<WireDecision, DecisionError> 
 pub fn encode_decision(decision: WireDecision) -> [u8; DECISION_LEN] {
     match decision {
         WireDecision::Accept => [0x00, 0x00, 0x00],
-        WireDecision::AcceptNotTaken => [0x00, 0x01, 0x00],
         WireDecision::AcceptAsNew => [0x02, 0x00, 0x00],
         WireDecision::Refuse(code) => {
             let [lo, hi] = code.get().to_le_bytes();
             [0x01, lo, hi]
+        }
+        WireDecision::Busy(wait) => {
+            let [lo, hi] = wait.to_le_bytes();
+            [0x03, lo, hi]
         }
     }
 }
 
 /// Writes into `out` a first contact: header, Noise part, `mac1` under the
 /// responder's key, and `mac2` under `cookie` when the initiator holds one,
-/// zeros otherwise. The Noise part is
-/// `INITIATION_NOISE_LEN + n` bytes: type `0x01` for `n = 0`, type `0x05` for
-/// a payload, and type `0x06` for a `renewal`, which carries none. Returns its
-/// length, or `None` when `out` is too small, the payload longer than
-/// [`MAX_PAYLOAD`], or a renewal given one.
+/// zeros otherwise. Type `0x01` for an opening, `0x06` for a `renewal`.
+/// Returns its length, or `None` when `out` is too small.
 pub(crate) fn write_first_contact_into(
     out: &mut [u8],
     initiator_index: Index,
-    noise: &[u8],
+    noise: &[u8; INITIATION_NOISE_LEN],
     renewal: bool,
     key: &Mac1Key,
     cookie: Option<&crate::dos::Cookie>,
 ) -> Option<usize> {
-    let payload = noise.len().checked_sub(INITIATION_NOISE_LEN)?;
-    if payload > MAX_PAYLOAD || (renewal && payload > 0) {
-        return None;
-    }
-    let len = FIRST_CONTACT_LEN + payload;
+    let len = FIRST_CONTACT_LEN;
     let packet = out.get_mut(..len)?;
-    let kind = match (renewal, payload) {
-        (true, _) => TYPE_RENEWAL,
-        (false, 0) => TYPE_INITIATION,
-        (false, _) => TYPE_INITIATION_PAYLOAD,
+    let kind = if renewal {
+        TYPE_RENEWAL
+    } else {
+        TYPE_INITIATION
     };
     let mut head = [0u8; INITIATION_NOISE_AT];
     head[0] = VERSION;
@@ -311,7 +253,7 @@ pub(crate) fn write_first_contact_into(
     head[2..].copy_from_slice(&initiator_index.to_le_bytes());
     let (header, rest) = packet.split_at_mut(INITIATION_NOISE_AT);
     header.copy_from_slice(&head);
-    rest.get_mut(..noise.len())?.copy_from_slice(noise);
+    rest.get_mut(..INITIATION_NOISE_LEN)?.copy_from_slice(noise);
     let (covered, macs) = packet.split_at_mut(len - 2 * MAC_LEN);
     let mac1 = key.compute(covered);
     let (mac1_field, mac2_field) = macs.split_at_mut(MAC_LEN);

@@ -255,6 +255,7 @@ fn return_after_restart(
     let restart = world.now;
     let relay = Relay::new(
         identity(0),
+        super::world::relay_pq_key(&identity(0)),
         Open,
         TestEntropy(7),
         Config::default(),

@@ -14,10 +14,10 @@ use std::time::Duration;
 use convesso_core::endpoint::RelayError;
 use convesso_core::handshake::{DialError, RefusalCode};
 use convesso_core::identity::Identity;
-use convesso_tokio::relay_config::{hex, parse, start};
+use convesso_tokio::relay_config::{hex, hex_bytes, parse, start};
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node, NodeEvent,
-    RelayLocation,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node,
+    NodeEvent, PqKey, RelayLocation,
 };
 use tokio::time::timeout;
 
@@ -25,7 +25,17 @@ fn scratch(name: &str) -> std::path::PathBuf {
     let path =
         std::env::temp_dir().join(format!("convesso-relay-{}-{name}.key", std::process::id()));
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(convesso_tokio::identity::pq_key_path(&path));
     path
+}
+
+/// Removes a relay's identity and the files beside it.
+fn remove(identity: &std::path::Path) {
+    std::fs::remove_file(identity).unwrap();
+    std::fs::remove_file(convesso_tokio::identity::pq_key_path(identity)).unwrap();
+    let mut tofu = identity.as_os_str().to_owned();
+    tofu.push(".tofu");
+    let _ = std::fs::remove_file(tofu);
 }
 
 fn toml_path(path: &std::path::Path) -> String {
@@ -35,6 +45,7 @@ fn toml_path(path: &std::path::Path) -> String {
 async fn node(seed: u8, relay: &RelayLocation) -> (Node, Events, Context, ContextEvents) {
     let (node, events) = convesso_tokio::start(
         Identity::from_ed25519_seed(&[seed; 32]).unwrap(),
+        PqKey::from_seed(&[seed; 64]).unwrap(),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: Some(relay.clone()),
@@ -44,7 +55,12 @@ async fn node(seed: u8, relay: &RelayLocation) -> (Node, Events, Context, Contex
     .await
     .unwrap();
     let (app, app_events) = node
-        .context(b"app", ContextOptions::default())
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
         .await
         .unwrap();
     (node, events, app, app_events)
@@ -69,11 +85,14 @@ async fn relay_from(extra: &str, name: &str) -> (RelayLocation, std::path::PathB
         );
         let config = parse(&text).unwrap();
         if let Ok(started) = start(&config).await {
-            let location = RelayLocation {
-                address: started.address,
-                host: format!("127.0.0.1:{port}"),
-                tls: false,
-            };
+            // As the operator gives it: the two hashes the binary prints.
+            let location: RelayLocation = format!(
+                "{}.{}@127.0.0.1:{port}",
+                hex(&started.address),
+                hex_bytes(&started.pq_key_hash)
+            )
+            .parse()
+            .unwrap();
             tokio::spawn(started.serve());
             return (location, identity);
         }
@@ -94,17 +113,24 @@ async fn a_first_start_creates_the_identity() {
     assert!(first.created);
     assert_eq!(hex(&first.address).len(), 64);
     let address = first.address;
+    let pq_key_hash = first.pq_key_hash;
+    let pq_key = convesso_tokio::identity::pq_key_path(&identity);
+    assert!(pq_key.exists());
     drop(first);
     let second = start(&config).await.unwrap();
     assert!(!second.created);
     assert_eq!(second.address, address);
+    // The same static ML-KEM key, which the clients pin.
+    assert_eq!(second.pq_key_hash, pq_key_hash);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        for file in [&identity, &pq_key] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
-    std::fs::remove_file(&identity).unwrap();
+    remove(&identity);
 }
 
 /// Scenario: a bad configuration names its fault.
@@ -150,11 +176,12 @@ fn every_limit_is_configurable() {
          link_silence_seconds = 300\nnot_connected_every_ms = 250\nseekers_per_recipient = 7\n\
          asked_per_sender = 8\nasked_total = 9000\nlinks_per_v6_prefix = 10\n\
          unbound_per_prefix = 11\nmax_unbound_links = 12\nmax_links = 13\n\
-         bind_within_seconds = 30\nnew_links_per_prefix = 14\n"
+         bind_within_seconds = 30\nnew_links_per_prefix = 14\ntofu_probation = 15\n\
+         tofu_stable = 16\ntofu_new_per_prefix_hour = 17\nclient_keys = 18\n"
     ))
-    .unwrap()
-    .relay_config()
     .unwrap();
+    assert_eq!(config.client_keys(), Ok(18));
+    let config = config.relay_config().unwrap();
     let expected = convesso_relay::Config {
         limits: convesso_relay::Limits {
             bytes_per_second: 1,
@@ -181,6 +208,9 @@ fn every_limit_is_configurable() {
         seekers_per_recipient: 7,
         asked_per_sender: 8,
         asked_total: 9000,
+        tofu_probation: 15,
+        tofu_stable: 16,
+        tofu_new_per_prefix_hour: 17,
     };
     assert_eq!(config, expected);
 
@@ -218,6 +248,9 @@ fn a_limit_that_would_stop_the_relay_is_refused() {
         ("max_links = 0", "max_links"),
         ("bind_within_seconds = 15", "bind_within_seconds"),
         ("new_links_per_prefix = 0", "new_links_per_prefix"),
+        ("tofu_probation = 0", "tofu_probation"),
+        ("tofu_stable = 0", "tofu_stable"),
+        ("tofu_new_per_prefix_hour = 0", "tofu_new_per_prefix_hour"),
     ] {
         let error = parse(&format!("{HEAD}[limits]\n{line}\n"))
             .unwrap()
@@ -252,7 +285,7 @@ async fn the_binary_forwards_between_two_nodes() {
     .await
     .unwrap();
     assert_eq!(got, (b"through the binary".to_vec(), true));
-    std::fs::remove_file(&identity).unwrap();
+    remove(&identity);
 }
 
 /// Scenario: an allowlist refuses everyone else, with the configured code,
@@ -286,12 +319,16 @@ async fn an_allowlist_refuses_everyone_else() {
         RelayError::Dial(DialError::Refused(RefusalCode::application(257).unwrap()))
     );
     member.set_reachable(true).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        member.stats().await.unwrap().keepalives_received >= 1,
-        "the member is served"
-    );
-    std::fs::remove_file(&identity).unwrap();
+    // Waited for, not slept on: the relay session upgrades first, which a
+    // loaded machine takes longer than a fixed sleep to finish.
+    let served = timeout(Duration::from_secs(5), async {
+        while member.stats().await.unwrap().keepalives_received < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(served.is_ok(), "the member is served");
+    remove(&identity);
 }
 
 /// Without the feature `tls`, a `[tls]` table is refused at start, naming the

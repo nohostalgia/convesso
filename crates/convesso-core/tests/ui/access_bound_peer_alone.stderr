@@ -1,0 +1,5 @@
+error[E0063]: missing field `pq` in initializer of `Access`
+ --> tests/ui/access_bound_peer_alone.rs:6:5
+  |
+6 |     Access::Bound { peer }
+  |     ^^^^^^^^^^^^^ missing `pq`

@@ -14,8 +14,11 @@ use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Event as CoreEvent, Output, Poll as CorePoll, SendError};
 use convesso_core::handshake::{Admission, Decision, Entropy, Psk};
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::storage::{Config as CoreConfig, Mcu as CoreMcu};
 use convesso_core::time::Instant;
+use convesso_core::upgrade::SEED_LEN;
+use convesso_core::upgrade::toy::ToyKem;
 use convesso_stream::config::{Mcu, Server, StreamConfig};
 use convesso_stream::frame::MAX_DATA_LEN;
 use convesso_stream::{Channels, Event, Poll};
@@ -29,10 +32,16 @@ convesso_core::profile! {
 struct Open;
 impl Admission for Open {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: BoundPq::EphemeralUnauthenticated,
+        }
     }
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -58,6 +67,8 @@ fn seeded(i: u32) -> Identity {
 /// An endpoint and its channels, driven as a driver would.
 struct Node<C: CoreConfig, S: StreamConfig> {
     endpoint: Endpoint<C>,
+    /// Its driver's KEM, which answers each operation the core asks for.
+    kem: ToyKem,
     channels: Channels<S>,
     entropy: Counter,
     source: [u8; 6],
@@ -67,8 +78,14 @@ struct Node<C: CoreConfig, S: StreamConfig> {
 
 impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
     fn new(identity: Identity, source: [u8; 6], seed: u64) -> Self {
+        let mut kem_seed = [0u8; SEED_LEN];
+        kem_seed[..8].copy_from_slice(&seed.to_le_bytes());
+        let kem = ToyKem::new(kem_seed);
+        let mut endpoint = Endpoint::new(identity, &[b"ctx"]).unwrap();
+        endpoint.set_pq_key(Some(kem.key_hash()));
         Self {
-            endpoint: Endpoint::new(identity, &[b"ctx"]).unwrap(),
+            endpoint,
+            kem,
             channels: Channels::new(),
             entropy: Counter(seed),
             source,
@@ -92,8 +109,9 @@ impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
                 ..
             } => {
                 if connected {
+                    let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
                     self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                        .session_opened(peer, context, awaits, &mut self.entropy);
                 }
                 self.channels.handle_frame(peer, context, kind, data, now);
             }
@@ -103,9 +121,11 @@ impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
                 context,
                 connected: true,
                 ..
-            } => self
-                .channels
-                .session_opened(peer, context, &mut self.entropy),
+            } => {
+                let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
+                self.channels
+                    .session_opened(peer, context, awaits, &mut self.entropy);
+            }
             CoreEvent::Idle { peer, context } => {
                 self.channels.session_idle(peer, context, &mut self.entropy);
             }
@@ -132,10 +152,13 @@ impl<C: CoreConfig, S: StreamConfig> Node<C, S> {
         loop {
             let mut moved = false;
             loop {
-                match self
-                    .endpoint
-                    .poll(now, &mut Open, &mut self.entropy, &mut out)
-                {
+                match self.kem.poll(
+                    &mut self.endpoint,
+                    now,
+                    &mut Open,
+                    &mut self.entropy,
+                    &mut out,
+                ) {
                     CorePoll::Transmit { len, .. } => {
                         sent.push(out[..len].to_vec());
                         moved = true;

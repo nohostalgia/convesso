@@ -17,6 +17,7 @@ use crate::paths::PeerPaths;
 use crate::storage::Maybe;
 use crate::time::Instant;
 use crate::transport::{MAX_COUNTER, ReplayWindow};
+use crate::upgrade::Resumption;
 
 /// A side that sends under keys it initiated, at least this old, starts a
 /// new handshake.
@@ -64,21 +65,16 @@ pub trait DatagramQueue: Default {
     /// Removes the oldest datagram.
     fn pop(&mut self);
 
-    /// Puts `datagram` where the first datagram after the first `skip` that
-    /// `old` matches was, and removes the other matches after the first
-    /// `skip`; appends it when none matches. The order of the rest is kept.
-    /// `old` may be asked more than once about a datagram.
+    /// Puts `datagram` where the first datagram that `old` matches was, and
+    /// removes the other matches; appends it when none matches. The order of
+    /// the rest is kept. `old` may be asked more than once about a datagram.
     ///
     /// # Errors
     ///
     /// [`QueueFull`] when the result would take the queue past
     /// [`Self::LIMIT`]; the queue is then left as it was.
-    fn replace(
-        &mut self,
-        skip: usize,
-        old: impl FnMut(&[u8]) -> bool,
-        datagram: &[u8],
-    ) -> Result<(), QueueFull>;
+    fn replace(&mut self, old: impl FnMut(&[u8]) -> bool, datagram: &[u8])
+    -> Result<(), QueueFull>;
 
     /// Removes every datagram.
     fn clear(&mut self);
@@ -165,22 +161,14 @@ impl<const N: usize> DatagramQueue for FixedQueue<N> {
 
     fn replace(
         &mut self,
-        skip: usize,
         mut old: impl FnMut(&[u8]) -> bool,
         datagram: &[u8],
     ) -> Result<(), QueueFull> {
         let full = QueueFull { limit: N };
         let len = u16::try_from(datagram.len()).map_err(|_| full)?;
-        let mut start = 0;
-        for _ in 0..skip {
-            match self.len_at(start) {
-                Some(len) => start += 2 + len,
-                None => break,
-            }
-        }
         // What the matches take, to refuse before anything moves.
         let mut matched = 0;
-        let mut at = start;
+        let mut at = 0;
         while let Some(len) = self.len_at(at) {
             if old(self.datagram_at(at, len)) {
                 matched += 2 + len;
@@ -193,7 +181,7 @@ impl<const N: usize> DatagramQueue for FixedQueue<N> {
             return Err(full);
         }
         // The matches compacted away, noting where the first was.
-        let (mut read, mut write, mut first) = (start, start, None);
+        let (mut read, mut write, mut first) = (0, 0, None);
         while let Some(len) = self.len_at(read) {
             let taken = 2 + len;
             if old(self.datagram_at(read, len)) {
@@ -267,14 +255,12 @@ impl<const LIMIT: usize> DatagramQueue for GrowableQueue<LIMIT> {
 
     fn replace(
         &mut self,
-        skip: usize,
         mut old: impl FnMut(&[u8]) -> bool,
         datagram: &[u8],
     ) -> Result<(), QueueFull> {
         let matched: usize = self
             .datagrams
             .iter()
-            .skip(skip)
             .filter(|queued| old(queued))
             .map(|queued| 2 + queued.len())
             .sum();
@@ -283,7 +269,7 @@ impl<const LIMIT: usize> DatagramQueue for GrowableQueue<LIMIT> {
             return Err(QueueFull { limit: LIMIT });
         }
         let mut first = None;
-        let mut i = skip;
+        let mut i = 0;
         while let Some(hit) = self.datagrams.get(i).map(|queued| old(queued)) {
             if hit {
                 self.datagrams.remove(i);
@@ -379,6 +365,10 @@ pub(crate) struct Session<W> {
     pub(crate) current: Maybe<KeyPair<W>>,
     pub(crate) previous: Maybe<KeyPair<W>>,
     pub(crate) last_source: Option<SourceKey>,
+    /// Where the peer's last packet of an upgrade in flight came from: the
+    /// responder answers there, as it answered the first contact, whatever
+    /// the session's paths.
+    pub(crate) upgrade_source: Option<SourceKey>,
     /// Set when this side completed a handshake as initiator and owes the
     /// responder its confirming packet.
     pub(crate) confirm: bool,
@@ -408,15 +398,27 @@ pub(crate) struct Session<W> {
     /// Whether this side answered the handshake that gave the current keys:
     /// admission was asked for it, and a change of access judges it again.
     pub(crate) accepted: bool,
-    /// Whether the dial in progress carries the head of the queue in its first
-    /// contacts (the relay context): established, the head was delivered.
-    pub(crate) carried: bool,
     /// The peer's candidates, and what it was told of ours
     /// (`PROTOCOL.md §7`). Forgotten with the keys.
     pub(crate) paths: PeerPaths,
-    /// The channel binding of the handshake that gave the session keys when
-    /// it had none (`PROTOCOL.md §5`). Forgotten with the keys.
+    /// The channel binding of the upgrade that gave the session keys when
+    /// it had none (`PROTOCOL.md §3`, §5). Forgotten with the keys.
     pub(crate) binding: Option<ChannelBinding>,
+    /// The `pq_key_hash` of the peer's static KEM key, when the upgrade that
+    /// opened the session authenticated it. Forgotten with the keys.
+    pub(crate) peer_pq_hash: Option<[u8; 32]>,
+    /// Since when the application, or a confirmed `ExpectedHash` upgrade,
+    /// vouched for the session (`PROTOCOL.md §5`): its minimum stay counts
+    /// from then, once. Kept through silent renewals; forgotten with the
+    /// keys, and at a new connection.
+    pub(crate) vouched_at: Option<Instant>,
+    /// When the session, opened under `VerifyUpperLayer` and not vouched for
+    /// yet, is closed if no vouch came (`PROTOCOL.md §5`).
+    pub(crate) vouch_by: Option<Instant>,
+    /// The resumption secret of the upgrade that gave the current keys,
+    /// which chains a renewal to the session. It dies with the last of the
+    /// keys: a dormant session keeps none.
+    pub(crate) resumption: Option<Resumption>,
     /// Its entry in the endpoint's index of deadlines.
     pub(crate) deadline: Option<Instant>,
 }
@@ -429,6 +431,7 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         current: Maybe::None,
         previous: Maybe::None,
         last_source: None,
+        upgrade_source: None,
         confirm: false,
         rekey: false,
         signalled: false,
@@ -441,9 +444,12 @@ impl<W: ReplayWindow> crate::storage::Empty for Session<W> {
         last_heard: None,
         connected: false,
         accepted: false,
-        carried: false,
         paths: PeerPaths::new(),
         binding: None,
+        peer_pq_hash: None,
+        vouched_at: None,
+        vouch_by: None,
+        resumption: None,
         deadline: None,
     };
 }
@@ -472,6 +478,9 @@ impl<W: ReplayWindow> Session<W> {
         if self.current.as_ref().is_some_and(|keys| !keys.live(now)) {
             freed[1] = self.current.take().map(|keys| keys.local_index);
         }
+        if self.dormant() {
+            self.resumption = None;
+        }
         freed
     }
 
@@ -490,22 +499,29 @@ impl<W: ReplayWindow> Session<W> {
         }
         self.paths = PeerPaths::new();
         self.binding = None;
+        self.peer_pq_hash = None;
+        self.vouched_at = None;
+        self.vouch_by = None;
+        self.resumption = None;
         self.connected = false;
     }
 
     /// Makes `keys` current; the old current becomes previous, and the old
     /// previous is deleted. A handshake that `opens` the session, as both ends
     /// agreed (`PROTOCOL.md §3`), gives it `binding`; a renewal keeps the one
-    /// it has. Returns the local index freed, if any.
+    /// it has. The upgrade's `resumption` secret takes the place of the old
+    /// one, which is erased. Returns the local index freed, if any.
     pub(crate) fn promote(
         &mut self,
         keys: KeyPair<W>,
         binding: &ChannelBinding,
         opens: bool,
+        resumption: Resumption,
     ) -> Option<Index> {
         if opens || self.binding.is_none() {
             self.binding = Some(*binding);
         }
+        self.resumption = Some(resumption);
         let dropped = self.previous.take().map(|old| old.local_index);
         self.previous = self.current.take().into();
         self.current = Maybe::Some(keys);
@@ -578,14 +594,10 @@ mod tests {
     }
 
     /// `replace` on `items`, returning the queue's contents after.
-    fn replaced<Q: DatagramQueue>(
-        items: &[&[u8]],
-        skip: usize,
-        new: &[u8],
-    ) -> std::vec::Vec<std::vec::Vec<u8>> {
+    fn replaced<Q: DatagramQueue>(items: &[&[u8]], new: &[u8]) -> std::vec::Vec<std::vec::Vec<u8>> {
         let mut queue: Q = queue_of(items);
         queue
-            .replace(skip, |queued| queued.first() == Some(&b'x'), new)
+            .replace(|queued| queued.first() == Some(&b'x'), new)
             .unwrap();
         drain(&mut queue)
     }
@@ -598,53 +610,37 @@ mod tests {
     fn replaces_in_place<Q: DatagramQueue>() {
         // A match at the head, in the middle, at the tail.
         assert_eq!(
-            replaced::<Q>(&[b"x1", b"a", b"b"], 0, b"x9"),
+            replaced::<Q>(&[b"x1", b"a", b"b"], b"x9"),
             v(&[b"x9", b"a", b"b"])
         );
         assert_eq!(
-            replaced::<Q>(&[b"a", b"x1", b"b"], 0, b"x9"),
+            replaced::<Q>(&[b"a", b"x1", b"b"], b"x9"),
             v(&[b"a", b"x9", b"b"])
         );
         assert_eq!(
-            replaced::<Q>(&[b"a", b"b", b"x1"], 0, b"x9"),
+            replaced::<Q>(&[b"a", b"b", b"x1"], b"x9"),
             v(&[b"a", b"b", b"x9"])
         );
         // Several matches leave one entry, where the first was.
         assert_eq!(
-            replaced::<Q>(&[b"a", b"x1", b"b", b"x2", b"c", b"x3"], 0, b"x9"),
+            replaced::<Q>(&[b"a", b"x1", b"b", b"x2", b"c", b"x3"], b"x9"),
             v(&[b"a", b"x9", b"b", b"c"])
         );
         // No match appends.
-        assert_eq!(
-            replaced::<Q>(&[b"a", b"b"], 0, b"x9"),
-            v(&[b"a", b"b", b"x9"])
-        );
-        assert_eq!(replaced::<Q>(&[], 0, b"x9"), v(&[b"x9"]));
-        // A skipped head stays; the new one goes where the next match was.
-        assert_eq!(
-            replaced::<Q>(&[b"x0", b"a", b"x1", b"b", b"x2"], 1, b"x9"),
-            v(&[b"x0", b"a", b"x9", b"b"])
-        );
-        assert_eq!(
-            replaced::<Q>(&[b"x0", b"a"], 1, b"x9"),
-            v(&[b"x0", b"a", b"x9"])
-        );
-        assert_eq!(replaced::<Q>(&[b"x0"], 1, b"x9"), v(&[b"x0", b"x9"]));
-        assert_eq!(replaced::<Q>(&[], 1, b"x9"), v(&[b"x9"]));
+        assert_eq!(replaced::<Q>(&[b"a", b"b"], b"x9"), v(&[b"a", b"b", b"x9"]));
+        assert_eq!(replaced::<Q>(&[], b"x9"), v(&[b"x9"]));
         // Longer and shorter than the one replaced.
         assert_eq!(
-            replaced::<Q>(&[b"a", b"x1", b"b"], 0, b"x123456"),
+            replaced::<Q>(&[b"a", b"x1", b"b"], b"x123456"),
             v(&[b"a", b"x123456", b"b"])
         );
         assert_eq!(
-            replaced::<Q>(&[b"a", b"x123456", b"b", b"x2"], 0, b"x"),
+            replaced::<Q>(&[b"a", b"x123456", b"b", b"x2"], b"x"),
             v(&[b"a", b"x", b"b"])
         );
         // The queue stays usable after.
         let mut queue: Q = queue_of(&[b"x1", b"a"]);
-        queue
-            .replace(0, |q| q.first() == Some(&b'x'), b"x2")
-            .unwrap();
+        queue.replace(|q| q.first() == Some(&b'x'), b"x2").unwrap();
         queue.push(b"b").unwrap();
         assert_eq!(drain(&mut queue), v(&[b"x2", b"a", b"b"]));
     }
@@ -656,17 +652,17 @@ mod tests {
         let mut queue: Q = queue_of(&[b"aaaa", b"xbbb"]);
         let old = |q: &[u8]| q.first() == Some(&b'x');
         // Freeing 6 and taking 2 + 8 = 10 gives 16: fits.
-        queue.replace(0, old, b"x1234567").unwrap();
+        queue.replace(old, b"x1234567").unwrap();
         assert_eq!(drain(&mut queue), v(&[b"aaaa", b"x1234567"]));
         let mut queue: Q = queue_of(&[b"aaaa", b"xbbb"]);
         // 2 + 9 = 11 would give 17.
         assert_eq!(
-            queue.replace(0, old, b"x12345678"),
+            queue.replace(old, b"x12345678"),
             Err(QueueFull { limit: Q::LIMIT })
         );
-        // Skipping the match frees nothing: 12 + 6 = 18.
+        // No match frees nothing: 12 + 6 = 18.
         assert_eq!(
-            queue.replace(1, |q| q == b"aaaa", b"x123"),
+            queue.replace(|q| q == b"zzzz", b"x123"),
             Err(QueueFull { limit: Q::LIMIT })
         );
         assert_eq!(drain(&mut queue), v(&[b"aaaa", b"xbbb"]));

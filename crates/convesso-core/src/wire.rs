@@ -56,8 +56,10 @@ pub type Mac = [u8; MAC_LEN];
 pub struct Version(u8);
 
 impl Version {
-    /// Version 1.
-    pub const V1: Self = Self(0x01);
+    /// Version 2, the one this library speaks (`PROTOCOL.md §1`). Version 1,
+    /// without the post-quantum upgrade, is no longer spoken: a first contact
+    /// of it is answered "version not supported".
+    pub const V2: Self = Self(0x02);
 
     /// The version a byte names, or `None` for `0x00` and `0xFF`, which are not
     /// versions.
@@ -75,6 +77,9 @@ impl Version {
         self.0
     }
 }
+
+/// Byte 0 of every packet this library writes: [`Version::V2`].
+pub const VERSION_BYTE: u8 = Version::V2.get();
 
 /// What byte 0 says a packet is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +253,7 @@ impl VersionNotSupported {
     /// [`MAX_LISTED_VERSIONS`], or versions not strictly increasing.
     pub fn new(versions: &[Version], echo: Mac) -> Result<Self, DecodeError> {
         let count = check_count(versions.len())?;
-        let mut listed = [Version::V1; MAX_LISTED_VERSIONS];
+        let mut listed = [Version::V2; MAX_LISTED_VERSIONS];
         for (slot, version) in listed.iter_mut().zip(versions) {
             *slot = *version;
         }
@@ -299,7 +304,7 @@ impl VersionNotSupported {
         ) else {
             return Err(DecodeError::Truncated);
         };
-        let mut versions = [Version::V1; MAX_LISTED_VERSIONS];
+        let mut versions = [Version::V2; MAX_LISTED_VERSIONS];
         for (slot, &byte) in versions.iter_mut().zip(listed) {
             *slot = Version::new(byte).ok_or(DecodeError::ReservedVersion { byte })?;
         }

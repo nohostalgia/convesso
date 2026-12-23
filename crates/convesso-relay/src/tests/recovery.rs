@@ -15,7 +15,7 @@
 //! | a restart, the board having dialled, the peer sending by `PeerId` | never: `AddressUnknown` once its keys expired | 1.1 s, with the address it was told |
 //! | the rounds, datagrams or messages, close lost or not | at most 32.1 s, the 30 s an evictable session had to be silent | at most 1.2 s |
 
-use convesso_core::endpoint::CLOSE_TO_MAKE_ROOM;
+use convesso_core::endpoint::{CLOSE_TO_MAKE_ROOM, MIN_STAY};
 use convesso_core::identity::PeerId;
 
 use super::world::*;
@@ -365,12 +365,21 @@ fn a_board_that_keeps_two_peers_while_four_ping_it() {
 
 /// More peers active at once than a board has slots: a board with four
 /// sessions, its relay's among them, and six peers each sending it a datagram
-/// every 500 ms for 30 seconds. Each eviction costs its peer a signal and a
-/// handshake. Measured over a minute: each peer had 93 to 97% of its
-/// datagrams delivered, never more than 2.5 s apart, for 340 evictions.
+/// every 500 ms for 30 seconds, each vouching for its session as an
+/// application verifying the channel binding does. A vouched session keeps
+/// its slot for its minimum stay, and a newcomer is told BUSY until one ends:
+/// the six take turns, each reopening every ten seconds or so, its datagrams
+/// waiting in its queue meanwhile. Measured: 13 to 15 evictions in 30 s, and
+/// 60 or 61 of each peer's 61 datagrams delivered once the queues drained,
+/// never more than 11 s apart. Version 1, which evicted the least recently
+/// active session whatever its age: 170 evictions in 30 s, 93 to 97%
+/// delivered within the 30 s, never more than 2.5 s apart.
 #[test]
 fn six_peers_active_at_once_on_a_board_of_four() {
     let mut world = World::new(Open, Config::default(), 7);
+    for client in &mut world.clients {
+        client.policy.verify = true;
+    }
     world.open_link(0);
     for peer in 1..7 {
         world.hint(peer, 0);
@@ -400,20 +409,38 @@ fn six_peers_active_at_once_on_a_board_of_four() {
         .iter()
         .filter(|ev| matches!(ev, Ev::Closed(_, code) if *code == CLOSE_TO_MAKE_ROOM))
         .count();
-    for peer in 1..7 {
-        eprintln!(
-            "[recovery] six on four: peer {peer} sent {}, delivered {}, longest gap {} ms",
-            sent[peer], delivered_before[peer], longest_gap[peer]
-        );
-    }
+    // The datagrams still waiting in a queue leave once their peer's turn
+    // comes.
+    world.run_for(10_000);
     eprintln!("[recovery] six on four: {evictions} evictions in 30 s");
+    // Two minimum stays and an opening: the longest a peer waits its turn.
+    let turn = 2 * u64::try_from(MIN_STAY.as_millis()).unwrap() + 2000;
     for peer in 1..7 {
-        assert!(
-            delivered_before[peer] * 10 >= sent[peer] * 9,
-            "peer {peer}: 90% delivered"
+        let delivered = received(&world, 0, peer, b"tick");
+        eprintln!(
+            "[recovery] six on four: peer {peer} sent {}, delivered {delivered}, longest gap {} ms",
+            sent[peer], longest_gap[peer]
         );
-        assert!(longest_gap[peer] <= 3000, "peer {peer}: never 3 s without");
+        assert!(
+            delivered * 20 >= sent[peer] * 19,
+            "peer {peer}: 95% delivered"
+        );
+        assert!(
+            longest_gap[peer] <= turn,
+            "peer {peer}: waits no longer than its turn"
+        );
+        assert!(
+            !world.clients[peer]
+                .events
+                .iter()
+                .any(|ev| matches!(ev, Ev::ReopenFailed(_))),
+            "peer {peer}: no dial given up"
+        );
     }
+    assert!(
+        (1..=30).contains(&evictions),
+        "{evictions} evictions: tens, not hundreds"
+    );
 }
 
 /// The testbed's report: a board resting on its TCP link, its relay session
@@ -539,12 +566,16 @@ fn reached_after_arrival(back: u64) -> Option<u64> {
 ///
 /// | Board back at | Attempts at 0, 1, 3, 7 s | 0 to 13 s every 2, and arrivals |
 /// |---|---|---|
-/// | 0.5 to 6.5 s | 0.6 to 3.6 s after | 0.2 s after |
-/// | 7.5 to 12.5 s | never: no attempt left | 0.2 s after |
+/// | 0.5 to 6.5 s | 0.6 to 3.6 s after | 0.36 s after |
+/// | 7.5 to 12.5 s | never: no attempt left | 0.36 s after |
 /// | 13.5, 14.5 s | never | never: the last attempt went at 13 s |
 ///
-/// A board back after the last attempt is reached by the application's next
-/// dial.
+/// The 0.36 s are 18 hops of 20 ms: the board's relay session, cold on both
+/// sides, 3 round trips on its link (6); its first packet and the relay's
+/// arrival to the member (2); the member's handshake and upgrade through
+/// the relay (8); the datagram (2). Version 1 took 10: one round trip for
+/// the relay session, none for an upgrade. A board back after the last
+/// attempt is reached by the application's next dial.
 #[test]
 fn a_board_that_arrives_during_a_dial() {
     let mut reached = Vec::new();
@@ -560,7 +591,7 @@ fn a_board_that_arrives_during_a_dial() {
     }
     for (second, took) in reached.iter().enumerate().take(13) {
         assert!(
-            took.is_some_and(|ms| ms <= 300),
+            took.is_some_and(|ms| ms <= 18 * 20),
             "back at {second}.5 s: {took:?}"
         );
     }
@@ -584,6 +615,7 @@ fn reached_after_relay_outage(down: u64) -> Option<u64> {
     }
     let relay = crate::Relay::new(
         identity(0),
+        super::world::relay_pq_key(&identity(0)),
         Open,
         TestEntropy(7),
         Config::default(),

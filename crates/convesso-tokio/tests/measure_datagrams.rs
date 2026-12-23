@@ -16,11 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use convesso_core::identity::Identity;
-use convesso_tokio::{Config, Context, ContextEvent, ContextEvents, ContextOptions, Node};
+use convesso_tokio::{
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Node,
+};
 
 async fn node(seed: u8) -> (Node, Context, ContextEvents) {
     let (node, _events) = convesso_tokio::start(
         Identity::from_ed25519_seed(&[seed; 32]).unwrap(),
+        convesso_tokio::PqKey::from_seed(&[seed; 64]).unwrap(),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Config::default()
@@ -33,7 +36,9 @@ async fn node(seed: u8) -> (Node, Context, ContextEvents) {
             b"app",
             ContextOptions {
                 events: 1024,
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await

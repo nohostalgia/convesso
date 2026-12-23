@@ -32,7 +32,7 @@ use crate::handshake::{Entropy, INDEX_LEN, Index};
 use crate::identity::PeerId;
 use crate::storage::Table;
 use crate::time::Instant;
-use crate::wire::{MAC_LEN, Mac};
+use crate::wire::{MAC_LEN, Mac, VERSION_BYTE};
 
 /// A cookie: 16 bytes.
 pub type Cookie = [u8; COOKIE_LEN];
@@ -40,7 +40,7 @@ pub type Cookie = [u8; COOKIE_LEN];
 /// Length of a cookie.
 pub const COOKIE_LEN: usize = 16;
 
-/// Length of version 1's cookie reply.
+/// Length of version 2's cookie reply.
 pub const COOKIE_REPLY_LEN: usize = NONCE_AT + NONCE_LEN + COOKIE_LEN + 16;
 
 /// Where a cookie reply's nonce starts: after the version, the type and the
@@ -84,6 +84,10 @@ pub struct SourceKey {
     tag: u8,
     len: u8,
     bytes: [u8; MAX_DIRECT_SOURCE_LEN],
+}
+
+impl crate::storage::Empty for SourceKey {
+    const EMPTY: Self = Self::EMPTY;
 }
 
 impl Source<'_> {
@@ -290,7 +294,7 @@ fn cookie_key(address: &[u8; 32]) -> Key {
     Key::from(key)
 }
 
-/// Writes a cookie reply: `0x01 | 0x03 | index | nonce | cookie encrypted`,
+/// Writes a cookie reply: `0x02 | 0x03 | index | nonce | cookie encrypted`,
 /// with the first contact's `mac1` as associated data.
 #[must_use]
 pub fn write_cookie_reply(
@@ -308,7 +312,7 @@ pub fn write_cookie_reply(
     let (header, rest) = packet.split_at_mut(NONCE_AT);
     header
         .get_mut(..2)?
-        .copy_from_slice(&[0x01, TYPE_COOKIE_REPLY]);
+        .copy_from_slice(&[VERSION_BYTE, TYPE_COOKIE_REPLY]);
     header
         .get_mut(2..NONCE_AT)?
         .copy_from_slice(&initiator_index.to_le_bytes());
@@ -335,17 +339,17 @@ pub struct CookieReply<'a> {
 ///
 /// # Errors
 ///
-/// A [`MessageError`] when it is not exactly a version 1 cookie reply.
+/// A [`MessageError`] when it is not exactly a version 2 cookie reply.
 pub fn parse_cookie_reply(packet: &[u8]) -> Result<CookieReply<'_>, MessageError> {
     match packet {
-        [0x01, TYPE_COOKIE_REPLY, ..] if packet.len() == COOKIE_REPLY_LEN => {}
-        [0x01, TYPE_COOKIE_REPLY, ..] => {
+        [VERSION_BYTE, TYPE_COOKIE_REPLY, ..] if packet.len() == COOKIE_REPLY_LEN => {}
+        [VERSION_BYTE, TYPE_COOKIE_REPLY, ..] => {
             return Err(MessageError::WrongLength {
                 expected: COOKIE_REPLY_LEN,
                 actual: packet.len(),
             });
         }
-        [0x01, ..] => return Err(MessageError::WrongType),
+        [VERSION_BYTE, ..] => return Err(MessageError::WrongType),
         _ => return Err(MessageError::WrongVersion),
     }
     let length = MessageError::WrongLength {
@@ -424,53 +428,198 @@ impl CookieSecret {
     }
 }
 
-/// A token bucket in thousandths of a token, refilled from caller time.
+/// A token bucket in millionths of a token, refilled from caller time: fine
+/// enough for a rate below one a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bucket {
-    millitokens: u64,
+    micro: u64,
     at: Instant,
 }
 
 impl crate::storage::Empty for Bucket {
     const EMPTY: Self = Self {
-        millitokens: 0,
+        micro: 0,
         at: Instant::from_millis(0),
     };
 }
 
+/// A token, in a [`Bucket`]'s unit.
+const TOKEN: u64 = 1_000_000;
+
 impl Bucket {
     pub(crate) fn full(burst: u32, now: Instant) -> Self {
         Self {
-            millitokens: u64::from(burst) * 1000,
+            micro: u64::from(burst) * TOKEN,
             at: now,
         }
     }
 
+    /// Refills to `now` at `millirate` thousandths of a token a second, at
+    /// most `burst` tokens: `millirate` millionths a millisecond.
+    fn refill(&mut self, millirate: u32, burst: u32, now: Instant) {
+        let elapsed = now.as_millis().saturating_sub(self.at.as_millis());
+        self.micro = self
+            .micro
+            .saturating_add(elapsed.saturating_mul(u64::from(millirate)))
+            .min(u64::from(burst) * TOKEN);
+        self.at = self.at.max(now);
+    }
+
     /// Whether a token is there at `now`, after refilling, taking none.
     pub(crate) fn ready(&mut self, rate_per_second: u32, burst: u32, now: Instant) -> bool {
-        let elapsed = now.as_millis().saturating_sub(self.at.as_millis());
-        self.millitokens = self
-            .millitokens
-            .saturating_add(elapsed.saturating_mul(u64::from(rate_per_second)))
-            .min(u64::from(burst) * 1000);
-        self.at = self.at.max(now);
-        self.millitokens >= 1000
+        self.refill(rate_per_second.saturating_mul(1000), burst, now);
+        self.micro >= TOKEN
     }
 
     /// Takes a token if one is there after refilling to `now`.
     pub(crate) fn take(&mut self, rate_per_second: u32, burst: u32, now: Instant) -> bool {
-        let elapsed = now.as_millis().saturating_sub(self.at.as_millis());
-        // `rate` tokens a second is `rate` millitokens a millisecond.
-        self.millitokens = self
-            .millitokens
-            .saturating_add(elapsed.saturating_mul(u64::from(rate_per_second)))
-            .min(u64::from(burst) * 1000);
-        self.at = self.at.max(now);
-        if self.millitokens >= 1000 {
-            self.millitokens -= 1000;
+        self.take_milli(rate_per_second.saturating_mul(1000), burst, now)
+    }
+
+    /// [`Self::take`], at `millirate` thousandths of a token a second.
+    pub(crate) fn take_milli(&mut self, millirate: u32, burst: u32, now: Instant) -> bool {
+        self.refill(millirate, burst, now);
+        if self.micro >= TOKEN {
+            self.micro -= TOKEN;
             true
         } else {
             false
+        }
+    }
+
+    /// When a token is there, refilled at `millirate` from `now`: `now` when
+    /// one is, never for a bucket that does not refill.
+    fn ready_at(&mut self, millirate: u32, burst: u32, now: Instant) -> Instant {
+        self.refill(millirate, burst, now);
+        if self.micro >= TOKEN {
+            return now;
+        }
+        if millirate == 0 || burst == 0 {
+            return Instant::from_millis(u64::MAX);
+        }
+        let millis = (TOKEN - self.micro).div_ceil(u64::from(millirate));
+        Instant::from_millis(now.as_millis().saturating_add(millis))
+    }
+}
+
+/// The rate of the KEM operations an endpoint runs for its upgrades
+/// (`PROTOCOL.md §4`): one bucket per peer, over all its sessions, and one
+/// over all peers, each operation drawing a token from both.
+pub(crate) struct KemRates<T> {
+    all: Option<Bucket>,
+    peers: T,
+    /// How many operations found no token, for the tests.
+    #[cfg(test)]
+    pub(crate) refused: usize,
+}
+
+impl<T: Table<PeerId, Bucket>> KemRates<T> {
+    pub(crate) const EMPTY: Self = Self {
+        all: None,
+        peers: T::EMPTY,
+        #[cfg(test)]
+        refused: 0,
+    };
+
+    /// Room for `peers` buckets, for a table sized when the endpoint starts.
+    pub(crate) fn reserve(&mut self, peers: usize) {
+        self.peers.reserve(peers);
+    }
+
+    /// Takes a token for an operation of `peer`'s at `now` from both
+    /// buckets, or says when both will have one, taking none. A peer not
+    /// known starts full. When the table is full, the peer with the most
+    /// tokens is forgotten and the new one starts with as many: forgetting a
+    /// full bucket loses nothing, and peers that rotate through the table
+    /// gain nothing by it.
+    pub(crate) fn take<C: crate::storage::Config>(
+        &mut self,
+        peer: PeerId,
+        now: Instant,
+    ) -> Result<(), Instant> {
+        let (millirate, burst) = (C::PEER_KEM_MILLIRATE, C::PEER_KEM_BURST);
+        if self.peers.get(&peer).is_none() {
+            let mut start = Bucket::full(burst, now);
+            if self.peers.capacity().is_some_and(|c| self.peers.len() >= c) {
+                let mut richest: Option<(u64, PeerId)> = None;
+                self.peers.retain(|key, bucket| {
+                    bucket.refill(millirate, burst, now);
+                    if richest.is_none_or(|(micro, _)| bucket.micro > micro) {
+                        richest = Some((bucket.micro, *key));
+                    }
+                    true
+                });
+                if let Some((micro, key)) = richest {
+                    self.peers.remove(&key);
+                    start.micro = micro;
+                }
+            }
+            if self.peers.insert(peer, start).is_err() {
+                return Err(Instant::from_millis(u64::MAX));
+            }
+        }
+        let all_rate = C::KEM_RATE_PER_SECOND.saturating_mul(1000);
+        let all = self
+            .all
+            .get_or_insert_with(|| Bucket::full(C::KEM_BURST, now));
+        let Some(own) = self.peers.get_mut(&peer) else {
+            return Err(Instant::from_millis(u64::MAX));
+        };
+        let at = all
+            .ready_at(all_rate, C::KEM_BURST, now)
+            .max(own.ready_at(millirate, burst, now));
+        if at > now {
+            #[cfg(test)]
+            {
+                self.refused += 1;
+            }
+            return Err(at);
+        }
+        all.micro -= TOKEN;
+        own.micro -= TOKEN;
+        Ok(())
+    }
+
+    /// When the bucket over all peers holds `tokens` tokens, taking none:
+    /// `now` when it does, the time it will, or `None` when it never can,
+    /// `tokens` being more than its burst.
+    pub(crate) fn all_hold_at<C: crate::storage::Config>(
+        &self,
+        tokens: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        let burst = C::KEM_BURST;
+        if tokens > u64::from(burst) {
+            return None;
+        }
+        let millirate = C::KEM_RATE_PER_SECOND.saturating_mul(1000);
+        let mut all = self.all.unwrap_or_else(|| Bucket::full(burst, now));
+        all.refill(millirate, burst, now);
+        let wanted = tokens.saturating_mul(TOKEN);
+        if all.micro >= wanted {
+            return Some(now);
+        }
+        if millirate == 0 {
+            return None;
+        }
+        let millis = (wanted - all.micro).div_ceil(u64::from(millirate));
+        Some(Instant::from_millis(now.as_millis().saturating_add(millis)))
+    }
+
+    /// Gives back the token of an operation of `peer`'s the driver did not
+    /// run: an encapsulation to a key it does not hold.
+    pub(crate) fn refund<C: crate::storage::Config>(&mut self, peer: PeerId) {
+        let give = |bucket: &mut Bucket, burst: u32| {
+            bucket.micro = bucket
+                .micro
+                .saturating_add(TOKEN)
+                .min(u64::from(burst) * TOKEN);
+        };
+        if let Some(all) = self.all.as_mut() {
+            give(all, C::KEM_BURST);
+        }
+        if let Some(own) = self.peers.get_mut(&peer) {
+            give(own, C::PEER_KEM_BURST);
         }
     }
 }

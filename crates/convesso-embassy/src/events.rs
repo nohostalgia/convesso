@@ -84,19 +84,13 @@ pub enum ContextEvent<'a> {
         /// The peer.
         peer: PeerId,
     },
-    /// A datagram that came in a peer's first contact, in a context that
-    /// carries early data, before the session is confirmed: authenticated as
-    /// the peer's, but **unconfirmed**, as a replay, or another attempt of the
-    /// peer's dial, may deliver it again. Its data is cut to the buffer given
-    /// to [`crate::ContextEvents::next`] when longer.
-    EarlyDatagram {
-        /// The peer.
-        peer: PeerId,
-        /// The data.
-        data: &'a [u8],
-    },
     /// A datagram. Its data is cut to the buffer given to
     /// [`crate::ContextEvents::next`] when longer.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`](convesso_core::pq::BoundPq::VerifyUpperLayer)), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     Datagram {
         /// The peer.
         peer: PeerId,
@@ -114,7 +108,10 @@ pub enum ContextEvent<'a> {
         /// Whether the peer closed it.
         by_peer: bool,
     },
-    /// A dial failed; what it had queued is discarded.
+    /// A dial failed; what it had queued is discarded. Also raised, with the
+    /// upgrade's key mismatch, when a renewal answered as an opening came
+    /// with another static key than the session's: the session is closed
+    /// (`PROTOCOL.md §3`).
     ReopenFailed {
         /// The peer.
         peer: PeerId,
@@ -131,6 +128,11 @@ pub enum ContextEvent<'a> {
     /// A reliable message, whole and in order (feature `stream`). Its data
     /// is cut to the buffer given to [`crate::ContextEvents::next`] when
     /// longer: give one of the largest message's size.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`](convesso_core::pq::BoundPq::VerifyUpperLayer)), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     #[cfg(feature = "stream")]
     Message {
         /// The peer.
@@ -210,11 +212,10 @@ pub(crate) enum Event<'a> {
 /// ring.
 #[derive(Debug, Clone, Copy)]
 enum Entry {
-    /// A datagram, or with `early` an early datagram.
+    /// A datagram.
     Datagram {
         peer: PeerId,
         relayed: bool,
-        early: bool,
         len: usize,
     },
     #[cfg(feature = "stream")]
@@ -303,10 +304,7 @@ impl<'d, const E: usize, const H: usize> EventQueue<'d, E, H> {
     /// not fit, or would overtake what waits aside, is dropped. Returns
     /// whether it was dropped.
     pub(crate) fn push_or_hold(&mut self, event: Event<'_>) -> bool {
-        let data = matches!(
-            event,
-            Event::Context(ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. })
-        );
+        let data = matches!(event, Event::Context(ContextEvent::Datagram { .. }));
         #[cfg(feature = "stream")]
         let data = data || matches!(event, Event::Context(ContextEvent::Message { .. }));
         if data {
@@ -395,10 +393,7 @@ impl<'d, const E: usize, const H: usize> EventQueue<'d, E, H> {
                 peer,
                 data,
                 relayed,
-            }) => self.push_datagram(peer, data, relayed, false),
-            Event::Context(ContextEvent::EarlyDatagram { peer, data }) => {
-                self.push_datagram(peer, data, false, true)
-            }
+            }) => self.push_datagram(peer, data, relayed),
             #[cfg(feature = "stream")]
             Event::Context(ContextEvent::Message { peer, data }) => {
                 if !self.push_bytes(data) {
@@ -420,14 +415,13 @@ impl<'d, const E: usize, const H: usize> EventQueue<'d, E, H> {
         }
     }
 
-    fn push_datagram(&mut self, peer: PeerId, data: &[u8], relayed: bool, early: bool) -> bool {
+    fn push_datagram(&mut self, peer: PeerId, data: &[u8], relayed: bool) -> bool {
         if !self.push_bytes(data) {
             return false;
         }
         self.push_entry(Entry::Datagram {
             peer,
             relayed,
-            early,
             len: data.len(),
         });
         true
@@ -445,22 +439,13 @@ impl<'d, const E: usize, const H: usize> EventQueue<'d, E, H> {
         self.flush();
         Some(match entry {
             Entry::Other(event) => event,
-            Entry::Datagram {
-                peer,
-                relayed,
-                early,
-                len,
-            } => {
+            Entry::Datagram { peer, relayed, len } => {
                 let kept = self.pop_bytes(len, buf);
                 let data = buf.get(..kept).unwrap_or_default();
-                Event::Context(if early {
-                    ContextEvent::EarlyDatagram { peer, data }
-                } else {
-                    ContextEvent::Datagram {
-                        peer,
-                        data,
-                        relayed,
-                    }
+                Event::Context(ContextEvent::Datagram {
+                    peer,
+                    data,
+                    relayed,
                 })
             }
             #[cfg(feature = "stream")]
@@ -513,7 +498,6 @@ fn key(event: &Event<'static>) -> (Option<PeerId>, u8) {
         #[cfg(feature = "stream")]
         Event::Context(ContextEvent::ChannelReset { peer, .. }) => (Some(peer), 10),
         Event::Context(ContextEvent::Idle { peer }) => (Some(peer), 11),
-        Event::Context(ContextEvent::EarlyDatagram { peer, .. }) => (Some(peer), 12),
     }
 }
 
@@ -538,9 +522,7 @@ fn owned(event: Event<'_>) -> Event<'static> {
         ContextEvent::ReopenFailed { peer, error } => ContextEvent::ReopenFailed { peer, error },
         ContextEvent::PathChanged { peer, path } => ContextEvent::PathChanged { peer, path },
         // Datagrams and messages go through the byte ring, never here.
-        ContextEvent::Datagram { peer, .. } | ContextEvent::EarlyDatagram { peer, .. } => {
-            ContextEvent::Connected { peer }
-        }
+        ContextEvent::Datagram { peer, .. } => ContextEvent::Connected { peer },
         #[cfg(feature = "stream")]
         ContextEvent::Message { peer, .. } => ContextEvent::Connected { peer },
         #[cfg(feature = "stream")]
@@ -630,15 +612,6 @@ pub(crate) fn from_core(
                 Event::Context(ContextEvent::Connected { peer }),
             )
         }
-        // Early data: the relay context's payloads never reach here.
-        Core::Payload {
-            peer,
-            context,
-            data,
-        } => (
-            Some(context),
-            Event::Context(ContextEvent::EarlyDatagram { peer, data }),
-        ),
     })
 }
 

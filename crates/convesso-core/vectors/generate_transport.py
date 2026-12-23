@@ -1,4 +1,4 @@
-"""Generates transport-v1.json: the vectors of convesso's transport packets (PROTOCOL.md §5).
+"""Generates transport-v2.json: the vectors of convesso's transport packets (PROTOCOL.md §5).
 
     python crates/convesso-core/vectors/generate_transport.py
 
@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE))
 
 import generate_dos as aead  # noqa: E402  (the shared pure-Python ChaCha20-Poly1305)
 
-OUT = HERE / "transport-v1.json"
+OUT = HERE / "transport-v2.json"
 
 
 def check_against_rfc8439():
@@ -37,7 +37,7 @@ def check_against_rfc8439():
 
 
 def seal(key, index, counter, inner_type, data):
-    header = bytes([0x01, 0x04]) + struct.pack("<Q", index) + struct.pack("<Q", counter)
+    header = bytes([0x02, 0x04]) + struct.pack("<Q", index) + struct.pack("<Q", counter)
     nonce = b"\x00" * 4 + struct.pack("<Q", counter)
     ciphertext, tag = aead.chacha20_poly1305_seal(key, nonce, bytes([inner_type]) + data, header)
     return header + ciphertext + tag
@@ -56,7 +56,7 @@ def main():
         ("1,280-byte datagram", key_b, 7, 1000, 0x01, datagram_1280),
         ("close, library code 0x0001", key_a, 0x0102030405060708, 3, 0x02, struct.pack("<H", 0x0001)),
         ("close, application code 0x0101", key_b, 9, 4, 0x02, struct.pack("<H", 0x0101)),
-        ("reserved inner type 0x09", key_a, 0x0102030405060708, 5, 0x09, b"later"),
+        ("reserved inner type 0x0b", key_a, 0x0102030405060708, 5, 0x0B, b"later"),
         ("the last counter, 2^60 - 1", key_a, 0x0102030405060708, 2**60 - 1, 0x01, b"last"),
         ("an address, inner type 0x08", key_a, 0x0102030405060708, 6, 0x08, bytes(range(32))),
     ]
@@ -68,10 +68,10 @@ def main():
             "name": name, "key": key.hex(), "index": index, "counter": counter,
             "inner_type": inner_type, "data": data.hex(), "packet": packet.hex(),
         })
-    # The unknown-index signal: 0x01 | 0x07 | the index it answers (8, LE).
+    # The unknown-index signal: 0x02 | 0x07 | the index it answers (8, LE).
     signals = []
     for index in (0x0102030405060708, 0xFFFFFFFFFFFFFFFF, 0):
-        packet = bytes([0x01, 0x07]) + struct.pack("<Q", index)
+        packet = bytes([0x02, 0x07]) + struct.pack("<Q", index)
         assert len(packet) == 10
         signals.append({"index": index, "packet": packet.hex()})
     document = {

@@ -40,20 +40,21 @@ bytes and the next deadline come out.
   so a device with a heap chooses its slots without a rebuild and its heap does not fragment.
   When a table is full, the core returns a named error instead of growing.
 - **A bounded endpoint serves more peers than it has slots.** When a new peer needs a slot, the
-  session least recently active is closed to make room, whatever its age, with an authenticated
-  close that tells the peer why. A peer whose close is lost learns it from its next packet, which
+  session least recently active among those the application has not vouched for is closed to make
+  room, whatever its age, with an authenticated close that tells the peer why; a vouched session
+  goes only once it has stayed 5 seconds, so that members take turns rather than thrash. A peer whose close is lost learns it from its next packet, which
   is answered with the unknown index, and renews at once: losing a session costs about two round
   trips, not minutes. So four slots serve any number of peers, and slow down only when more are
   active at once than there are slots. An application holds the sessions it keeps, and those are
-  never closed. When no session can make room, a first contact is refused by name rather than
-  accepted and dropped. The pinned relay keeps a session slot, a pending handshake and, while
+  never closed. When no session can make room, a first contact is told BUSY, with when to come
+  back, rather than accepted and dropped. The pinned relay keeps a session slot, a pending handshake and, while
   its session has no keys, a dial that peers cannot take: whatever the peers do, the relay can
   reach the device. A bounded profile keeps no table of the indices peers put in packets: an index is found
   among the sessions and dials that hold it, so none can outlive its owner. The queue a session
   fills while it reopens is lent to it, and given back when it empties: the few sessions that
   reopen at once share a handful of queues.
 - **State lives where the integrator puts it, never on the stack.** A microcontroller's task gets
-  a few kilobytes of stack, and an endpoint of the `Mcu` profile is about 19 KB. So every table,
+  a few kilobytes of stack, and an endpoint of the `Mcu` profile is about 23 KB. So every table,
   the endpoint, the stream layer's channels and the embedded driver's slot can be built at compile
   time, in a `static`, and are started in place. An entry of a table is made from its type's
   empty constant straight in its slot and filled there: the compiler copies a constant into its
@@ -86,31 +87,68 @@ The crates are layered so that a microcontroller links only what it needs:
 | `convesso-relay` | the relay server's logic, without I/O |
 | `convesso-tokio` | the driver for servers, desktops and phones, and the `convesso-relay` binary |
 | `convesso-embassy` | the driver for microcontrollers |
+| `convesso-mlkem-native` | ML-KEM-768 for both drivers: `mlkem-native`'s C, pinned, behind a safe API |
 
 ## 3. Cryptography
 
 - **Established constructions only.** No primitive is written by hand, and the handshake is a
-  published pattern: one Noise instance, `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`.
-- **No negotiation.** A wire version runs exactly one Noise instance. A version an endpoint does
-  not speak is refused with an explicit message, so the caller can tell what went wrong.
-- **An identity is a key.** An endpoint is its Ed25519 public key. There is no certificate
-  authority, account or name service in the library: an application decides which keys it trusts.
+  published pattern: one Noise instance, `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, followed by an
+  upgrade with ML-KEM-768 (FIPS 203) that composes published constructions (below).
+- **Threat B: X25519 may be broken now.** convesso is designed against an active attacker who
+  computes X25519 today, not only against one who records traffic for a quantum computer later.
+  Against recording, an ephemeral KEM would be enough; against an active attacker, authentication
+  must hold without X25519 as well. So nothing travels under the handshake's keys but the
+  upgrade: a first contact carries no data, and every packet of a session waits for the keys the
+  upgrade derives.
+- **Hybrid keys.** The session keys come from the Noise chaining key, with every ML-KEM shared
+  secret mixed in, then a transcript that holds the Noise handshake hash and every KEM object, as
+  Noise's HFS extension mixes a KEM secret and X-Wing's combiner binds the ciphertext and the key.
+  Breaking X25519 alone, or ML-KEM alone, leaves them secret. A peer proves its static ML-KEM key by
+  decapsulating, as the KEM-authenticated patterns of PQNoise and Rosenpass do; a renewal's
+  pre-shared key is chained to the session's resumption secret, as Rosenpass feeds its KEM output
+  into WireGuard's pre-shared key, so that a renewal is authenticated by that chain and never by
+  X25519 alone. A formal model of the composition comes before version 2 is released.
+- **No negotiation.** A wire version runs exactly one Noise instance and one KEM. A version an
+  endpoint does not speak is refused with an explicit message, so the caller can tell what went
+  wrong: an endpoint of version 2 answers so to version 1.
+- **An identity is a key, and its KEM key the proof.** An endpoint is reached by its Ed25519
+  public key, its address, and authenticated by its static ML-KEM-768 key, named by a 32-byte hash
+  (`pq_key_hash`). Under threat B an address, and the peer id taken from it, only name a peer to
+  route to: whoever computes X25519 can answer for it. There is no certificate authority, account
+  or name service in the library: an application decides which keys it trusts.
+- **Every binding says how it authenticates.** A context bound to one peer, an acceptance, a
+  context open to everyone, a context that only dials and the pinned relay each name a `BoundPq`:
+  `ExpectedHash` (the peer's KEM key must have this hash), `VerifyUpperLayer` (the hash is handed
+  to the application, which vouches for the session once it has checked it; until then, who sent
+  what arrives is authenticated only classically, and under threat B may be an impostor, so the
+  application uses it only for its own check and takes none of it as the peer's data) or
+  `EphemeralUnauthenticated` (without a secret pre-shared key, secrecy against recording, and
+  nobody authenticated against an attacker who computes X25519; while X25519 holds, the Noise
+  handshake still authenticates the peer by its static X25519 key). None is a default, and none
+  is made from a peer id, so the compiler, not the documentation, refuses a binding that names
+  none.
+- **A session keeps the peer it authenticated.** A renewal that the other side answers as an
+  opening, having no keys, must prove the static KEM key the session authenticated, whatever the
+  binding: under `VerifyUpperLayer` nothing else holds the peer the application checked. Another
+  key closes the session before its new keys carry anything, and its queue goes with it. The same
+  key leaves the vouch as it was, so that forcing such openings buys a peer no longer stay.
 - **Everything after the handshake is encrypted and authenticated**, with forward secrecy and
   protection against replay. A packet is not trusted because of the address it came from.
-- **Keys are short-lived.** A key pair is renewed after 120 seconds of use and deleted after 180.
-  A device that slept runs a fresh handshake when it wakes, in about one round trip.
+- **Keys are short-lived.** A key pair is renewed after 120 seconds of use and deleted after 180,
+  each renewal running an upgrade of its own. A device that slept runs a fresh handshake and
+  upgrade with each peer it reaches when it wakes: two round trips when each side holds the other's
+  static KEM key, up to three when one does not and asks for it. A board keeps its peers' keys in
+  RAM, so its first opening with each after a restart is the cold one. Through a relay whose link
+  is up, this is what reaching a peer costs; reaching the relay is counted apart (§6).
 - **A replayed first contact does nothing.** Every first contact names the sender's boot and a
   stamp that only rises, inside its encryption, as WireGuard's timestamp does. A responder
   remembers the newest it saw from each peer, and a first contact that is not newer has no effect
   before its handshake is confirmed: it is answered, so a sender whose clock went back is never
   refused, but it delivers nothing, wakes nobody and displaces nothing.
-- **Early data is weaker than data in a session, and says so.** A datagram carried in a first
-  contact, to save a round trip, is authenticated and handed over only from a fresh first contact.
-  It can still be replayed to a responder that forgot the sender, after a restart or once its
-  table of peers is full, and it loses its secrecy if the responder's key is ever stolen. The
-  application receives it marked unconfirmed, and declares per context whether it wants it at all.
-- **Secrets do not outlive their use.** Keys, the chaining key and the buffers a first contact is
-  decrypted in are overwritten with zeros when they are no longer needed.
+- **Secrets do not outlive their use.** Keys, the chaining key, the KEM's shared secrets, seeds and
+  coins, the decapsulation key a board derives for each use, and the buffers a first contact is
+  decrypted in are overwritten with zeros when they are no longer needed. The handshake's keys go
+  once the upgrade's are confirmed, and a resumption secret goes with its session's keys.
 
 The primitives come from widely used crates, audited where an audit exists, and each is kept
 above the version that fixes its known advisories:
@@ -121,9 +159,16 @@ above the version that fixes its known advisories:
 | ChaCha20-Poly1305, XChaCha20-Poly1305 | `chacha20poly1305` |
 | BLAKE2s | `blake2` |
 | HMAC, for Noise's key derivation | `hmac` |
+| ML-KEM-768 | `mlkem-native` v2.1.0 (PQ Code Package), its portable C, pinned by commit and built by `convesso-mlkem-native` |
 
-The official test vectors of every primitive run on every target, the embedded ones included. The
-handshake is compared byte for byte with `snow`, an audited Noise implementation. `cargo-deny`
+The C is called only from `convesso-mlkem-native`: its three `unsafe` calls, each passing arrays of
+the lengths FIPS 203 gives, are the whole boundary, behind a safe API. The core, the stream layer
+and the embedded driver forbid `unsafe`.
+
+The official test vectors of every primitive run on every target, the embedded ones included; for
+ML-KEM, NIST's ACVP vectors run on the host, and on the embedded targets the vectors of a second
+implementation checked against them. The handshake is compared byte for byte with `snow`, an
+audited Noise implementation, and the upgrade with that second implementation. `cargo-deny`
 fails the build on any dependency with a published advisory.
 
 convesso itself has not been audited yet. We plan an external audit before version 1.0, and until
@@ -198,16 +243,33 @@ never reaches the next one.
 
 Each driver gives the core a **boot** when it starts, which every first contact names (§3). The
 tokio driver uses the Unix time in milliseconds, or an epoch the application keeps; a clock set
-back costs early data a round trip, never a connection. The embedded driver uses an epoch its
+back never costs a connection. The embedded driver uses an epoch its
 integrator gives, from a clock or a counter kept across resets, or else draws a random boot.
 
 **The relay runs whatever its sockets do.** An accept that fails, for lack of descriptors for
 instance, rests the listener for 50 ms and never stops it; a receive error on the UDP socket is
 skipped. A reader that outpaces the relay is held back, never buffered without a bound.
 
-An embedded device is given its identity when it is made, as a 64-byte record, and takes its
-randomness from the chip's hardware generator. If the generator does not work, the driver does not
-start.
+**The KEM runs outside the core.** The core asks its driver for each ML-KEM operation, naming
+where the output goes, and takes the result back; it never holds the static KEM secret, which stays
+with the driver beside the identity. An operation takes about a tenth of a millisecond on a server
+and 7 to 9 ms on a 32-bit microcontroller. Run between the core's calls, it keeps them short, and
+on a board its stack sits beside the core's deepest call rather than on top of it.
+
+**An upgrade leaves at the transport's pace.** Its objects are over a kilobyte each. The core
+outputs the next one only when the driver says the transport can take it, and on a board each
+object is computed straight into the free frame, then sealed: the embedded driver's relay link
+holds one frame, so a burst there leaves one object at a time rather than losing the rest. An
+object sent again is rebuilt from its seed or coins, never stored.
+
+An embedded device is given its identity when it is made, as a record of 1,312 bytes: its X25519
+scalar, its address, its 64-byte ML-KEM seed and its encapsulation key. The node reads the
+encapsulation key where it lies, in flash; each decapsulation with the static key derives the key
+pair from the seed, checks it against the record, and zeroes it after use. A record whose seed is
+blank does not start. The tokio driver keeps the seed in a file beside the identity, created once
+with private permissions; a file that cannot be read stops the start rather than make a new key,
+which would change the hash that peers pin. An embedded device takes its randomness from the
+chip's hardware generator. If the generator does not work, the driver does not start.
 
 The core does not draw from the hardware directly, but from a generator over ChaCha20 that the
 hardware seeds. Its key is the XOR of two 32-byte hardware blocks read at start. Each draw takes
@@ -239,13 +301,23 @@ Two devices behind NATs often cannot reach each other at first. A relay helps th
 
 - **It forwards sealed packets between keys.** The relay cannot read, forge or alter what it
   carries. It does learn which keys use it and which pairs talk, but not what they say.
-- **Its key is pinned.** A client is given the relay's public key, and accepts no other relay in
-  its place. The relay is reached through an ordinary convesso session, so an impostor on the
-  network fails the handshake.
+- **Its keys are pinned.** A client is given the relay's public key and the hash of its static KEM
+  key, and accepts no other relay in its place. The relay is reached through an ordinary convesso
+  session, so an impostor on the network fails the upgrade.
+- **The relay session upgrades before any frame.** No register, forward or deliver travels before
+  the relay session's upgrade completes: who talks to whom is kept from the network as the content
+  is. The relay authenticates each client by the first KEM key it proves, kept in memory on
+  probation, then written once the client comes back hours later, and closes a later session that
+  proves another. Whoever breaks a client's X25519 thus cannot register as that client and learn
+  who seeks it.
 - **TCP keeps a device reachable, UDP carries the traffic.** A resting device keeps one TCP link,
   through which the relay can wake it. Active traffic moves to UDP as soon as UDP is seen to work.
-- **A device that wakes reaches a peer in one datagram.** The first packet for the peer travels
-  inside the handshake with the relay.
+- **A device that wakes reaches its relay first.** With no keys for the relay, its first packet for
+  a peer waits in the relay session's queue, and leaves under the keys of that session's upgrade:
+  two round trips to the relay when each side holds the other's static KEM key, up to three when
+  one asks for it. The client stores the relay's key, and the relay its stable clients' (a key in
+  flash or a file, kept across restarts), so the cold case comes once per client and relay. The
+  peer's own handshake and upgrade follow, as §3 counts them. Nothing travels inside a handshake.
 - **The relay tells a client its public address,** inside their session, when it changes, so no
   separate address probes are needed.
 - **A peer that comes is reached at once.** The relay remembers, for a dial's life, who sought a
@@ -354,6 +426,12 @@ a device that does not need it does not carry it.
   forgotten: a server holds the channels in use, not one for every peer it ever met. A reset
   reports a loss only: a peer that restarted between two messages continues silently, since
   nothing was lost and, on the wire, a restart and a session that went idle look the same.
+- **What a channel carries waits for a vouch.** A new session under `VerifyUpperLayer` may have
+  another peer behind it than the old one. A channel that still carries data from the old
+  session sends none of it into the new one until the application vouches for it; the driver
+  tells the channel both, as it tells it of every connection. What a channel receives is not
+  held: messages arrive before the vouch as after, and the application, as for datagrams, uses
+  those that came before only for its own check.
 
 ## 9. How it is checked
 
@@ -373,7 +451,19 @@ a device that does not need it does not carry it.
   function's frame recorded, its calls are read from the disassembly, and the deepest chain from
   each of its roots is compared with `stack-budget.toml`. A call through a trait object or a
   function pointer counts as the deepest of the targets declared for it, and convesso's own are
-  counted, so that a new one is seen in review (`scripts/stack.py`).
+  counted, so that a new one is seen in review (`scripts/stack.py`). The C library's frames come
+  from the call graph GCC writes beside each object (`-fcallgraph-info=su`); a call that graph
+  cannot resolve, or a frame of unbounded size, fails the check.
+- **An overflow at run time is not checked.** The vectors run under QEMU with nothing below the
+  stack to catch it: an overflow there writes into static memory, and no check fails. The budget
+  is what CI guarantees, and an embedded integrator gives each task at least its figure and
+  guards the floor of the stack on the device:
+  - on Cortex-M, with `flip-link`, which places the stack below static memory so that an
+    overflow faults at the start of RAM, or with an MPU region at the floor of each stack;
+  - on the ESP32-C3, with the ASSIST_DEBUG stack pointer monitor (`DebugAssist` in esp-hal),
+    which interrupts as the stack pointer passes a bound, or ESP-IDF's
+    `CONFIG_ESP_SYSTEM_HW_STACK_GUARD`, which uses it. esp-hal's default guard watches a single
+    word near the floor, and a frame larger than the distance to it can step over it.
 - **A check that the core needs no allocator** runs on every change.
 - **Every change reaches `main` through a pull request,** checked as merged with `main`. Each
   check runs when the files it covers change: the host checks always, the embedded ones for what

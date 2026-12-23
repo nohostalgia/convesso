@@ -12,20 +12,28 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use convesso_core::endpoint::{HintError, SendError};
-use convesso_core::handshake::{Admission, Decision, Entropy, RefusalCode, ResponderError};
+use convesso_core::handshake::{
+    Admission, Decision, DialError, Entropy, RefusalCode, ResponderError,
+};
 use convesso_core::identity::{Identity, PeerId};
 use convesso_core::relay::Link;
+use convesso_core::upgrade::UpgradeError;
 use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::{EntropyError, OsEntropy, SystemEntropy};
+use convesso_tokio::relay_server::{Notice, RelayKeys};
 use convesso_tokio::{
-    Access, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node, NodeError,
-    NodeEvent, RelayLocation, StartError,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node,
+    NodeError, NodeEvent, PqKey, RelayLocation, StartError,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 /// A relay on the loopback, UDP and TCP on one port; returns where it is.
@@ -35,6 +43,11 @@ async fn relay() -> RelayLocation {
 
 /// A relay with the key of `seed`.
 async fn relay_with(seed: u8) -> RelayLocation {
+    relay_keeping(seed, RelayKeys::new(PqKey::from_seed(&[0xee; 64]).unwrap())).await
+}
+
+/// A relay with the key of `seed` and `keys`.
+async fn relay_keeping(seed: u8, keys: RelayKeys) -> RelayLocation {
     let identity = identity(seed);
     let address = *identity.address();
     // UDP and TCP on one port: a port the system gives for UDP may be one it
@@ -46,17 +59,22 @@ async fn relay_with(seed: u8) -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq_hash = keys.pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay, keys, udp, listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -65,6 +83,7 @@ async fn relay_with(seed: u8) -> RelayLocation {
 async fn start(seed: u8, relay: Option<&RelayLocation>) -> (Node, Events) {
     convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: relay.cloned(),
@@ -77,7 +96,15 @@ async fn start(seed: u8, relay: Option<&RelayLocation>) -> (Node, Events) {
 
 /// Opens `name` on `node`, everyone admitted, `events` waiting at most.
 async fn open(node: &Node, name: &[u8], events: usize) -> (Context, ContextEvents) {
-    open_with(node, name, Access::Everyone, events).await
+    open_with(
+        node,
+        name,
+        Access::Everyone {
+            pq: BoundPq::EphemeralUnauthenticated,
+        },
+        events,
+    )
+    .await
 }
 
 async fn open_with(
@@ -91,7 +118,9 @@ async fn open_with(
         ContextOptions {
             access,
             events,
-            ..ContextOptions::default()
+            ..ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            })
         },
     )
     .await
@@ -205,7 +234,8 @@ impl SystemEntropy for Failing {
 /// Scenario: a generator failure stops the start, before any socket exists.
 #[tokio::test]
 async fn a_generator_failure_stops_the_start() {
-    let result = convesso_tokio::start_with(identity(1), Config::default(), Failing).await;
+    let result =
+        convesso_tokio::start_with(identity(1), pq_key(1), Config::default(), Failing).await;
     match result {
         Err(StartError::Entropy(error)) => assert!(error.to_string().contains("generator")),
         Err(other) => panic!("another error: {other}"),
@@ -412,7 +442,15 @@ async fn a_dropped_handle_closes_its_context() {
 #[tokio::test]
 async fn a_dial_only_context_is_reached_by_no_one() {
     let (a, _a_node) = start(16, None).await;
-    let (a_app, mut a_events) = open_with(&a, b"app", Access::DialOnly, 64).await;
+    let (a_app, mut a_events) = open_with(
+        &a,
+        b"app",
+        Access::DialOnly {
+            pq: BoundPq::EphemeralUnauthenticated,
+        },
+        64,
+    )
+    .await;
     let (b, _b_node, b_app, mut b_events) = node(17, None, 64).await;
     let (c, _c_node, c_app, _c_events) = node(18, None, 64).await;
     hints(&a, &b).await;
@@ -437,13 +475,22 @@ async fn a_context_opened_twice_is_refused() {
     let (a, _a_node, a_app, _a_events) = node(19, None, 64).await;
     let (b, _b_node, _b_app, mut b_events) = node(20, None, 64).await;
     hints(&a, &b).await;
-    for access in [Access::Everyone, Access::DialOnly] {
+    for access in [
+        Access::Everyone {
+            pq: BoundPq::EphemeralUnauthenticated,
+        },
+        Access::DialOnly {
+            pq: BoundPq::EphemeralUnauthenticated,
+        },
+    ] {
         let refused = a
             .context(
                 b"app",
                 ContextOptions {
                     access,
-                    ..ContextOptions::default()
+                    ..ContextOptions::new(Access::Everyone {
+                        pq: BoundPq::EphemeralUnauthenticated,
+                    })
                 },
             )
             .await;
@@ -453,8 +500,13 @@ async fn a_context_opened_twice_is_refused() {
         ));
     }
     assert!(matches!(
-        a.context(convesso_core::relay::CONTEXT, ContextOptions::default())
-            .await,
+        a.context(
+            convesso_core::relay::CONTEXT,
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated
+            })
+        )
+        .await,
         Err(NodeError::Context(ResponderError::RelayContext))
     ));
     a_app
@@ -470,13 +522,20 @@ struct Only(Vec<PeerId>);
 impl Admission for Only {
     fn admit(&mut self, peer: &PeerId, _context: &[u8]) -> Decision {
         if self.0.contains(peer) {
-            Decision::Accept { psk: None }
+            Decision::Accept {
+                psk: None,
+                pq: BoundPq::EphemeralUnauthenticated,
+            }
         } else {
             Decision::Refuse {
                 code: RefusalCode::application(0x0123).unwrap(),
                 psk: None,
             }
         }
+    }
+
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::EphemeralUnauthenticated
     }
 }
 
@@ -497,7 +556,13 @@ async fn a_narrowed_access_closes_the_sessions_no_longer_admitted() {
     datagram(&mut s_events).await;
 
     s_app
-        .set_access(Access::Bound(a.address().peer_id()), 0x0200)
+        .set_access(
+            Access::Bound {
+                peer: a.address().peer_id(),
+                pq: BoundPq::ExpectedHash(pq_key(21).pq_key_hash()),
+            },
+            0x0200,
+        )
         .await
         .unwrap();
     let s_peer = s.address().peer_id();
@@ -765,6 +830,7 @@ async fn tls_without_the_feature_is_refused() {
     };
     let started = convesso_tokio::start(
         identity(46),
+        pq_key(46),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: Some(wrapped.clone()),
@@ -780,6 +846,13 @@ async fn tls_without_the_feature_is_refused() {
         matches!(event, NodeEvent::RelayAvailable).then_some(())
     })
     .await;
+}
+
+/// Options open to every peer, which the application would authenticate.
+fn everyone() -> ContextOptions {
+    ContextOptions::new(Access::Everyone {
+        pq: BoundPq::EphemeralUnauthenticated,
+    })
 }
 
 // --- the core's session controls -------------------------------------------------------
@@ -804,8 +877,7 @@ async fn pair_with(options: impl Fn() -> ContextOptions) -> [(Node, Context, Con
 /// connection, and the session has keys.
 #[tokio::test]
 async fn a_session_opened_without_data() {
-    let [(_a, a_app, mut a_events), (b, _b_app, _b_events)] =
-        pair_with(ContextOptions::default).await;
+    let [(_a, a_app, mut a_events), (b, _b_app, _b_events)] = pair_with(everyone).await;
     let peer = b.address().peer_id();
     assert!(!a_app.is_live(peer).await.unwrap());
     a_app.connect(b.address()).await.unwrap();
@@ -848,46 +920,25 @@ async fn the_passive_keepalive_of_a_peer_with_no_session() {
 }
 
 /// Scenario: options left out change nothing: a first datagram arrives as a
-/// datagram, not in the first contact.
+/// datagram, after the connection.
 #[tokio::test]
 async fn options_left_out_change_nothing() {
-    let [(_a, a_app, _a_events), (b, _b_app, mut b_events)] =
-        pair_with(ContextOptions::default).await;
+    let [(a, a_app, _a_events), (b, _b_app, mut b_events)] = pair_with(everyone).await;
     a_app.send(b.address(), b"plain".to_vec()).await.unwrap();
-    let first = next(&mut b_events, |e| match e {
-        ContextEvent::Datagram { data, .. } => Some(Ok(data)),
-        ContextEvent::EarlyDatagram { data, .. } => Some(Err(data)),
-        _ => None,
-    })
-    .await;
-    assert_eq!(first, Ok(b"plain".to_vec()));
-}
-
-/// Early data between two nodes: the first datagram arrives as an early
-/// datagram, before the connection, and not again.
-#[tokio::test]
-async fn early_data_arrives_before_the_connection() {
-    let early = || ContextOptions {
-        early_data: true,
-        ..ContextOptions::default()
-    };
-    let [(a, a_app, _a_events), (b, _b_app, mut b_events)] = pair_with(early).await;
-    a_app.send(b.address(), b"early".to_vec()).await.unwrap();
     let peer = a.address().peer_id();
-    let first = next(&mut b_events, |e| match e {
-        ContextEvent::EarlyDatagram { peer: p, data } if p == peer => Some(Ok(data)),
-        ContextEvent::Connected { .. } | ContextEvent::Datagram { .. } => Some(Err(e)),
+    let connected = next(&mut b_events, |e| match e {
+        ContextEvent::Connected { peer: p } if p == peer => Some(Ok(())),
+        ContextEvent::Datagram { data, .. } => Some(Err(data)),
         _ => None,
     })
     .await;
-    assert_eq!(first.unwrap(), b"early".to_vec());
-    a_app.send(b.address(), b"then".to_vec()).await.unwrap();
-    let data = next(&mut b_events, |e| match e {
+    assert_eq!(connected, Ok(()), "the connection first");
+    let first = next(&mut b_events, |e| match e {
         ContextEvent::Datagram { data, .. } => Some(data),
         _ => None,
     })
     .await;
-    assert_eq!(data, b"then".to_vec());
+    assert_eq!(first, b"plain".to_vec());
 }
 
 /// Scenario: holding a peer with no session is refused with the core's error.
@@ -902,18 +953,15 @@ async fn holding_a_peer_with_no_session_is_refused() {
 
 // --- freshness across starts ------------------------------------------------------------
 
-/// Node 33, with `epoch` or the clock's, early data in `app`, and node 34,
-/// each knowing where the other is; returns them, B's events last.
-async fn early_pair(
+/// Node 33, with `epoch` or the clock's, and node 34, each with `app` open
+/// and knowing where the other is; returns them, B's events last.
+async fn started_pair(
     epoch: Option<u64>,
     b: Option<(Node, Context, ContextEvents)>,
 ) -> (Node, Context, (Node, Context, ContextEvents)) {
-    let early = || ContextOptions {
-        early_data: true,
-        ..ContextOptions::default()
-    };
     let (a, _) = convesso_tokio::start(
         identity(33),
+        pq_key(33),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             boot_epoch: epoch,
@@ -926,7 +974,15 @@ async fn early_pair(
         Some(b) => b,
         None => {
             let (node, _) = start(34, None).await;
-            let (app, events) = node.context(b"app", early()).await.unwrap();
+            let (app, events) = node
+                .context(
+                    b"app",
+                    ContextOptions::new(Access::Everyone {
+                        pq: BoundPq::EphemeralUnauthenticated,
+                    }),
+                )
+                .await
+                .unwrap();
             (node, app, events)
         }
     };
@@ -936,62 +992,294 @@ async fn early_pair(
     b.0.set_hint(a.address().peer_id(), a.local_addr())
         .await
         .unwrap();
-    let (a_app, _) = a.context(b"app", early()).await.unwrap();
+    let (a_app, _) = a
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
+        .await
+        .unwrap();
     (a, a_app, b)
 }
 
-/// The next datagram B's application gets, and whether it came early.
-async fn early_or_not(events: &mut ContextEvents) -> (Vec<u8>, bool) {
+/// The next datagram B's application gets.
+async fn next_datagram(events: &mut ContextEvents) -> Vec<u8> {
     next(events, |e| match e {
-        ContextEvent::EarlyDatagram { data, .. } => Some((data, true)),
-        ContextEvent::Datagram { data, .. } => Some((data, false)),
+        ContextEvent::Datagram { data, .. } => Some(data),
         _ => None,
     })
     .await
 }
 
-/// Scenario: two starts of a tokio node are ordered. A starts, sends B early
-/// data, stops, starts again a moment later and sends again: both first
-/// contacts are fresh at B, both datagrams early.
+/// Scenario: two starts of a tokio node are ordered. A starts, sends B a
+/// datagram, stops, starts again a moment later and sends again: both
+/// sessions open and both datagrams arrive.
 #[tokio::test]
 async fn two_starts_of_a_tokio_node_are_ordered() {
-    let (a, a_app, mut b) = early_pair(None, None).await;
+    let (a, a_app, mut b) = started_pair(None, None).await;
     a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"first".to_vec());
     drop(a_app);
     drop(a);
     tokio::time::sleep(Duration::from_millis(20)).await;
     b.0.close_peer(identity(33).peer_id(), 0x0100)
         .await
         .unwrap();
-    let (_a, a_app, mut b) = early_pair(None, Some(b)).await;
+    let (_a, a_app, mut b) = started_pair(None, Some(b)).await;
     a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"second".to_vec());
 }
 
 /// Scenario: a clock set back delays, never refuses. A starts with an epoch,
 /// then again with a lower one, as a clock set back would give: the session
-/// opens, and the datagram arrives once, under its keys rather than early.
+/// opens, and the datagram arrives once, under its keys.
 #[tokio::test]
 async fn a_clock_set_back_delays_never_refuses() {
-    let (a, a_app, mut b) = early_pair(Some(2_000), None).await;
+    let (a, a_app, mut b) = started_pair(Some(2_000), None).await;
     a_app.send(b.0.address(), b"first".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"first".to_vec(), true));
+    assert_eq!(next_datagram(&mut b.2).await, b"first".to_vec());
     drop(a_app);
     drop(a);
     tokio::time::sleep(Duration::from_millis(20)).await;
     b.0.close_peer(identity(33).peer_id(), 0x0100)
         .await
         .unwrap();
-    let (_a, a_app, mut b) = early_pair(Some(1_000), Some(b)).await;
+    let (_a, a_app, mut b) = started_pair(Some(1_000), Some(b)).await;
     a_app.send(b.0.address(), b"second".to_vec()).await.unwrap();
-    assert_eq!(early_or_not(&mut b.2).await, (b"second".to_vec(), false));
+    assert_eq!(next_datagram(&mut b.2).await, b"second".to_vec());
     settle(300).await;
     assert!(
-        !waiting(&mut b.2).await.iter().any(|e| matches!(
-            e,
-            ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. }
-        )),
+        !waiting(&mut b.2)
+            .await
+            .iter()
+            .any(|e| matches!(e, ContextEvent::Datagram { .. })),
         "delivered once"
     );
+}
+
+// --- the upgrade ------------------------------------------------------------------------
+
+/// Nodes `seeds`, each with `pq` open: A bound to B, authenticating it by
+/// `a_pq`; B open to every peer, verifying each in the upper layer. They
+/// reach each other through `relay` when given, else directly.
+async fn pq_pair(
+    seeds: [u8; 2],
+    a_pq: BoundPq,
+    relay: Option<&RelayLocation>,
+) -> [(Node, Context, ContextEvents); 2] {
+    let (a, _) = start(seeds[0], relay).await;
+    let (b, _) = start(seeds[1], relay).await;
+    let peer = b.address().peer_id();
+    let (a_app, a_events) = open_with(&a, b"pq", Access::Bound { peer, pq: a_pq }, 64).await;
+    let (b_app, b_events) = open_with(
+        &b,
+        b"pq",
+        Access::Everyone {
+            pq: BoundPq::VerifyUpperLayer,
+        },
+        64,
+    )
+    .await;
+    if relay.is_some() {
+        reachable(&b).await;
+    } else {
+        hints(&a, &b).await;
+    }
+    [(a, a_app, a_events), (b, b_app, b_events)]
+}
+
+/// A sends B a datagram in `pq` and B answers: each proved its static KEM
+/// key, the hashes are those each publishes, and B's application vouches
+/// for A. Whether the datagrams were relayed, and the UDP packets each sent.
+async fn upgrade_between(
+    [(a, a_app, mut a_events), (b, b_app, mut b_events)]: [(Node, Context, ContextEvents); 2],
+) -> (bool, [u64; 2]) {
+    a_app.send(b.address(), b"hello".to_vec()).await.unwrap();
+    let (data, relayed) = datagram(&mut b_events).await;
+    assert_eq!(data, b"hello");
+    let (a_id, b_id) = (a.address().peer_id(), b.address().peer_id());
+    assert_eq!(
+        a_app.peer_pq_hash(b_id).await.unwrap(),
+        Some(b.pq_key_hash())
+    );
+    assert_eq!(
+        b_app.peer_pq_hash(a_id).await.unwrap(),
+        Some(a.pq_key_hash())
+    );
+    let binding = b_app.channel_binding(a_id).await.unwrap().unwrap();
+    assert_eq!(a_app.channel_binding(b_id).await.unwrap(), Some(binding));
+    assert!(b_app.vouch(a_id, binding).await.unwrap());
+    b_app.send(a.address(), b"back".to_vec()).await.unwrap();
+    assert_eq!(datagram(&mut a_events).await, (b"back".to_vec(), relayed));
+    let mut sent = [0; 2];
+    for (node, sent) in [&a, &b].into_iter().zip(&mut sent) {
+        let stats = node.stats().await.unwrap();
+        assert!(stats.kem_operations > 0, "{stats:?}");
+        *sent = stats.udp_sent;
+    }
+    (relayed, sent)
+}
+
+/// Scenario: two tokio nodes upgrade through the relay and directly. A
+/// expects B's KEM key by its hash, B verifies A's in the upper layer: both
+/// sessions upgrade, each side reports the key the other proved, and the
+/// application's vouch holds.
+///
+/// Scenario: the tokio node answers each KEM operation before its next
+/// packet. Directly, each side sends seven packets, the opening's on a wire
+/// that loses nothing: an object dropped because the upgrade's slot was
+/// still taken would be sent again, and counted.
+#[tokio::test]
+async fn two_nodes_upgrade_through_the_relay_and_directly() {
+    let relay = relay().await;
+    let expected = BoundPq::ExpectedHash(pq_key(71).pq_key_hash());
+    let (relayed, _) = upgrade_between(pq_pair([70, 71], expected, Some(&relay)).await).await;
+    assert!(relayed);
+    let expected = BoundPq::ExpectedHash(pq_key(73).pq_key_hash());
+    let (relayed, sent) = upgrade_between(pq_pair([72, 73], expected, None).await).await;
+    assert!(!relayed);
+    assert_eq!(sent, [7, 7], "nothing sent again");
+}
+
+/// Scenario: an open context names how it authenticates. A context bound to
+/// a peer under another KEM key's hash than the one it proves: the dial
+/// fails on the key, and nothing reaches the peer's application. (That
+/// options naming no access do not build is [`ContextOptions`]'s own check.)
+#[tokio::test]
+async fn a_peer_under_another_key_hash_is_refused() {
+    let wrong = BoundPq::ExpectedHash(pq_key(76).pq_key_hash());
+    let [(_a, a_app, mut a_events), (b, _b_app, mut b_events)] =
+        pq_pair([74, 75], wrong, None).await;
+    a_app.send(b.address(), b"hello".to_vec()).await.unwrap();
+    let (peer, error) = next(&mut a_events, |e| match e {
+        ContextEvent::ReopenFailed { peer, error } => Some((peer, error)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(peer, b.address().peer_id());
+    assert_eq!(error, DialError::Upgrade(UpgradeError::KeyMismatch));
+    assert!(
+        !waiting(&mut b_events)
+            .await
+            .iter()
+            .any(|e| matches!(e, ContextEvent::Datagram { .. })),
+        "nothing reached B"
+    );
+}
+
+/// Node `seed` pinned to `relay`, keeping the relay's key in `file`, until
+/// it is registered; the KEM operations it ran.
+async fn kept_relay_key(seed: u8, relay: &RelayLocation, file: &std::path::Path) -> u64 {
+    let (node, mut events) = convesso_tokio::start(
+        identity(seed),
+        pq_key(seed),
+        Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            relay: Some(relay.clone()),
+            relay_key_file: Some(file.to_owned()),
+            ..Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    node.set_reachable(true).await.unwrap();
+    node_event(&mut events, |event| {
+        matches!(event, NodeEvent::RelayAvailable).then_some(())
+    })
+    .await;
+    // The key is written off the node's task.
+    settle(100).await;
+    node.stats().await.unwrap().kem_operations
+}
+
+/// Scenario: the relay's key is kept once fetched. A node pinned to a relay
+/// writes the relay's static key once its first relay session fetched it;
+/// after a restart it loads it, encapsulates to it at once, and writes
+/// nothing; a file holding another key is ignored, the key fetched again
+/// and the file written again with it. Each start meets a relay just
+/// started, with the same keys, so that only the node's side differs.
+#[tokio::test]
+async fn the_relay_key_is_kept_once_fetched() {
+    let file = std::env::temp_dir().join(format!("convesso-relay-key-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let relay_key = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let fetched = kept_relay_key(80, &relay().await, &file).await;
+    assert_eq!(std::fs::read(&file).unwrap(), relay_key.encapsulation_key());
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let loaded = kept_relay_key(80, &relay().await, &file).await;
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        written
+    );
+    // Held, the key spares the operation on the key that comes.
+    assert_eq!(loaded + 1, fetched);
+    std::fs::write(&file, pq_key(81).encapsulation_key()).unwrap();
+    let again = kept_relay_key(80, &relay().await, &file).await;
+    assert_eq!(again, fetched);
+    assert_eq!(std::fs::read(&file).unwrap(), relay_key.encapsulation_key());
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// Hex digits of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Scenario: a stable entry survives the relay's restart. A relay starts
+/// from a TOFU file holding a stable entry for A's key. A under another key
+/// is closed, and the conflict reported with the hash kept; A under its key
+/// is then served; and the file, written again at start, still holds the
+/// entry alone.
+#[tokio::test]
+async fn a_stable_entry_survives_the_relay_restart() {
+    let file = std::env::temp_dir().join(format!("convesso-relay-tofu-{}", std::process::id()));
+    let a = identity(82).peer_id();
+    let kept = pq_key(82).pq_key_hash();
+    let written = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let entry = format!("R {} {} {written}\n", hex(a.as_bytes()), hex(&kept));
+    std::fs::write(&file, &entry).unwrap();
+    let (notices, mut noticed) = tokio::sync::mpsc::unbounded_channel();
+    let relay = relay_keeping(
+        101,
+        RelayKeys {
+            tofu_file: Some(file.clone()),
+            notices: Some(notices),
+            ..RelayKeys::new(PqKey::from_seed(&[0xee; 64]).unwrap())
+        },
+    )
+    .await;
+    let (other, other_events) = convesso_tokio::start(
+        identity(82),
+        pq_key(83),
+        Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            relay: Some(relay.clone()),
+            ..Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    other.set_reachable(true).await.unwrap();
+    let notice = timeout(Duration::from_secs(2), noticed.recv())
+        .await
+        .expect("a notice within two seconds")
+        .unwrap();
+    assert!(
+        matches!(notice, Notice::Conflict { peer, kept: hash } if peer == a && hash == kept),
+        "{notice:?}"
+    );
+    drop((other, other_events));
+    let (node, mut events) = start(82, Some(&relay)).await;
+    node.set_reachable(true).await.unwrap();
+    node_event(&mut events, |event| {
+        matches!(event, NodeEvent::RelayAvailable).then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), entry);
+    std::fs::remove_file(&file).unwrap();
 }

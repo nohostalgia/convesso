@@ -19,14 +19,18 @@ use convesso_core::identity::Identity;
 use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node, NodeEvent,
-    RelayLocation, Resolver,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events, Node,
+    NodeEvent, PqKey, RelayLocation, Resolver,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 /// A relay on the loopback, UDP and TCP on one port, named `relay.test`;
@@ -41,17 +45,26 @@ async fn relay() -> (RelayLocation, SocketAddr) {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     let location = RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("relay.test:{port}"),
         tls: false,
     };
@@ -85,6 +98,7 @@ async fn node(
 ) -> (Node, Events, Context, ContextEvents) {
     let (node, events) = convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay,
@@ -95,7 +109,12 @@ async fn node(
     .await
     .expect("a node starts whatever the name server does");
     let (app, app_events) = node
-        .context(b"app", ContextOptions::default())
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
         .await
         .unwrap();
     (node, events, app, app_events)
@@ -141,6 +160,7 @@ async fn changing_to_a_relay_whose_name_does_not_resolve_is_accepted() {
     let elsewhere = RelayLocation {
         host: "nowhere.invalid:7400".into(),
         address: *identity(101).address(),
+        pq: BoundPq::ExpectedHash([0; 32]),
         tls: false,
     };
     a.set_relay(Some(elsewhere)).await.unwrap();

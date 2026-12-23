@@ -1,10 +1,10 @@
-//! The responder's side of version 1's handshake.
+//! The responder's side of version 2's handshake.
 //!
 //! Every check that can fail without a Diffie-Hellman comes first, and any
 //! failure before admission is met with silence and leaves no state:
 //!
 //! 1. byte 0: an unknown version is answered by the wire invariants, or not;
-//! 2. the first contact's length and type (a payload's length included);
+//! 2. the first contact's length and type;
 //! 3. `mac1`, for the cost of a hash;
 //! 4. the ephemeral key: an exact replay of a recent first contact stops here;
 //! 5. the load bucket: under load, `mac2` must be valid for the packet's
@@ -15,11 +15,8 @@
 //! 8. a context bound to one `PeerId` meets every other with silence;
 //! 9. the application's admission decision, by `PeerId`.
 //!
-//! A first contact with a payload (type `0x05`) is tried only under the
-//! contexts that accept one. Its payload reaches the application only after
-//! admission accepts, written after the response in the output buffer: it is
-//! authenticated as the initiator's, but unconfirmed, because Noise's first
-//! payload can be replayed.
+//! A first contact never carries a payload in version 2: version 1's type
+//! `0x05` is not a first contact, and meets silence.
 //!
 //! An accepted handshake becomes [`Pending`]: keys exist, no event is raised,
 //! and nothing replaces a confirmed session until the initiator's first
@@ -29,20 +26,18 @@
 use x25519_dalek::StaticSecret;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::messages::{
-    self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, TYPE_INITIATION_PAYLOAD,
-    WireDecision,
-};
+use super::messages::{self, DECISION_LEN, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
-    Admission, ChannelBinding, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index,
-    MAX_PAYLOAD, NO_PSK, PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN,
-    RefusalCode,
+    Admission, Context, ContextTooLong, Decision, Entropy, FRESHNESS_LEN, Index, NO_PSK,
+    PENDING_LIFETIME, PENDING_PER_PEER, PROLOGUE_MAX, RESPONSE_LEN, RefusalCode,
 };
 use crate::dos::{self, Bucket, CookieSecret, Source, SourceKey};
 use crate::identity::{Identity, PeerId};
 use crate::noise::{self, Completed};
-use crate::storage::{Config, Table};
+use crate::pq::BoundPq;
+use crate::storage::{Config, Maybe, Table};
 use crate::time::Instant;
+use crate::upgrade::Resumption;
 use crate::wire::{self, Classified, Mac1Key, Version};
 
 /// How often a responder draws a new index before giving up on a collision.
@@ -88,28 +83,42 @@ impl core::fmt::Display for ResponderError {
 }
 
 /// Who may reach this endpoint in a context it serves.
+///
+/// Its tag is a byte of its own, `0` for [`Access::Policy`]: the empty state
+/// of a context served is all zero bytes (`DESIGN.md §2`), where the compiler
+/// would mark `Policy` in a spare value of [`BoundPq`]'s tag. That zero is a
+/// free slot's, never a context's access by default: `Access` has no
+/// `Default`, and each context served names its own.
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_core::handshake::Access::default();
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Access {
     /// Whoever the application's [`Admission`] accepts, asked for each first
     /// contact.
-    Policy,
+    Policy = 0,
     /// This peer alone: a first contact from any other is met with silence,
-    /// and admission is not asked.
-    Bound(PeerId),
+    /// and admission is not asked. The `PeerId` only names the peer to route
+    /// to; the upgrade authenticates it as `pq` says.
+    Bound {
+        /// The peer.
+        peer: PeerId,
+        /// How the upgrade authenticates the peer's static ML-KEM key.
+        pq: BoundPq,
+    } = 1,
 }
 
-/// A context served: who may reach it, and whether a first contact may carry
-/// a payload in it.
+/// A context served: who may reach it.
 #[derive(Debug, Clone, Copy)]
 pub struct Served {
     access: Access,
-    accepts_payload: bool,
 }
 
 impl crate::storage::Empty for Served {
     const EMPTY: Self = Self {
         access: Access::Policy,
-        accepts_payload: false,
     };
 }
 
@@ -117,16 +126,27 @@ impl core::error::Error for ResponderError {}
 
 /// Where this side stands with the initiator of a first contact, in its
 /// context, as the endpoint knows it (`PROTOCOL.md §3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Standing {
-    /// No live keys: a renewal is answered `02 00 00`.
+    /// No live keys: a renewal is answered `02 00 00`, under the
+    /// application's pre-shared key alone.
     NoKeys,
-    /// Live keys: a renewal renews them.
-    LiveKeys,
+    /// Live keys, and the session's resumption secret: a renewal renews
+    /// them, and is answered under the pre-shared key chained to it.
+    LiveKeys(Resumption),
     /// This side's own opening to the peer crossed this one, and wins: the
     /// first contact is met with silence, and the peer's dial yields.
     Ignore,
+    /// No keys, and no room for a session: an admitted initiator is answered
+    /// BUSY, to try again after this many milliseconds (`PROTOCOL.md §5`).
+    Busy(u16),
 }
+
+/// The handshakes a responder holds pending that open a session, other than
+/// the one it answers, for an endpoint to count against its room
+/// (`PROTOCOL.md §5`): it visits the peer and context of each, once a key,
+/// fresh ones alone.
+pub type Claims<'a> = &'a dyn Fn(&mut dyn FnMut(&PeerId, &Context));
 
 /// What a responder does with a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,20 +155,6 @@ pub enum ResponderOutput {
     Silent,
     /// Send the first `n` bytes of the output buffer back to the sender.
     Send(usize),
-    /// Send the first `len` bytes of the output buffer back to the sender: an
-    /// acceptance. The admitted initiator's payload follows it in the buffer,
-    /// `payload` bytes from offset `len`. It is authenticated as `peer`'s, but
-    /// unconfirmed: a replay of the same first contact delivers it again.
-    Payload {
-        /// The response's length.
-        len: usize,
-        /// The payload's length.
-        payload: usize,
-        /// The initiator.
-        peer: PeerId,
-        /// The context.
-        context: Context,
-    },
 }
 
 /// An accepted handshake, not yet confirmed.
@@ -161,9 +167,15 @@ pub struct Pending {
     accepted: u64,
     completed: Completed,
     opens: bool,
+    /// Whether it is a renewal answered `02 00 00`: it opens the session,
+    /// and keeps the static key the session authenticated (`PROTOCOL.md §3`).
+    answered_as_new: bool,
     /// Whether its first contact was fresh: a stale one never displaces a
     /// fresh one, and is the first to give way (`PROTOCOL.md §3`).
     fresh: bool,
+    /// How the upgrade authenticates the initiator: as its context's binding
+    /// says, or the application's acceptance.
+    pq: Maybe<BoundPq>,
 }
 
 impl crate::storage::Empty for Pending {
@@ -177,7 +189,9 @@ impl crate::storage::Empty for Pending {
         accepted: 0,
         completed: Completed::EMPTY,
         opens: false,
+        answered_as_new: false,
         fresh: false,
+        pq: Maybe::None,
     };
 }
 
@@ -266,10 +280,18 @@ impl Pending {
         self.expires_at
     }
 
-    /// The channel binding, equal to the initiator's.
+    /// The Noise handshake hash, equal to the initiator's. It is not the channel
+    /// binding: in version 2 the binding covers the upgrade too
+    /// (`PROTOCOL.md §3`).
     #[must_use]
-    pub const fn channel_binding(&self) -> &ChannelBinding {
+    pub const fn handshake_hash(&self) -> &[u8; 32] {
         &self.completed.handshake_hash
+    }
+
+    /// The Noise chaining key after the response, from which the upgrade
+    /// derives the session keys.
+    pub(crate) const fn chaining_key(&self) -> &[u8; 32] {
+        &self.completed.chaining_key
     }
 
     /// Whether the handshake opens a session, rather than renew one: as the
@@ -280,9 +302,24 @@ impl Pending {
         self.opens
     }
 
+    /// Whether it is a renewal this responder answered `02 00 00`, having no
+    /// keys to renew: it opens the session, which keeps the peer's static key
+    /// (`PROTOCOL.md §3`).
+    pub(crate) const fn answered_as_new(&self) -> bool {
+        self.answered_as_new
+    }
+
     #[cfg(test)]
     pub(crate) fn completed_mut(&mut self) -> &mut Completed {
         &mut self.completed
+    }
+
+    /// How the upgrade authenticates the initiator.
+    pub(crate) fn pq(&self) -> Option<BoundPq> {
+        match self.pq {
+            Maybe::Some(pq) => Some(pq),
+            Maybe::None => None,
+        }
     }
 
     /// Whether its first contact was fresh.
@@ -331,6 +368,11 @@ pub struct Responder<C: Config> {
     fresh: C::Peers<PeerId, Freshness>,
     fresh_order: C::Indices<u64, PeerId>,
     fresh_seq: u64,
+    /// On a profile that keeps an index, where each pending handshake came
+    /// from, counted as its rate is: the share of one source is counted
+    /// over the upgrades a responder answers and those about to begin. A
+    /// bounded profile, with its few pending handshakes, keeps none.
+    pending_sources: C::Indices<Index, SourceKey>,
     #[cfg(test)]
     pub(crate) diffie_hellmans: usize,
 }
@@ -367,6 +409,7 @@ impl<C: Config> Responder<C> {
         fresh: <C::Peers<PeerId, Freshness> as Table<PeerId, Freshness>>::EMPTY,
         fresh_order: <C::Indices<u64, PeerId> as Table<u64, PeerId>>::EMPTY,
         fresh_seq: 0,
+        pending_sources: <C::Indices<Index, SourceKey> as Table<Index, SourceKey>>::EMPTY,
         #[cfg(test)]
         diffie_hellmans: 0,
     };
@@ -400,10 +443,7 @@ impl<C: Config> Responder<C> {
         if self.contexts.get(&context).is_some() {
             return Err(ResponderError::AlreadyServed);
         }
-        let served = Served {
-            access,
-            accepts_payload: false,
-        };
+        let served = Served { access };
         self.contexts
             .insert(context, served)
             .map(|_| ())
@@ -446,48 +486,11 @@ impl<C: Config> Responder<C> {
         self.contexts.remove(context).is_some()
     }
 
-    /// Accepts first contacts with a payload in `context`. None does unless
-    /// told so.
-    ///
-    /// # Errors
-    ///
-    /// [`ResponderError::NotServed`] for a context not served.
-    pub fn accept_payload(&mut self, context: &[u8]) -> Result<(), ResponderError> {
-        let context = Context::new(context).map_err(ResponderError::ContextTooLong)?;
-        self.set_accepts_payload(&context, true)
-    }
-
     /// Puts the responder under load at `now`: its load bucket empty, as
     /// after its burst of first contacts, without their Diffie-Hellmans.
     #[cfg(test)]
     pub(crate) fn overload(&mut self, now: Instant) {
         self.load = Some(Bucket::full(0, now));
-    }
-
-    /// Whether `context` is served and accepts first contacts with a payload.
-    #[cfg(test)]
-    pub(crate) fn accepts_payload(&self, context: &Context) -> bool {
-        self.contexts
-            .get(context)
-            .is_some_and(|served| served.accepts_payload)
-    }
-
-    /// Whether first contacts with a payload are accepted in `context`.
-    ///
-    /// # Errors
-    ///
-    /// [`ResponderError::NotServed`] for a context not served.
-    pub fn set_accepts_payload(
-        &mut self,
-        context: &Context,
-        on: bool,
-    ) -> Result<(), ResponderError> {
-        let served = self
-            .contexts
-            .get_mut(context)
-            .ok_or(ResponderError::NotServed)?;
-        served.accepts_payload = on;
-        Ok(())
     }
 
     /// How many contexts are served, the relay's included.
@@ -498,10 +501,7 @@ impl<C: Config> Responder<C> {
 
     /// Handles a packet received at `now` from `source`. When it says
     /// [`ResponderOutput::Send`], the answer is in `out`, which must hold at
-    /// least [`MAX_RESPONDER_OUTPUT`](super::MAX_RESPONDER_OUTPUT) bytes. A
-    /// first contact with a payload of `n` bytes is handled only when `out`
-    /// holds at least `RESPONSE_LEN + n`: room for the payload after the
-    /// response.
+    /// least [`MAX_RESPONDER_OUTPUT`](super::MAX_RESPONDER_OUTPUT) bytes.
     pub fn handle(
         &mut self,
         packet: &[u8],
@@ -511,7 +511,7 @@ impl<C: Config> Responder<C> {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
-        let standing = |_: &PeerId, _: &Context, _: bool| Standing::NoKeys;
+        let standing = |_: &PeerId, _: &Context, _: bool, _: Claims<'_>| Standing::NoKeys;
         self.handle_with(packet, source, now, admission, standing, entropy, out)
     }
 
@@ -531,7 +531,7 @@ impl<C: Config> Responder<C> {
         source: Source<'_>,
         now: Instant,
         admission: &mut impl Admission,
-        standing: impl FnMut(&PeerId, &Context, bool) -> Standing,
+        standing: impl FnMut(&PeerId, &Context, bool, Claims<'_>) -> Standing,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
@@ -541,11 +541,11 @@ impl<C: Config> Responder<C> {
             return ResponderOutput::Silent;
         }
         match wire::classify(packet) {
-            Classified::Version(Version::V1) => {
+            Classified::Version(Version::V2) => {
                 self.first_contact(packet, source, now, admission, standing, entropy, out)
             }
             Classified::Version(_) => {
-                match wire::answer_unknown_version(packet, &self.mac1_key, &[Version::V1], out) {
+                match wire::answer_unknown_version(packet, &self.mac1_key, &[Version::V2], out) {
                     Some(len) => ResponderOutput::Send(len),
                     None => ResponderOutput::Silent,
                 }
@@ -564,35 +564,14 @@ impl<C: Config> Responder<C> {
         source: Source<'_>,
         now: Instant,
         admission: &mut impl Admission,
-        mut standing: impl FnMut(&PeerId, &Context, bool) -> Standing,
+        mut standing: impl FnMut(&PeerId, &Context, bool, Claims<'_>) -> Standing,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> ResponderOutput {
         use ResponderOutput::Silent;
 
-        let first = if packet.get(1) == Some(&TYPE_INITIATION_PAYLOAD) {
-            match messages::parse_payload_first_contact(packet) {
-                Ok(first)
-                    if self.any_accepts_payload()
-                        && out.len() >= RESPONSE_LEN + first.payload_len() =>
-                {
-                    Initiation {
-                        initiator_index: first.initiator_index,
-                        noise: first.noise,
-                        renewal: false,
-                    }
-                }
-                _ => return Silent,
-            }
-        } else {
-            match messages::parse_first_contact(packet) {
-                Ok(first) => Initiation {
-                    initiator_index: first.initiator_index,
-                    noise: first.noise,
-                    renewal: first.renewal,
-                },
-                Err(_) => return Silent,
-            }
+        let Ok(first) = messages::parse_first_contact(packet) else {
+            return Silent;
         };
         if !self.mac1_key.verify(packet) {
             return Silent;
@@ -650,11 +629,11 @@ impl<C: Config> Responder<C> {
         let Ok((re, es)) = noise::initiation_es(identity.secret(), first.noise) else {
             return Silent;
         };
-        // The initiator's static key and its payload, decrypted: erased
+        // The initiator's static key and its freshness, decrypted: erased
         // however the call returns.
-        let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD]);
+        let mut initiation = Zeroizing::new([0u8; INITIATION_NOISE_LEN]);
         let kind = packet.get(1).copied().unwrap_or_default();
-        let Some((read, context, access, payload_len)) =
+        let Some((read, context, access)) =
             self.decrypt_under_a_context(kind, first.noise, &re, &es, &mut initiation)
         else {
             return Silent;
@@ -662,22 +641,53 @@ impl<C: Config> Responder<C> {
         let Ok(peer) = PeerId::from_static(*read.remote_static()) else {
             return Silent;
         };
-        if let Access::Bound(bound) = access
+        if let Access::Bound { peer: bound, .. } = access
             && bound != peer
         {
             return Silent;
         }
-        let stands = standing(&peer, &context, first.renewal);
-        if stands == Standing::Ignore {
+        self.expire(now);
+        // The other fresh openings pending, the newest of each key.
+        let pending = &self.pending;
+        let claims = |visit: &mut dyn FnMut(&PeerId, &Context)| {
+            pending.for_each(|_, held| {
+                if !held.fresh || !held.opens || (held.peer == peer && held.context == context) {
+                    return;
+                }
+                let mut newer = false;
+                pending.for_each(|_, other| {
+                    newer |= other.peer == held.peer
+                        && other.context == held.context
+                        && other.accepted > held.accepted;
+                });
+                if !newer {
+                    visit(&held.peer, &held.context);
+                }
+            });
+        };
+        let stands = standing(&peer, &context, first.renewal, &claims);
+        if matches!(stands, Standing::Ignore) {
             return Silent;
         }
 
-        self.expire(now);
-        let (mut decision, psk) = match admission.admit(&peer, context.as_bytes()) {
-            Decision::Accept { psk } => (WireDecision::Accept, psk),
-            Decision::Refuse { code, psk } => (WireDecision::Refuse(code), psk),
+        let (mut decision, psk, accepted_pq) = match admission.admit(&peer, context.as_bytes()) {
+            Decision::Accept { psk, pq } => (WireDecision::Accept, psk, Some(pq)),
+            Decision::Refuse { code, psk } => (WireDecision::Refuse(code), psk, None),
         };
-        let psk = psk.unwrap_or(NO_PSK);
+        // Admitted, with no room for its session: BUSY, under the same key a
+        // refusal would be, and nothing kept.
+        if let Standing::Busy(wait) = stands
+            && decision == WireDecision::Accept
+        {
+            decision = WireDecision::Busy(wait);
+        }
+        // A context bound to the peer names how it is authenticated; any
+        // other, the acceptance.
+        let pq = match access {
+            Access::Bound { pq, .. } => Some(pq),
+            Access::Policy => accepted_pq,
+        };
+        let mut psk = Zeroizing::new(psk.unwrap_or(NO_PSK));
 
         // Freshness is judged once the peer is admitted (`PROTOCOL.md §3`):
         // a stale first contact is answered, so that no clock refuses
@@ -691,7 +701,7 @@ impl<C: Config> Responder<C> {
         };
         let mut responder_index = draw_index(self.identity.as_ref(), entropy);
         if decision == WireDecision::Accept {
-            let bound = matches!(access, Access::Bound(_));
+            let bound = matches!(access, Access::Bound { .. });
             match self.make_room(&peer, &context, bound, fresh, entropy) {
                 Room::Index(index) => responder_index = index,
                 Room::Refuse => decision = WireDecision::Refuse(RefusalCode::CAPACITY_EXHAUSTED),
@@ -701,18 +711,20 @@ impl<C: Config> Responder<C> {
                 Room::Drop => return Silent,
             }
         }
-        if decision == WireDecision::Accept && !fresh && payload_len > 0 {
-            decision = WireDecision::AcceptNotTaken;
-        }
         // A renewal of keys this side does not hold opens a session, and the
         // initiator is told so (`PROTOCOL.md §3`).
-        if decision == WireDecision::Accept && first.renewal && stands == Standing::NoKeys {
-            decision = WireDecision::AcceptAsNew;
+        // A renewal of live keys is answered under the key chained to the
+        // session, whatever the decision.
+        match &stands {
+            Standing::LiveKeys(resumption) if first.renewal => {
+                *psk = resumption.psk(&psk);
+            }
+            _ if decision == WireDecision::Accept && first.renewal => {
+                decision = WireDecision::AcceptAsNew;
+            }
+            _ => {}
         }
-        let accepted = matches!(
-            decision,
-            WireDecision::Accept | WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken
-        );
+        let accepted = matches!(decision, WireDecision::Accept | WireDecision::AcceptAsNew);
 
         let mut ephemeral = [0u8; 32];
         entropy.fill(&mut ephemeral);
@@ -727,7 +739,7 @@ impl<C: Config> Responder<C> {
             return Silent;
         };
         let response = messages::write_response(responder_index, first.initiator_index, &noise_out);
-        let Some((out, out_payload)) = out.split_at_mut_checked(RESPONSE_LEN) else {
+        let Some(out) = out.get_mut(..RESPONSE_LEN) else {
             return Silent;
         };
 
@@ -742,31 +754,22 @@ impl<C: Config> Responder<C> {
                 accepted: self.accepted,
                 completed,
                 opens: !first.renewal || decision == WireDecision::AcceptAsNew,
+                answered_as_new: first.renewal && decision == WireDecision::AcceptAsNew,
                 fresh,
+                pq: pq.into(),
             };
             // Room was made above; an acceptance is never sent without its state.
             if self.pending.insert(responder_index, pending).is_err() {
                 return Silent;
             }
+            if C::INDEXED {
+                // Unbounded: an index always finds room.
+                let _ = self
+                    .pending_sources
+                    .insert(responder_index, source.rate_key());
+            }
         }
         out.copy_from_slice(&response);
-        if accepted && fresh && payload_len > 0 {
-            // The plaintext follows `e`, the encrypted `s` and the freshness.
-            let at = 32 + 48 + FRESHNESS_LEN;
-            let (Some(field), Some(payload)) = (
-                out_payload.get_mut(..payload_len),
-                initiation.get(at..at + payload_len),
-            ) else {
-                return Silent;
-            };
-            field.copy_from_slice(payload);
-            return ResponderOutput::Payload {
-                len: RESPONSE_LEN,
-                payload: payload_len,
-                peer,
-                context,
-            };
-        }
         ResponderOutput::Send(RESPONSE_LEN)
     }
 
@@ -805,49 +808,36 @@ impl<C: Config> Responder<C> {
         ResponderOutput::Send(dos::COOKIE_REPLY_LEN)
     }
 
-    /// Whether some context served accepts a first contact with a payload.
-    fn any_accepts_payload(&self) -> bool {
-        let mut any = false;
-        self.contexts
-            .for_each(|_, served| any |= served.accepts_payload);
-        any
-    }
-
     /// Tries each served context with the one `es` result; the first that
-    /// decrypts wins. A message without a payload must decrypt to its
-    /// freshness alone; a message with a payload is tried only under the
-    /// contexts that accept one. Returns the context, its access and the
-    /// application payload's length, the plaintext (freshness, then payload)
-    /// left in `buffer`.
+    /// decrypts wins, and must decrypt to the freshness alone. Returns the
+    /// context and its access, the freshness left in `buffer`.
     ///
     /// A wrong context fails at the initiator's static key, before `ss`: each
     /// costs a hash and an AEAD, never a Diffie-Hellman.
     fn decrypt_under_a_context(
         &self,
         kind: u8,
-        message: &[u8],
+        message: &[u8; INITIATION_NOISE_LEN],
         re: &[u8; 32],
         es: &[u8; 32],
-        buffer: &mut [u8; INITIATION_NOISE_LEN + MAX_PAYLOAD],
-    ) -> Option<(noise::ResponderRead, Context, Access, usize)> {
+        buffer: &mut [u8; INITIATION_NOISE_LEN],
+    ) -> Option<(noise::ResponderRead, Context, Access)> {
         let identity = self.identity.as_ref()?;
-        let expected = message.len().checked_sub(INITIATION_NOISE_LEN)?;
-        let buffer = buffer.get_mut(..message.len())?;
         let mut found = None;
         let mut done = false;
         self.contexts.for_each(|context, served| {
-            if done || (expected > 0 && !served.accepts_payload) {
+            if done {
                 return;
             }
             let mut prologue = [0u8; PROLOGUE_MAX];
             let prologue = context.prologue(kind, &mut prologue);
             buffer.copy_from_slice(message);
             match noise::read_initiation(identity.secret(), prologue, re, es, buffer) {
-                Ok((read, len)) if len == FRESHNESS_LEN + expected => {
-                    found = Some((read, *context, served.access, expected));
+                Ok((read, FRESHNESS_LEN)) => {
+                    found = Some((read, *context, served.access));
                     done = true;
                 }
-                // A payload where there must be none: no context will do better.
+                // Anything but the freshness: no context will do better.
                 Ok(_) => done = true,
                 Err(_) => {}
             }
@@ -987,6 +977,23 @@ impl<C: Config> Responder<C> {
     /// Discards every pending handshake whose expiry has passed. Sends nothing.
     pub fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, pending| pending.expires_at > now);
+        let pending = &self.pending;
+        self.pending_sources
+            .retain(|index, _| pending.get(index).is_some());
+    }
+
+    /// How many handshakes are pending from `source`, counted as its rate
+    /// is; none on a bounded profile, which does not keep where they came
+    /// from.
+    pub(crate) fn pending_from(&self, source: &SourceKey) -> usize {
+        let source = source.rate_key();
+        let mut count = 0;
+        self.pending_sources.for_each(|index, from| {
+            if *from == source && self.pending.get(index).is_some() {
+                count += 1;
+            }
+        });
+        count
     }
 
     /// The next instant at which a pending handshake expires, if any.
@@ -1030,7 +1037,9 @@ impl<C: Config> Responder<C> {
     pub(crate) fn renewal_pending(&self, peer: &PeerId, context: &Context) -> bool {
         let mut found = false;
         self.pending.for_each(|_, pending| {
-            found |= pending.peer == *peer && pending.context == *context && !pending.opens;
+            found |= pending.peer == *peer
+                && pending.context == *context
+                && (!pending.opens || pending.answered_as_new);
         });
         found
     }
@@ -1083,13 +1092,6 @@ enum Room {
     /// Nowhere, and silently: a stale first contact that would have to take
     /// a fresh one's place.
     Drop,
-}
-
-/// A first contact's fields the responder works on, of either type.
-struct Initiation<'a> {
-    initiator_index: Index,
-    noise: &'a [u8],
-    renewal: bool,
 }
 
 /// A new index issued by `identity`, or 0 without one, which answers nothing.

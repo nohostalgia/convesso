@@ -1,15 +1,15 @@
-//! One complete version 1 handshake, in memory, shared by the reference and
+//! One complete version 2 handshake, in memory, shared by the reference and
 //! the vectors firmware.
 
 use core::hint::black_box;
 
 use convesso_core::dos::Source;
-use convesso_core::handshake::{
-    Admission, Decision, Dial, DialEvent, Entropy, Responder, ResponderOutput,
-};
-use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::handshake::{Dial, DialEvent, Responder, ResponderOutput};
+use convesso_core::identity::{Address, Identity};
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+
+use crate::exchange::{AcceptAll, Net, PATH_MAX, Role, Sequence};
 
 /// RFC 8032 §7.1 TEST 1 and TEST 2: X25519 scalar and Ed25519 address.
 const RESPONDER_SCALAR: [u8; 32] =
@@ -39,32 +39,9 @@ const fn nibble(c: u8) -> u8 {
     }
 }
 
-/// Not a source of randomness: a fixed sequence, so the firmware is
-/// deterministic. A real driver uses the hardware generator.
-pub(crate) struct Sequence(pub(crate) u64);
-
-impl Entropy for Sequence {
-    fn fill(&mut self, dest: &mut [u8]) {
-        for byte in dest {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            *byte = (self.0 >> 56) as u8;
-        }
-    }
-}
-
-pub(crate) struct AcceptAll;
-
-impl Admission for AcceptAll {
-    fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
-    }
-}
-
 /// Runs a dial against a responder, both on this device. Returns whether the
-/// handshake completed with equal channel bindings on both sides.
+/// handshake completed with equal handshake hashes on both sides, the
+/// classical keys the upgrade then builds on.
 pub fn run() -> bool {
     let (Ok(responder_address), Ok(initiator_address)) = (
         Address::parse(black_box(RESPONDER_ADDRESS)),
@@ -114,7 +91,7 @@ pub fn run() -> bool {
     };
     responder
         .pending(established.remote_index())
-        .is_some_and(|pending| pending.channel_binding() == established.channel_binding())
+        .is_some_and(|pending| pending.handshake_hash() == established.handshake_hash())
 }
 
 /// Drives a responder past its load bucket: five dials take its burst, the
@@ -180,24 +157,22 @@ pub fn under_load() -> bool {
     false
 }
 
-/// Two endpoints on this device: a handshake through `connect`, a datagram each
-/// way, and an authenticated close. Returns whether each step did what the
-/// spec says.
+/// Two endpoints on this device: a handshake through `connect` and its
+/// upgrade, a datagram each way, and an authenticated close. Returns whether
+/// each step did what the spec says.
 pub fn endpoints() -> bool {
-    use convesso_core::endpoint::{Endpoint, Event, Output, Poll, Target};
+    endpoints_run().is_some()
+}
 
-    let (Ok(b_address), Ok(a_address)) = (
-        Address::parse(black_box(RESPONDER_ADDRESS)),
-        Address::parse(black_box(INITIATOR_ADDRESS)),
-    ) else {
-        return false;
-    };
-    let (Ok(b_identity), Ok(a_identity)) = (
-        Identity::from_parts(black_box(RESPONDER_SCALAR), b_address),
-        Identity::from_parts(black_box(INITIATOR_SCALAR), a_address),
-    ) else {
-        return false;
-    };
+fn endpoints_run() -> Option<()> {
+    use convesso_core::endpoint::{Endpoint, Target};
+
+    const A_SOURCE: &[u8] = &[10, 0, 0, 1, 0, 1];
+    const B_SOURCE: &[u8] = &[10, 0, 0, 2, 0, 2];
+    let b_address = Address::parse(black_box(RESPONDER_ADDRESS)).ok()?;
+    let a_address = Address::parse(black_box(INITIATOR_ADDRESS)).ok()?;
+    let b_identity = Identity::from_parts(black_box(RESPONDER_SCALAR), b_address).ok()?;
+    let a_identity = Identity::from_parts(black_box(INITIATOR_SCALAR), a_address).ok()?;
     // Built at compile time and started in place, as a device keeps them.
     static A: static_cell::StaticCell<Endpoint<Mcu>> = static_cell::StaticCell::new();
     static B: static_cell::StaticCell<Endpoint<Mcu>> = static_cell::StaticCell::new();
@@ -205,156 +180,66 @@ pub fn endpoints() -> bool {
         A.init_with(|| const { Endpoint::EMPTY }),
         B.init_with(|| const { Endpoint::EMPTY }),
     );
-    if a.start(a_identity, &[b"session"]).is_err() || b.start(b_identity, &[b"session"]).is_err() {
-        return false;
-    }
-    let (mut ea, mut eb) = (Sequence(black_box(3)), Sequence(black_box(4)));
+    a.start(a_identity, &[b"session"]).ok()?;
+    b.start(b_identity, &[b"session"]).ok()?;
     let now = Instant::from_millis(black_box(0));
-    let a_source = Source::Direct(black_box(&[10, 0, 0, 1, 0, 1]));
-    let b_source = Source::Direct(black_box(&[10, 0, 0, 2, 0, 2]));
     // No relay: each is given where the other is.
-    if a.set_hints(b_address.peer_id(), &[&[10, 0, 0, 2, 0, 2]], now)
-        .is_err()
-    {
-        return false;
-    }
-    let mut out = [0u8; 256];
-    let mut answer = [0u8; 256];
+    a.set_hints(b_address.peer_id(), &[B_SOURCE], now).ok()?;
+    let mut net = Net::new(
+        [a, b],
+        [Role::Direct { to: 1 }, Role::Direct { to: 0 }],
+        [A_SOURCE, B_SOURCE],
+        [Sequence(black_box(3)), Sequence(black_box(4))],
+        now,
+    );
 
-    // Handshake: first contact, response, confirming keepalive.
-    let Ok(Output::Transmit { len, .. }) = a.connect(
-        &b_address,
-        b"session",
-        now,
-        &mut AcceptAll,
-        &mut ea,
-        &mut out,
-    ) else {
-        return false;
-    };
-    let mut packet = [0u8; 256];
-    packet[..len].copy_from_slice(&out[..len]);
-    let Output::Transmit { len, .. } = b.handle_packet(
-        &mut packet[..len],
-        a_source,
-        now,
-        &mut AcceptAll,
-        &mut eb,
-        &mut answer,
-    ) else {
-        return false;
-    };
-    packet[..len].copy_from_slice(&answer[..len]);
-    if !matches!(
-        a.handle_packet(
-            &mut packet[..len],
-            b_source,
-            now,
-            &mut AcceptAll,
-            &mut ea,
-            &mut out
-        ),
-        Output::Event(Event::Connected { .. })
-    ) {
-        return false;
-    }
-    let Poll::Transmit { len, .. } = a.poll(now, &mut AcceptAll, &mut ea, &mut out) else {
-        return false;
-    };
-    packet[..len].copy_from_slice(&out[..len]);
-    if !matches!(
-        b.handle_packet(
-            &mut packet[..len],
-            a_source,
-            now,
-            &mut AcceptAll,
-            &mut eb,
-            &mut answer
-        ),
-        Output::Event(Event::Connected { .. })
-    ) {
-        return false;
+    // The handshake and its upgrade, until each side is connected.
+    let (a, entropy, out) = net.at(0)?;
+    let output = a
+        .connect(&b_address, b"session", now, &mut AcceptAll, entropy, out)
+        .ok()?;
+    if !net.sent(0, output) || !net.seen.iter().all(|seen| seen.connected) {
+        return None;
     }
 
     // A datagram from A to B.
-    let Ok(Output::Transmit { len, .. }) = a.send(
-        Target::Address(&b_address),
-        b"session",
-        black_box(b"reading"),
-        1400,
-        now,
-        &mut AcceptAll,
-        &mut ea,
-        &mut out,
-    ) else {
-        return false;
-    };
-    packet[..len].copy_from_slice(&out[..len]);
-    if !matches!(
-        b.handle_packet(
-            &mut packet[..len],
-            a_source,
+    let (a, entropy, out) = net.at(0)?;
+    let output = a
+        .send(
+            Target::Address(&b_address),
+            b"session",
+            black_box(b"reading"),
+            PATH_MAX,
             now,
             &mut AcceptAll,
-            &mut eb,
-            &mut answer
-        ),
-        Output::Event(Event::Datagram {
-            data: b"reading",
-            ..
-        })
-    ) {
-        return false;
+            entropy,
+            out,
+        )
+        .ok()?;
+    if !net.sent(0, output) || !net.seen.get(1)?.got(b"reading", false) {
+        return None;
     }
 
     // A reply from B, by PeerId.
-    let Ok(Output::Transmit { len, .. }) = b.send(
-        Target::Peer(a_address.peer_id()),
-        b"session",
-        black_box(b"ack"),
-        1400,
-        now,
-        &mut AcceptAll,
-        &mut eb,
-        &mut answer,
-    ) else {
-        return false;
-    };
-    packet[..len].copy_from_slice(&answer[..len]);
-    if !matches!(
-        a.handle_packet(
-            &mut packet[..len],
-            b_source,
+    let (b, entropy, out) = net.at(1)?;
+    let output = b
+        .send(
+            Target::Peer(a_address.peer_id()),
+            b"session",
+            black_box(b"ack"),
+            PATH_MAX,
             now,
             &mut AcceptAll,
-            &mut ea,
-            &mut out
-        ),
-        Output::Event(Event::Datagram { data: b"ack", .. })
-    ) {
-        return false;
+            entropy,
+            out,
+        )
+        .ok()?;
+    if !net.sent(1, output) || !net.seen.first()?.got(b"ack", false) {
+        return None;
     }
 
     // An authenticated close.
-    let Output::Transmit { len, .. } =
-        a.close(b_address.peer_id(), b"session", 0x0101, now, &mut out)
-    else {
-        return false;
-    };
-    packet[..len].copy_from_slice(&out[..len]);
-    matches!(
-        b.handle_packet(
-            &mut packet[..len],
-            a_source,
-            now,
-            &mut AcceptAll,
-            &mut eb,
-            &mut answer
-        ),
-        Output::Event(Event::Closed {
-            code: 0x0101,
-            by_peer: true,
-            ..
-        })
-    )
+    let (a, _, out) = net.at(0)?;
+    let output = a.close(b_address.peer_id(), b"session", 0x0101, now, out);
+    (net.sent(0, output) && net.seen.get(1)?.closed == Some((0x0101, true))).then_some(())
 }

@@ -1,6 +1,7 @@
 //! Room on bounded tables (`PROTOCOL.md §5`, `§6`): indices that never outlive
 //! their owner, queues lent while reopening, idle sessions closed to make
-//! room, newcomers refused by name, and the pinned relay's reserved room.
+//! room, vouched sessions kept for their minimum stay, newcomers told BUSY,
+//! and the pinned relay's reserved room.
 
 use super::*;
 use crate::storage::Server;
@@ -48,9 +49,13 @@ impl<C: Config> Mesh<C> {
                     endpoint: Endpoint::new(identity(i), &[b"session", b"other", b"third"])
                         .unwrap(),
                     policy: Policy {
-                        decision: Decision::Accept { psk: None },
+                        decision: Decision::Accept {
+                            psk: None,
+                            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                        },
                         asked: 0,
                         refuse: Vec::new(),
+                        pq: crate::pq::BoundPq::EphemeralUnauthenticated,
                     },
                     entropy: TestEntropy(1000 + i as u64),
                     source: [10, 0, 0, host, 0, host],
@@ -107,10 +112,13 @@ impl<C: Config> Mesh<C> {
                 let node = &mut self.nodes[i];
                 loop {
                     let mut out = [0u8; 2048];
-                    match node
-                        .endpoint
-                        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-                    {
+                    match poll_kem(
+                        &mut node.endpoint,
+                        now,
+                        &mut node.policy,
+                        &mut node.entropy,
+                        &mut out,
+                    ) {
                         Poll::Transmit { to, len } => {
                             queue.push_back((i, to, out[..len].to_vec()));
                             moved = true;
@@ -120,7 +128,7 @@ impl<C: Config> Mesh<C> {
                             moved = true;
                         }
                         Poll::OpenRelayLink | Poll::CloseRelayLink => {}
-                        Poll::Wait(_) | Poll::Idle => break,
+                        Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
                     }
                 }
             }
@@ -255,7 +263,7 @@ impl<C: Config> Mesh<C> {
 fn first_contact_indices(packets: &[Vec<u8>]) -> Vec<u64> {
     packets
         .iter()
-        .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+        .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
         .map(|p| u64::from_le_bytes(p[2..10].try_into().unwrap()))
         .collect()
 }
@@ -276,7 +284,10 @@ fn completed_refused_and_unanswered_dials_leave_no_index() {
     };
     mesh.send(0, 2, b"refused").unwrap();
     // Unanswered: every attempt dropped, then given up.
-    mesh.nodes[2].policy.decision = Decision::Accept { psk: None };
+    mesh.nodes[2].policy.decision = Decision::Accept {
+        psk: None,
+        pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+    };
     mesh.dropped.push(2);
     mesh.send_in(0, 2, b"other", b"unanswered").unwrap();
     for second in 1..=16 {
@@ -321,7 +332,10 @@ fn an_index_never_outlives_its_owner() {
         net.b.policy.decision = Decision::Refuse { code, psk: None };
         net.a_sends(b"refused").unwrap();
         // Unanswered.
-        net.b.policy.decision = Decision::Accept { psk: None };
+        net.b.policy.decision = Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        };
         net.drop_to_b = true;
         net.a_sends(b"unanswered").unwrap();
         for second in 1..=16 {
@@ -418,10 +432,32 @@ fn an_idle_session_makes_room_and_its_peer_is_told() {
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 2);
 }
 
-/// Scenarios: held sessions are never evicted; a full board refuses a new
-/// peer by name; a send with no room is refused by name.
+/// Runs `mesh` from now to `until` (ms), 100 ms at a time.
+fn run_to<C: Config>(mesh: &mut Mesh<C>, until: u64) {
+    let mut ms = mesh.now;
+    while ms < until {
+        ms = (ms + 100).min(until);
+        mesh.at(ms);
+    }
+}
+
+/// The `ReopenFailed` events `node` was told for `session`.
+fn reopen_failures<C: Config>(mesh: &Mesh<C>, node: usize) -> Vec<DialError> {
+    mesh.nodes[node]
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            Ev::ReopenFailed(context, error) if context == b"session" => Some(*error),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Scenarios: held sessions are never evicted; a full board tells a new peer
+/// BUSY, which tries again and gives up at the dial's end; a send with no
+/// room is refused by name.
 #[test]
-fn a_held_board_refuses_a_newcomer_by_name() {
+fn a_held_board_tells_a_newcomer_busy() {
     let mut mesh: Mesh<Tiny> = Mesh::new(4);
     mesh.send(1, 0, b"from 1").unwrap();
     mesh.send(2, 0, b"from 2").unwrap();
@@ -430,11 +466,15 @@ fn a_held_board_refuses_a_newcomer_by_name() {
     mesh.at(10_000);
     mesh.send(3, 0, b"from 3").unwrap();
     assert!(!mesh.got(0, b"from 3"));
+    assert!(reopen_failures(&mesh, 3).is_empty(), "BUSY ends nothing");
+    run_to(&mut mesh, 10_000 + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
-    assert!(mesh.nodes[3].events.contains(&Ev::ReopenFailed(
-        b"session".to_vec(),
-        DialError::Refused(RefusalCode::CAPACITY_EXHAUSTED)
-    )));
+    assert_eq!(
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)],
+        "told at the dial's end"
+    );
     // The board itself cannot open a third.
     assert!(matches!(mesh.send(0, 3, b"to 3"), Err(SendError::Capacity)));
 }
@@ -454,13 +494,135 @@ fn a_known_peer_renews_on_a_full_board() {
     assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
 }
 
+// --- vouching ------------------------------------------------------------------------------
+
+/// Every node holds the toy KEM key, and node 0, the board, authenticates its
+/// peers for its application to verify (`VerifyUpperLayer`).
+fn verifying<C: Config>(mesh: &mut Mesh<C>) {
+    let key = ToyKem::new([0; SEED_LEN]).key_hash();
+    for node in &mut mesh.nodes {
+        node.endpoint.set_pq_key(Some(key));
+    }
+    let pq = crate::pq::BoundPq::VerifyUpperLayer;
+    mesh.nodes[0].policy.pq = pq;
+    mesh.nodes[0].policy.decision = Decision::Accept { psk: None, pq };
+}
+
+/// Node `i`'s application vouches for its session with node `j`, with the
+/// session's binding; returns whether it took.
+fn vouch<C: Config>(mesh: &mut Mesh<C>, i: usize, j: usize) -> bool {
+    let peer = mesh.nodes[j].endpoint.identity().unwrap().peer_id();
+    let now = mesh.t();
+    let endpoint = &mut mesh.nodes[i].endpoint;
+    let binding = endpoint.channel_binding(&peer, b"session").unwrap();
+    endpoint.vouch(&peer, b"session", &binding, now)
+}
+
+/// Scenario: a stranger the application never vouches for is closed at the
+/// expiry. The board vouches for peer 1; peer 3 takes the free slot and is
+/// never vouched for: 5 s after its session is confirmed, the board closes
+/// it with `0x0004` and is told, and peer 1 keeps its slot.
+#[test]
+fn a_stranger_never_vouched_for_is_closed_at_the_expiry() {
+    assert_eq!(CLOSE_NOT_VOUCHED.to_le_bytes(), [0x04, 0x00]);
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(vouch(&mut mesh, 0, 1));
+    mesh.at(1000);
+    mesh.send(3, 0, b"from 3").unwrap();
+    assert!(mesh.got(0, b"from 3"));
+    run_to(&mut mesh, 1000 + 4900);
+    assert_eq!(mesh.closes(0, CLOSE_NOT_VOUCHED, false), 0, "not before");
+    run_to(&mut mesh, 1000 + 5100);
+    assert_eq!(
+        mesh.closes(0, CLOSE_NOT_VOUCHED, false),
+        1,
+        "the board is told"
+    );
+    assert_eq!(
+        mesh.closes(3, CLOSE_NOT_VOUCHED, true),
+        1,
+        "and the stranger"
+    );
+    assert_eq!(mesh.closes(0, CLOSE_TO_MAKE_ROOM, false), 0);
+    let one = mesh.nodes[1].endpoint.identity().unwrap().peer_id();
+    assert!(mesh.nodes[0].endpoint.is_vouched(&one, b"session"));
+    assert_eq!(mesh.nodes[0].endpoint.session_count(), 1);
+}
+
+/// Scenario: a server closes a session never vouched for, as a board does:
+/// its closes wait in a table without bound. Its poll then waits for later,
+/// not for the expiry gone by.
+#[test]
+fn a_server_closes_a_session_never_vouched_for() {
+    let mut mesh: Mesh<Server> = Mesh::new(2);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(mesh.got(0, b"from 1"));
+    run_to(&mut mesh, 5100);
+    assert_eq!(
+        mesh.closes(0, CLOSE_NOT_VOUCHED, false),
+        1,
+        "the server is told"
+    );
+    assert_eq!(mesh.closes(1, CLOSE_NOT_VOUCHED, true), 1, "and the peer");
+    assert_eq!(mesh.nodes[0].endpoint.session_count(), 0);
+    let now = mesh.t();
+    let node = &mut mesh.nodes[0];
+    let mut out = [0u8; 2048];
+    match node
+        .endpoint
+        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
+    {
+        Poll::Wait(at) => assert!(at > now, "a wait for {at:?} at {now:?}"),
+        Poll::Idle => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Scenario: a stranger evicts no vouched session. Peer 1 is vouched for;
+/// the stranger, peer 3, takes the free slot and is not. When peer 2 comes,
+/// the stranger goes, not peer 1. Peer 2 vouched for too, the stranger's
+/// next opening finds both within their stay: it is told BUSY, and nobody
+/// goes.
+#[test]
+fn a_stranger_evicts_no_vouched_session() {
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    verifying(&mut mesh);
+    mesh.send(1, 0, b"from 1").unwrap();
+    assert!(vouch(&mut mesh, 0, 1));
+    mesh.at(1000);
+    mesh.send(3, 0, b"from 3").unwrap();
+    mesh.at(2000);
+    mesh.send(2, 0, b"from 2").unwrap();
+    assert!(mesh.got(0, b"from 2"));
+    assert!(vouch(&mut mesh, 0, 2));
+    assert_eq!(
+        mesh.closes(3, CLOSE_TO_MAKE_ROOM, true),
+        1,
+        "the stranger goes"
+    );
+    assert_eq!(mesh.closes(1, CLOSE_TO_MAKE_ROOM, true), 0);
+    mesh.at(3000);
+    mesh.send(3, 0, b"from 3 again").unwrap();
+    run_to(&mut mesh, 4900);
+    assert!(!mesh.got(0, b"from 3 again"), "BUSY within the stays");
+    assert_eq!(mesh.closes(1, CLOSE_TO_MAKE_ROOM, true), 0);
+    assert_eq!(mesh.closes(2, CLOSE_TO_MAKE_ROOM, true), 0);
+    assert!(reopen_failures(&mesh, 3).is_empty(), "the stranger waits");
+}
+
 // --- the relay's reserved room -------------------------------------------------------------
 
 /// Pins, on node `i`, a relay that is never reached.
 fn pin_unreachable_relay<C: Config>(mesh: &mut Mesh<C>, i: usize) {
     let relay = *identity(4).address();
     let now = mesh.t();
-    mesh.nodes[i].endpoint.pin_relay(relay, now).unwrap();
+    mesh.nodes[i]
+        .endpoint
+        .pin_relay(relay, crate::pq::BoundPq::EphemeralUnauthenticated, now)
+        .unwrap();
 }
 
 /// Scenario: peers cannot crowd out the relay. On a two-session board whose
@@ -484,10 +646,13 @@ fn the_last_session_slot_is_the_relays() {
     mesh.hold(0, 2);
     mesh.send(3, 0, b"from 3").unwrap();
     assert!(!mesh.got(0, b"from 3"));
-    assert!(mesh.nodes[3].events.contains(&Ev::ReopenFailed(
-        b"session".to_vec(),
-        DialError::Refused(RefusalCode::CAPACITY_EXHAUSTED)
-    )));
+    let start = mesh.now;
+    run_to(&mut mesh, start + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
+    assert_eq!(
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)]
+    );
 }
 
 /// Scenario: a peer's dial cannot take the relay's. With two dials and its
@@ -502,13 +667,13 @@ fn the_last_dial_is_the_relays() {
     assert!(matches!(mesh.send(0, 2, b"to 2"), Err(SendError::Capacity)));
 }
 
-/// Scenario: a confirmation that arrives when the session can no longer be
-/// kept is answered with a close `0x0002`, and leaves the initiator holding
-/// no keys. Two first contacts reach a board with one free slot, both
-/// accepted; the first confirmation takes the slot, the application holds
-/// both sessions, and the second confirmation is closed.
+/// Scenario: two newcomers are not accepted for one slot. Two first
+/// contacts reach a board with one free slot: the first is accepted, and its
+/// pending handshake claims the slot, so the second is told BUSY rather than
+/// accepted to be closed at its confirmation. The application holds both
+/// sessions it has: the second newcomer waits, then gives up saying BUSY.
 #[test]
-fn a_confirmation_without_room_is_closed() {
+fn two_newcomers_are_not_accepted_for_one_slot() {
     let mut mesh: Mesh<Tiny> = Mesh::new(4);
     mesh.send(1, 0, b"from 1").unwrap();
     mesh.hold(0, 1);
@@ -520,9 +685,42 @@ fn a_confirmation_without_room_is_closed() {
     mesh.release_to(3);
     assert!(mesh.got(0, b"from 2"));
     assert!(!mesh.got(0, b"from 3"));
+    assert!(
+        reopen_failures(&mesh, 3).is_empty(),
+        "told BUSY, not closed"
+    );
+    let start = mesh.now;
+    run_to(&mut mesh, start + 16_000);
+    assert!(!mesh.got(0, b"from 3"));
     assert_eq!(
-        mesh.closes(3, CLOSE_TO_MAKE_ROOM, true),
-        1,
+        reopen_failures(&mesh, 3),
+        [DialError::Refused(RefusalCode::BUSY)]
+    );
+}
+
+/// Scenario: an upgrade that begins when the session can no longer be kept
+/// is answered with a close `0x0002`, and leaves the initiator holding no
+/// keys. A first contact reaches a board with one free slot and is
+/// accepted; before its upgrade begins, the board's own dial takes the slot,
+/// and the application holds both sessions: the upgrade is closed, and its
+/// dial fails with the code.
+#[test]
+fn a_confirmation_without_room_is_closed() {
+    let mut mesh: Mesh<Tiny> = Mesh::new(4);
+    mesh.send(1, 0, b"from 1").unwrap();
+    mesh.hold(0, 1);
+    mesh.holding.push(3);
+    mesh.send(3, 0, b"from 3").unwrap();
+    mesh.send(0, 2, b"to 2").unwrap();
+    assert!(mesh.got(2, b"to 2"));
+    mesh.hold(0, 2);
+    mesh.release_to(3);
+    assert!(!mesh.got(0, b"from 3"));
+    assert!(
+        mesh.nodes[3].events.contains(&Ev::ReopenFailed(
+            b"session".to_vec(),
+            DialError::Upgrade(crate::upgrade::UpgradeError::Closed(CLOSE_TO_MAKE_ROOM))
+        )),
         "the initiator is told"
     );
     let board = (
@@ -629,12 +827,88 @@ fn a_full_farewell_queue_leaves_no_room() {
         super::super::room::<Tiny>(
             &endpoint.sessions,
             &endpoint.dials,
+            &endpoint.upgrades,
             &endpoint.queues,
             None,
             farewell_free,
             &newcomer,
+            mesh.t(),
+            || 0,
         )
     };
     assert!(matches!(room_with(true), Room::Evict(_)));
-    assert_eq!(room_with(false), Room::Full);
+    // The next poll sends the closes waiting: the newcomer tries again soon.
+    assert_eq!(
+        room_with(false),
+        Room::Full(Some(mesh.t().saturating_add(crate::handshake::BUSY_FLOOR)))
+    );
+}
+
+// --- the upgrades a responder answers -------------------------------------------------------
+
+crate::profile! {
+    /// A server whose overall KEM bucket covers three upgrades answered at
+    /// once, three operations each.
+    Thrifty: Server { kem_burst: 9, kem_rate_per_second: 3 }
+}
+
+crate::profile! {
+    /// A server whose overall KEM bucket covers sixteen upgrades answered at
+    /// once: two from one source.
+    Shared: Server { kem_burst: 48, kem_rate_per_second: 48 }
+}
+
+/// Nodes `from` each open a session with node 0 at the same instant: their
+/// first contacts are held, then reach node 0 together.
+fn at_once<C: Config>(mesh: &mut Mesh<C>, from: &[usize]) {
+    mesh.holding.push(0);
+    for &i in from {
+        let data = [u8::try_from(i).unwrap()];
+        mesh.send(i, 0, &data).unwrap();
+    }
+    mesh.release_to(0);
+}
+
+/// Scenario: beyond what its KEM budget covers, a responder answers a new
+/// opening BUSY. Four peers open at once with a server whose overall bucket
+/// covers three upgrades: three are delivered at once, the fourth is told
+/// BUSY, ends nothing, and is delivered once the bucket refilled. No object
+/// of an upgrade admitted ever found the bucket empty.
+#[test]
+fn beyond_its_kem_budget_a_responder_answers_busy() {
+    let mut mesh: Mesh<Thrifty> = Mesh::new(5);
+    at_once(&mut mesh, &[1, 2, 3, 4]);
+    for i in 1..=3u8 {
+        assert!(mesh.got(0, &[i]), "{i} delivered at once");
+    }
+    assert!(!mesh.got(0, &[4]), "the fourth told BUSY");
+    assert!(reopen_failures(&mesh, 4).is_empty(), "BUSY ends nothing");
+    let start = mesh.now;
+    run_to(&mut mesh, start + 10_000);
+    assert!(mesh.got(0, &[4]), "delivered once the bucket refilled");
+    assert_eq!(mesh.nodes[0].endpoint.kem_rates.refused, 0);
+}
+
+/// Scenario: one source has no more than its share of the upgrades a
+/// responder answers. Three peers behind one address open at once, and one
+/// from another address: the first two from the shared address and the one
+/// from the other are delivered at once, the third from the shared address
+/// is told BUSY, and is delivered once one of the others has upgraded.
+#[test]
+fn one_source_has_no_more_than_its_share_of_the_upgrades_answered() {
+    let mut mesh: Mesh<Shared> = Mesh::new(5);
+    for (i, port) in [(1, 1u8), (2, 2), (3, 3)] {
+        mesh.nodes[i].source = [192, 0, 2, 7, 0, port];
+    }
+    at_once(&mut mesh, &[1, 2, 3, 4]);
+    assert!(
+        mesh.got(0, &[1]) && mesh.got(0, &[2]),
+        "two from one source"
+    );
+    assert!(mesh.got(0, &[4]), "another source is served");
+    assert!(!mesh.got(0, &[3]), "the third from the source told BUSY");
+    assert!(reopen_failures(&mesh, 3).is_empty(), "BUSY ends nothing");
+    let start = mesh.now;
+    run_to(&mut mesh, start + 2_000);
+    assert!(mesh.got(0, &[3]));
 }

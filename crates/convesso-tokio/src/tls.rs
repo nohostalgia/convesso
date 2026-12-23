@@ -100,6 +100,15 @@ pub(crate) fn server_name(host: &str) -> ServerName<'static> {
     })
 }
 
+/// ring's provider, deprecated by rustls 0.23.48 for its lack of
+/// post-quantum key exchange. The TLS here is camouflage and decides no
+/// trust: what it carries is the relay session, which completes its own
+/// post-quantum upgrade before anything else crosses it (`PROTOCOL.md §6`),
+/// so a recorded TLS handshake broken later opens only sealed packets.
+#[allow(
+    deprecated,
+    reason = "the TLS layer is camouflage; the relay session inside is post-quantum"
+)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

@@ -6,8 +6,8 @@
 //! ```text
 //! a packet for a peer heard through the relay   -> forward, sealed in place,
 //!                                                  in the relay session
-//! the relay session has no keys                 -> one first contact to the
-//!                                                  relay, the forward as payload
+//! the relay session has no keys                 -> a dial to the relay, the
+//!                                                  forward queued until its keys
 //! a deliver from the relay                      -> handled as from
 //!                                                  Source::Relayed(sender)
 //! which path to the relay                       -> UDP while proven (15 s),
@@ -46,7 +46,8 @@ use super::{
 };
 use crate::dos::SourceKey;
 use crate::handshake::messages::is_first_contact_type;
-use crate::handshake::{Access, Decision, Index, MAX_FIRST_CONTACT_LEN, Psk, ResponderError};
+use crate::handshake::{Access, Decision, FIRST_CONTACT_LEN, Index, Psk, ResponderError};
+use crate::pq::BoundPq;
 use crate::relay::{self, Frame, Link, MAX_CARRIED, ROUTED_HEADER_LEN, frame_type};
 use crate::storage::{Config, Maybe, Table};
 use crate::transport::{self, DATA_AT, OVERHEAD, TAG_LEN, inner};
@@ -237,6 +238,9 @@ pub(crate) enum LinkState {
 /// The pinned relay and the state of the paths to it.
 pub(crate) struct RelayClient {
     address: Address,
+    /// How the relay's static KEM key is authenticated, as the application
+    /// pinned it.
+    pq: BoundPq,
     context: Context,
     reachable: bool,
     link: LinkState,
@@ -290,10 +294,11 @@ pub(crate) struct RelayClient {
 }
 
 impl RelayClient {
-    /// A client of `address`, not yet reachable.
-    fn new(address: Address, context: Context, now: Instant) -> Self {
+    /// A client of `address`, authenticated as `pq` says, not yet reachable.
+    fn new(address: Address, pq: BoundPq, context: Context, now: Instant) -> Self {
         Self {
             address,
+            pq,
             context,
             reachable: false,
             link: LinkState::None,
@@ -324,7 +329,7 @@ impl RelayClient {
     /// (reachable, the keep-alive interval) and nothing it learned: the old
     /// relay's link, if any, is asked closed without an event, and a reachable
     /// client asks for the new one at once.
-    fn replace(&mut self, address: Address, now: Instant) {
+    fn replace(&mut self, address: Address, pq: BoundPq, now: Instant) {
         let link_up = matches!(self.link, LinkState::Opening(_) | LinkState::Open { .. });
         *self = Self {
             reachable: self.reachable,
@@ -336,7 +341,7 @@ impl RelayClient {
             } else {
                 LinkState::None
             },
-            ..Self::new(address, self.context, now)
+            ..Self::new(address, pq, self.context, now)
         };
     }
 
@@ -472,7 +477,7 @@ impl RelayClient {
         }
     }
 
-    fn udp_proven(&self, now: Instant) -> bool {
+    pub(super) fn udp_proven(&self, now: Instant) -> bool {
         self.udp_proven
             .is_some_and(|at| now < at.saturating_add(UDP_PROVEN_FOR))
     }
@@ -593,11 +598,10 @@ pub const RELAY_AFTER_HINTS: Duration = Duration::from_millis(250);
 
 /// A first contact still owed to the hints after the first, and to the relay:
 /// sent to the next hint at each poll, before anything else, then through the
-/// relay once due (`PROTOCOL.md §6`). It holds a first contact with its
-/// payload, so that a dial a send started reaches every hint too.
+/// relay once due (`PROTOCOL.md §6`).
 pub(crate) struct Fan {
     peer: PeerId,
-    bytes: [u8; MAX_FIRST_CONTACT_LEN],
+    bytes: [u8; FIRST_CONTACT_LEN],
     len: usize,
     /// The hint it goes to next.
     next: usize,
@@ -610,7 +614,7 @@ impl crate::storage::Empty for Fan {
     /// Made in the fans' table, then filled.
     const EMPTY: Self = Self {
         peer: crate::identity::Address::UNSET.peer_id(),
-        bytes: [0; MAX_FIRST_CONTACT_LEN],
+        bytes: [0; FIRST_CONTACT_LEN],
         len: 0,
         next: 0,
         relay_at: None,
@@ -641,27 +645,41 @@ pub(super) enum Answer {
 }
 
 /// On a client with a pinned relay: the application's policy, except in the
-/// relay context, which only the pinned relay can reach (it is bound) and which
-/// uses no PSK. Elsewhere, on a relay itself, the application's policy alone.
+/// relay context, which only the pinned relay can reach (it is bound), which
+/// uses no PSK, and whose static KEM key is authenticated as the relay was
+/// pinned. Elsewhere, on a relay itself, the application's policy alone.
 pub(super) struct RelayAware<'p, P> {
     pub(super) inner: &'p mut P,
-    pub(super) pinned: bool,
+    /// The pinned relay's binding, when one is pinned.
+    pub(super) pinned: Option<BoundPq>,
 }
 
 impl<P: Admission> Admission for RelayAware<'_, P> {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
-        if self.pinned && context == relay::CONTEXT {
-            Decision::Accept { psk: None }
+        if let Some(pq) = self.pinned
+            && context == relay::CONTEXT
+        {
+            Decision::Accept { psk: None, pq }
         } else {
             self.inner.admit(peer, context)
         }
     }
 
     fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<Psk> {
-        if self.pinned && context == relay::CONTEXT {
+        if self.pinned.is_some() && context == relay::CONTEXT {
             None
         } else {
             self.inner.psk(peer, context)
+        }
+    }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
+        if let Some(pq) = self.pinned
+            && context == relay::CONTEXT
+        {
+            pq
+        } else {
+            self.inner.pq(peer, context)
         }
     }
 }
@@ -699,15 +717,15 @@ fn offset(base: usize, data: &[u8]) -> usize {
 }
 
 /// The dial whose attempt the relay frame `frame` forwards: a forward to a
-/// peer, carrying a version 1 first contact whose index `dial_of` gives to
+/// peer, carrying a version 2 first contact whose index `dial_of` gives to
 /// that peer's dial. The frames are the endpoint's own.
 fn attempt_of(dial_of: impl Fn(Index) -> Option<Key>, frame: &[u8]) -> Option<Key> {
     let [frame_type::FORWARD, relay::KIND_PEER_ID, rest @ ..] = frame else {
         return None;
     };
     let (peer, packet) = rest.split_at_checked(ROUTED_HEADER_LEN - 2)?;
-    // Version 1, a first contact, then the initiator's index.
-    let [0x01, kind, ..] = *packet else {
+    // Version 2, a first contact, then the initiator's index.
+    let [crate::wire::VERSION_BYTE, kind, ..] = *packet else {
         return None;
     };
     if !is_first_contact_type(kind) {
@@ -722,35 +740,45 @@ impl<C: Config> Endpoint<C> {
     pub(super) fn aware<'p, P: Admission>(&self, policy: &'p mut P) -> RelayAware<'p, P> {
         RelayAware {
             inner: policy,
-            pinned: self.relay.is_some(),
+            pinned: self.relay.as_ref().map(|relay| relay.pq),
         }
     }
 
-    /// Serves the relay context to whoever admission accepts, with a payload
-    /// in first contacts: what a relay does (`PROTOCOL.md §6`).
+    /// Serves the relay context to whoever admission accepts: what a relay
+    /// does (`PROTOCOL.md §6`).
     ///
     /// # Errors
     ///
     /// A [`ResponderError`] when the relay context is served already, or the
     /// storage profile's contexts table is full.
     pub fn serve_relay_context(&mut self) -> Result<(), ResponderError> {
-        self.responder.serve(relay::CONTEXT, Access::Policy)?;
-        self.responder.accept_payload(relay::CONTEXT)
+        self.responder.serve(relay::CONTEXT, Access::Policy)
     }
 
-    /// Pins `relay`: this endpoint reaches peers it cannot reach directly
-    /// through it, and serves the relay context to it alone. As
-    /// [`Self::set_relay`] with a relay.
+    /// Pins `relay`, its static KEM key authenticated as `pq` says: this
+    /// endpoint reaches peers it cannot reach directly through it, and serves
+    /// the relay context to it alone. As [`Self::set_relay`] with a relay.
+    ///
+    /// `pq` is [`BoundPq::ExpectedHash`] of the relay's key when the
+    /// application knows it; [`BoundPq::EphemeralUnauthenticated`] leaves the
+    /// relay session open to an active attacker who breaks X25519 posing as
+    /// the relay (`PROTOCOL.md §6`).
     ///
     /// # Errors
     ///
     /// A [`ResponderError`] when the storage profile's contexts table is full.
-    pub fn pin_relay(&mut self, relay: Address, now: Instant) -> Result<(), ResponderError> {
-        self.set_relay(Some(relay), now)
+    pub fn pin_relay(
+        &mut self,
+        relay: Address,
+        pq: BoundPq,
+        now: Instant,
+    ) -> Result<(), ResponderError> {
+        self.set_relay(Some((relay, pq)), now)
     }
 
-    /// Replaces the pinned relay with `relay`, or, with `None`, removes it,
-    /// while the endpoint runs (`PROTOCOL.md §6`).
+    /// Replaces the pinned relay with `relay` and how its static KEM key is
+    /// authenticated, or, with `None`, removes it, while the endpoint runs
+    /// (`PROTOCOL.md §6`).
     ///
     /// Everything of the old relay goes: its relay session, dial and pending
     /// handshakes, its link (asked closed, with no relay-unavailable event),
@@ -758,7 +786,8 @@ impl<C: Config> Endpoint<C> {
     /// the new relay alone, or no longer served. A reachable endpoint asks for a
     /// link to the new relay at once. Sessions with peers are untouched: one
     /// last heard through the relay goes on through the new one. The relay
-    /// already pinned changes nothing.
+    /// already pinned, with the same binding, changes nothing; with another,
+    /// it is pinned anew.
     ///
     /// # Errors
     ///
@@ -766,30 +795,35 @@ impl<C: Config> Endpoint<C> {
     /// nothing is changed then.
     pub fn set_relay(
         &mut self,
-        relay: Option<Address>,
+        relay: Option<(Address, BoundPq)>,
         now: Instant,
     ) -> Result<(), ResponderError> {
         let context = Context::new(relay::CONTEXT).map_err(ResponderError::ContextTooLong)?;
-        let current = self.relay.as_ref().map(|client| client.address);
+        let current = self
+            .relay
+            .as_ref()
+            .map(|client| (client.address, client.pq));
         if current == relay {
             return Ok(());
         }
         // The relay context first: the one step that can be refused.
         match relay {
-            Some(address) => {
-                let access = Access::Bound(address.peer_id());
+            Some((address, pq)) => {
+                let access = Access::Bound {
+                    peer: address.peer_id(),
+                    pq,
+                };
                 if self.responder.serves(&context) {
                     self.responder.set_access(&context, access)?;
                 } else {
                     self.responder.serve(relay::CONTEXT, access)?;
                 }
-                self.responder.accept_payload(relay::CONTEXT)?;
             }
             None => {
                 self.responder.stop_serving(&context);
             }
         }
-        if let Some(old) = current {
+        if let Some((old, _)) = current {
             let old_peer = old.peer_id();
             self.remove_session((old_peer, context));
             self.responder
@@ -797,9 +831,9 @@ impl<C: Config> Endpoint<C> {
             self.forget_public();
         }
         match (relay, self.relay.as_mut()) {
-            (Some(address), Some(client)) => client.replace(address, now),
-            (Some(address), None) => {
-                self.relay = Maybe::Some(RelayClient::new(address, context, now))
+            (Some((address, pq)), Some(client)) => client.replace(address, pq, now),
+            (Some((address, pq)), None) => {
+                self.relay = Maybe::Some(RelayClient::new(address, pq, context, now))
             }
             (None, Some(client)) => {
                 if matches!(client.link, LinkState::Opening(_) | LinkState::Open { .. }) {
@@ -1022,6 +1056,7 @@ impl<C: Config> Endpoint<C> {
     /// holes it went through may be gone, so the next packet takes the relay,
     /// and one probe checks the path (`PROTOCOL.md §7`).
     pub fn network_changed(&mut self, now: Instant) {
+        self.own.epoch = self.own.epoch.wrapping_add(1);
         if let Some(relay) = self.relay.as_mut() {
             relay.reported_v4 = false;
             relay.reported_v6 = false;
@@ -1108,8 +1143,7 @@ impl<C: Config> Endpoint<C> {
     /// Sends the packet in `out[..len]`, which an output named for `peer`,
     /// through the relay: the driver calls it when it has no direct path to
     /// the peer. The forward is built around the packet in place, so `out`
-    /// must hold `len + 65` bytes, and, for a wake, a first contact carrying
-    /// it.
+    /// must hold `len + 65` bytes, and, for a wake, a first contact.
     ///
     /// # Errors
     ///
@@ -1178,19 +1212,12 @@ impl<C: Config> Endpoint<C> {
             entropy,
             out,
         ) {
-            Output::Event(
-                Event::Datagram {
-                    peer,
-                    context,
-                    data,
-                    ..
-                }
-                | Event::Payload {
-                    peer,
-                    context,
-                    data,
-                },
-            ) if (peer, context) == relay_key => Step::Frame {
+            Output::Event(Event::Datagram {
+                peer,
+                context,
+                data,
+                ..
+            }) if (peer, context) == relay_key => Step::Frame {
                 at: offset(base, data),
                 len: data.len(),
             },
@@ -1228,23 +1255,17 @@ impl<C: Config> Endpoint<C> {
                 connected,
                 relayed,
             },
-            Output::Event(Event::Payload { .. }) => Step::Done(Output::Nothing),
             Output::Event(event) => Step::Done(Output::Event(event.owned())),
             Output::Transmit { to, len } => Step::Done(Output::Transmit { to, len }),
             Output::Nothing => Step::Done(Output::Nothing),
         };
         if link == Link::Udp
-            && self.last_opened.is_some_and(|(key, _)| key == relay_key)
+            && self.last_opened.is_some_and(|(key, last)| {
+                key == relay_key && matches!(last, super::Last::Opened(_))
+            })
             && let Some(relay) = self.relay.as_mut()
         {
             relay.udp_proven = Some(now);
-        }
-        // A response owed to a first contact from the relay goes back on its link.
-        if let Some((_, to)) = self.owed.as_mut().filter(|(_, to)| *to == Hop::Source) {
-            *to = Hop::Relay(match link {
-                Link::Udp => RelayPath::Udp,
-                Link::Tcp => RelayPath::Tcp,
-            });
         }
         match step {
             Step::Done(output) => {
@@ -1389,7 +1410,6 @@ impl<C: Config> Endpoint<C> {
             | Event::Idle { peer, context }
             | Event::Datagram { peer, context, .. }
             | Event::Frame { peer, context, .. }
-            | Event::Payload { peer, context, .. }
                 if ours(&peer, &context) =>
             {
                 Output::Nothing
@@ -1534,7 +1554,7 @@ impl<C: Config> Endpoint<C> {
         let first = hints.iter().next()?;
         if (hints.1 > 1 || relay_at.is_some())
             && let Some(packet) = out.get(..len)
-            && len <= MAX_FIRST_CONTACT_LEN
+            && len <= FIRST_CONTACT_LEN
         {
             self.fan_seq = self.fan_seq.wrapping_add(1);
             // Made where it is kept, the packet copied in: a fan never
@@ -1648,17 +1668,24 @@ impl<C: Config> Endpoint<C> {
         }
     }
 
-    /// Which way the next packet for the relay goes, at `now`.
+    /// Which way the next packet for the relay goes, at `now`. The copy over
+    /// UDP goes only once the relay session has its keys: an answer proves
+    /// UDP only under them, so a copy of a handshake or an upgrade object
+    /// would spend the turn for nothing.
     fn relay_path(&mut self, now: Instant) -> RelayPath {
+        let live = self
+            .relay()
+            .is_some_and(|relay| self.is_live(&relay, relay::CONTEXT, now));
         let Some(relay) = self.relay.as_mut() else {
             return RelayPath::Udp;
         };
         if relay.udp_proven(now) {
             RelayPath::Udp
         } else if relay.link_open() {
-            if relay
-                .last_probe
-                .is_none_or(|at| now >= at.saturating_add(UDP_PROBE_EVERY))
+            if live
+                && relay
+                    .last_probe
+                    .is_none_or(|at| now >= at.saturating_add(UDP_PROBE_EVERY))
             {
                 relay.last_probe = Some(now);
                 RelayPath::Both
@@ -1740,8 +1767,10 @@ impl<C: Config> Endpoint<C> {
     }
 
     /// Seals the relay frame in `out[DATA_AT..][..frame_len]` under the relay
-    /// session's keys, if it has live keys and nothing queued before it.
-    /// Never dials, so it needs no policy or entropy.
+    /// session's keys, if it has live keys and nothing queued before it. A
+    /// frame given a `path` of its own, a question or a register, keeps no
+    /// order with the queue and goes ahead of it: queued, it would lose its
+    /// path. Never dials, so it needs no policy or entropy.
     fn seal_relay_frame(
         &mut self,
         frame_len: usize,
@@ -1753,7 +1782,7 @@ impl<C: Config> Endpoint<C> {
             return Err(SendError::NoRelay);
         };
         let dialling = self.dials.get(&key).is_some();
-        let ready = self.queues.is_empty(&key)
+        let ready = (path.is_some() || self.queues.is_empty(&key))
             && self
                 .sessions
                 .get(&key)
@@ -1824,8 +1853,8 @@ impl<C: Config> Endpoint<C> {
 
     /// Sends the relay frame in `out[DATA_AT..][..frame_len]` in the relay
     /// session: sealed in place while it has keys; otherwise queued, and, if
-    /// nothing is opening the session yet, a wake: a first contact to the relay
-    /// carrying the head of the queue.
+    /// nothing is opening the session yet, a wake: a dial to the relay, the
+    /// queue leaving under the session's keys.
     #[allow(
         clippy::too_many_arguments,
         reason = "a frame can open the relay session: the sans-IO inputs of a dial"
@@ -1846,7 +1875,8 @@ impl<C: Config> Endpoint<C> {
         if let Some(sealed) = self.seal_relay_frame(frame_len, path, now, out)? {
             return Ok(Some(sealed));
         }
-        let dialling = self.dials.get(&key).is_some();
+        // A dial in progress, or its upgrade: the keys are coming.
+        let dialling = self.dials.get(&key).is_some() || self.upgrades.get(&key).is_some();
         let live = self
             .sessions
             .get(&key)
@@ -1858,17 +1888,14 @@ impl<C: Config> Endpoint<C> {
             .ok_or(SendError::Capacity)?;
         let session = self.session_for(key, now).ok_or(SendError::Capacity)?;
         session.address = Some(address);
-        let carried = usize::from(session.carried);
         let (indices, dials) = (&self.indices, &self.dials);
         let dial_of = |index| super::dial_owning::<C>(indices, dials, index);
         match attempt_of(dial_of, frame) {
             // A dial's newer attempt takes the place of its earlier ones, so
-            // that the peer is not sent more attempts than it keeps; the one
-            // the relay session's first contacts carry stays, so that each of
-            // them carries the same bytes (`PROTOCOL.md §6`).
+            // that the peer is not sent more attempts than it keeps
+            // (`PROTOCOL.md §6`).
             Some(dial) => self.queues.replace(
                 key,
-                carried,
                 |queued| attempt_of(dial_of, queued) == Some(dial),
                 frame,
             ),
@@ -1882,8 +1909,7 @@ impl<C: Config> Endpoint<C> {
         self.wake(path, now, policy, entropy, out).map(Some)
     }
 
-    /// Opens the relay session: its first contact carries the head of the
-    /// queue, when it fits (`Endpoint::start_dial`).
+    /// Opens the relay session: a dial, the queue waiting for its keys.
     fn wake(
         &mut self,
         path: Option<RelayPath>,
@@ -1895,7 +1921,7 @@ impl<C: Config> Endpoint<C> {
         let Some((key, address)) = self.relay.as_ref().map(|r| (r.key(), r.address)) else {
             return Err(SendError::NoRelay);
         };
-        let len = self.start_dial(key, &address, None, false, now, policy, entropy, out)?;
+        let len = self.start_dial(key, &address, false, now, policy, entropy, out)?;
         let path = path.unwrap_or_else(|| self.relay_path(now));
         Ok((To::Relay(path), len))
     }
@@ -1937,6 +1963,7 @@ impl<C: Config> Endpoint<C> {
                 }
                 Poll::OpenRelayLink => return Poll::OpenRelayLink,
                 Poll::CloseRelayLink => return Poll::CloseRelayLink,
+                Poll::Kem(request) => return Poll::Kem(request),
                 Poll::Wait(at) => return Poll::Wait(at),
                 Poll::Idle => return Poll::Idle,
             }
@@ -2086,7 +2113,11 @@ impl<C: Config> Endpoint<C> {
         if let Some(poll) = self.ask_step(live, now, policy, entropy, out) {
             return Some(poll);
         }
-        let opening = self.dials.get(&key).is_some() || self.responder.pending_for(&key.0) > 0;
+        // A dial, its upgrade, or a handshake from the relay: the keys are
+        // coming.
+        let opening = self.dials.get(&key).is_some()
+            || self.upgrades.get(&key).is_some()
+            || self.responder.pending_for(&key.0) > 0;
         if register {
             if live {
                 if let Some(relay) = self.relay.as_mut() {
@@ -2191,14 +2222,12 @@ impl Event<'_> {
                 path,
             },
             // These borrow a packet; the caller handles them before.
-            Event::Datagram { .. } | Event::Frame { .. } | Event::Payload { .. } => {
-                Event::RelayUnavailable {
-                    error: RelayError::Closed {
-                        code: 0,
-                        by_relay: false,
-                    },
-                }
-            }
+            Event::Datagram { .. } | Event::Frame { .. } => Event::RelayUnavailable {
+                error: RelayError::Closed {
+                    code: 0,
+                    by_relay: false,
+                },
+            },
         }
     }
 }

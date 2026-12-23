@@ -1,4 +1,4 @@
-//! The initiator's side of version 1's handshake: a [`Dial`].
+//! The initiator's side of version 2's handshake: a [`Dial`].
 //!
 //! A dial sends a first contact at its start and, while nothing has answered,
 //! a new one with a fresh ephemeral key and index at each of
@@ -13,11 +13,6 @@
 //! dialled address and an attempt's `mac1` for [`COOKIE_LIFETIME`], and puts
 //! the matching `mac2` in its next scheduled first contacts. It never sends
 //! sooner because of a cookie.
-//!
-//! A dial can carry a payload in its first contacts (type `0x05`), for a
-//! responder whose context accepts one. The dial does not keep it: the caller
-//! gives it again at each step, so that a retry carries it under a fresh
-//! ephemeral key without the dial holding a buffer.
 
 use core::time::Duration;
 
@@ -30,12 +25,13 @@ use zeroize::Zeroize;
 
 use super::messages::{self, INITIATION_NOISE_LEN, RESPONSE_NOISE_LEN, WireDecision};
 use super::{
-    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, ChannelBinding, Context, ContextTooLong, Entropy,
-    GIVE_UP_AFTER, Index, MAX_PAYLOAD, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
+    ATTEMPT_OFFSETS, ATTEMPTS_KEPT, BUSY_CEILING, BUSY_FLOOR, BUSY_JITTER_MS, Context,
+    ContextTooLong, Entropy, GIVE_UP_AFTER, Index, NO_PSK, PROLOGUE_MAX, Psk, RefusalCode,
 };
 use crate::dos::{self, COOKIE_LIFETIME, Cookie};
 use crate::identity::{Address, Identity, PeerId};
 use crate::noise::{self, Completed, InitiatorAwaiting};
+use crate::pq::BoundPq;
 use crate::storage::Maybe;
 use crate::time::Instant;
 use crate::wire::{
@@ -53,11 +49,15 @@ pub enum DialError {
     /// Nothing answered within [`GIVE_UP_AFTER`](super::GIVE_UP_AFTER). A PSK
     /// that does not match the responder's looks like this too.
     NoResponse,
-    /// The payload is longer than [`MAX_PAYLOAD`](super::MAX_PAYLOAD), or the
-    /// output buffer cannot hold the first contact.
-    PayloadTooLong,
-    /// The responder does not speak version 1; it names what it speaks.
+    /// The output buffer cannot hold a first contact.
+    BufferTooSmall,
+    /// The responder does not speak version 2; it names what it speaks.
     UnsupportedVersion(UnsupportedVersion),
+    /// The handshake completed and its post-quantum upgrade failed: no
+    /// session results. A renewal answered `02 00 00` whose upgrade found
+    /// another static key also closes the session it renewed
+    /// (`PROTOCOL.md §3`).
+    Upgrade(crate::upgrade::UpgradeError),
 }
 
 impl core::fmt::Display for DialError {
@@ -66,11 +66,13 @@ impl core::fmt::Display for DialError {
             Self::ContextTooLong(error) => error.fmt(f),
             Self::Refused(code) => write!(f, "refused by the peer with code {:#06x}", code.get()),
             Self::NoResponse => f.write_str("the peer did not answer"),
-            Self::PayloadTooLong => write!(
+            Self::BufferTooSmall => write!(
                 f,
-                "a first contact carries at most {MAX_PAYLOAD} bytes of payload"
+                "the output buffer cannot hold a first contact of {} bytes",
+                super::FIRST_CONTACT_LEN
             ),
             Self::UnsupportedVersion(error) => error.fmt(f),
+            Self::Upgrade(error) => write!(f, "the upgrade failed: {error}"),
         }
     }
 }
@@ -89,6 +91,10 @@ pub enum DialPoll {
 }
 
 /// What a received packet did to a dial.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the core allocates nothing to box into; the event is moved once a packet"
+)]
 pub enum DialEvent {
     /// Nothing: not for this dial, forged, or too late.
     Ignored,
@@ -106,7 +112,7 @@ pub struct Established {
     context: Context,
     completed: Completed,
     opens: bool,
-    taken: bool,
+    round_trip: Duration,
 }
 
 impl Established {
@@ -134,10 +140,18 @@ impl Established {
         &self.context
     }
 
-    /// The channel binding, equal to the responder's.
+    /// The Noise handshake hash, equal to the responder's. It is not the channel
+    /// binding: in version 2 the binding covers the upgrade too
+    /// (`PROTOCOL.md §3`).
     #[must_use]
-    pub const fn channel_binding(&self) -> &ChannelBinding {
+    pub const fn handshake_hash(&self) -> &[u8; 32] {
         &self.completed.handshake_hash
+    }
+
+    /// The Noise chaining key after the response, from which the upgrade
+    /// derives the session keys.
+    pub(crate) const fn chaining_key(&self) -> &[u8; 32] {
+        &self.completed.chaining_key
     }
 
     /// Whether the handshake opens a session, rather than renew it: always
@@ -148,12 +162,10 @@ impl Established {
         self.opens
     }
 
-    /// Whether the responder took the payload the attempt carried: not when
-    /// it answered `00 01 00`, its first contact being stale. A payload not
-    /// taken is still to send, under the session's keys.
-    #[must_use]
-    pub const fn payload_taken(&self) -> bool {
-        self.taken
+    /// From the first contact answered to its response: the handshake's
+    /// round trip, not the dial's time, which may cover a peer away.
+    pub(crate) const fn round_trip(&self) -> Duration {
+        self.round_trip
     }
 
     #[cfg(test)]
@@ -171,13 +183,21 @@ impl Established {
     }
 }
 
+/// What a response that completes nothing says.
+enum Answer {
+    /// A genuine refusal: the dial is over.
+    Refused(RefusalCode),
+    /// A genuine BUSY with its wait: the dial goes on, later.
+    Busy(u16),
+    /// Nothing that decrypts and reads: ignored.
+    None,
+}
+
 struct Attempt {
     index: Index,
     mac1: Mac,
     awaiting: InitiatorAwaiting,
-    /// Whether this attempt carried a payload: only then may the answer
-    /// say it did not take it.
-    carried: bool,
+    sent_at: Instant,
 }
 
 /// A dial in progress towards one address.
@@ -185,7 +205,11 @@ pub struct Dial {
     remote: Address,
     mac1_key: Mac1Key,
     context: Context,
+    /// The application's pre-shared key for the peer.
     psk: Psk,
+    /// A renewal's pre-shared key, chained to the session it renews; the
+    /// response is read under it first.
+    chained: Psk,
     started: Instant,
     attempts: [Maybe<Attempt>; ATTEMPTS_KEPT],
     sent: usize,
@@ -196,13 +220,21 @@ pub struct Dial {
     /// The next attempt is due at this instant instead of at its offset: the
     /// peer was given new address hints (`PROTOCOL.md §3`).
     hurry: Option<Instant>,
+    /// The peer answered BUSY: the next attempt is due at this instant, and
+    /// none before it, whatever the offsets say (`PROTOCOL.md §5`).
+    busy: Option<Instant>,
+    /// The peer answered BUSY at least once: a dial that gives up says so.
+    told_busy: bool,
     /// Whether it renews keys the initiator holds: its first contacts are of
-    /// type `0x06`, and carry no payload.
+    /// type `0x06`.
     renewal: bool,
     /// A "version not supported" that matched an attempt: what the dial
     /// reports if it gives up without a response (`PROTOCOL.md §2`). Anyone
     /// who saw a first contact can send one, so it ends nothing by itself.
     unsupported: Maybe<UnsupportedVersion>,
+    /// How the upgrade that follows authenticates the peer, as the endpoint
+    /// chose when it dialled.
+    pq: Maybe<BoundPq>,
 }
 
 impl crate::storage::Empty for Dial {
@@ -214,14 +246,18 @@ impl crate::storage::Empty for Dial {
         mac1_key: Mac1Key::EMPTY,
         context: Context::EMPTY,
         psk: NO_PSK,
+        chained: NO_PSK,
         started: Instant::from_millis(0),
         attempts: [const { Maybe::None }; ATTEMPTS_KEPT],
         sent: 0,
         live: false,
         cookie: None,
         hurry: None,
+        busy: None,
+        told_busy: false,
         renewal: false,
         unsupported: Maybe::None,
+        pq: Maybe::None,
     };
 }
 
@@ -233,8 +269,9 @@ impl Dial {
     ///
     /// # Errors
     ///
-    /// [`DialError::ContextTooLong`] when the context is too long; nothing is
-    /// sent then.
+    /// [`DialError::ContextTooLong`] when the context is too long, or
+    /// [`DialError::BufferTooSmall`] when `out` cannot hold a first contact;
+    /// nothing is sent then.
     pub fn start(
         identity: &Identity,
         remote: &Address,
@@ -244,54 +281,42 @@ impl Dial {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        Self::start_with_payload(identity, remote, context, psk, &[], now, entropy, out)
+        Self::begin(identity, remote, context, psk, None, now, entropy, out)
     }
 
-    /// [`Self::start`], with a first contact carrying `payload` (type `0x05`)
-    /// when it is not empty. `out` must hold
-    /// `FIRST_CONTACT_LEN + payload.len()` bytes.
+    /// Starts a dial that renews keys the initiator still holds for `remote`
+    /// in `context`: its first contacts are renewals (type `0x06`), and the
+    /// response is read under `chained`, the pre-shared key chained to the
+    /// session by its resumption secret, then under the application's `psk`
+    /// alone (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
     ///
     /// # Errors
     ///
-    /// [`DialError::ContextTooLong`], or [`DialError::PayloadTooLong`] for a
-    /// payload beyond [`MAX_PAYLOAD`] or an `out` too small for it; nothing is
-    /// sent then.
+    /// As [`Self::start`].
     #[allow(
         clippy::too_many_arguments,
-        reason = "the sans-IO inputs of a dial, and its payload"
+        reason = "the sans-IO inputs of a dial, and its two keys"
     )]
-    pub fn start_with_payload(
+    pub fn renew(
         identity: &Identity,
         remote: &Address,
         context: &[u8],
+        chained: Psk,
         psk: Option<Psk>,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
         Self::begin(
-            identity, remote, context, psk, payload, false, now, entropy, out,
+            identity,
+            remote,
+            context,
+            psk,
+            Some(chained),
+            now,
+            entropy,
+            out,
         )
-    }
-
-    /// Starts a dial that renews keys the initiator still holds for `remote`
-    /// in `context`: its first contacts are renewals (type `0x06`), and carry
-    /// no payload (`PROTOCOL.md §3`). As [`Self::start`] otherwise.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::start`].
-    pub fn renew(
-        identity: &Identity,
-        remote: &Address,
-        context: &[u8],
-        psk: Option<Psk>,
-        now: Instant,
-        entropy: &mut impl Entropy,
-        out: &mut [u8],
-    ) -> Result<(Self, usize), DialError> {
-        Self::begin(identity, remote, context, psk, &[], true, now, entropy, out)
     }
 
     /// Whether this dial renews keys the initiator holds.
@@ -302,71 +327,87 @@ impl Dial {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the sans-IO inputs of a dial, its payload and its kind"
+        reason = "the sans-IO inputs of a dial, and its kind"
     )]
     fn begin(
         identity: &Identity,
         remote: &Address,
         context: &[u8],
         psk: Option<Psk>,
-        payload: &[u8],
-        renewal: bool,
+        chained: Option<Psk>,
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> Result<(Self, usize), DialError> {
-        if !Self::fits(payload.len(), out.len()) {
-            return Err(DialError::PayloadTooLong);
+        if !Self::fits(out.len()) {
+            return Err(DialError::BufferTooSmall);
         }
         let context = Context::new(context).map_err(DialError::ContextTooLong)?;
         let mut dial = <Self as crate::storage::Empty>::EMPTY;
-        dial.open(remote, context, psk, renewal, now);
-        let len = dial.first_attempt(identity, payload, now, entropy, out);
+        dial.open(remote, context, psk, chained, now);
+        let len = dial.first_attempt(identity, now, entropy, out);
         Ok((dial, len))
     }
 
-    /// Whether a first contact with a payload of `payload` bytes fits
-    /// [`MAX_PAYLOAD`] and an output of `out` bytes.
-    pub(crate) const fn fits(payload: usize, out: usize) -> bool {
-        payload <= MAX_PAYLOAD && out >= super::FIRST_CONTACT_LEN + payload
+    /// Whether an output of `out` bytes holds a first contact.
+    pub(crate) const fn fits(out: usize) -> bool {
+        out >= super::FIRST_CONTACT_LEN
     }
 
     /// Makes this dial, in place, one to `remote` in `context` that has sent
-    /// nothing yet; [`Self::first_attempt`] sends its first contact.
+    /// nothing yet; [`Self::first_attempt`] sends its first contact. A dial
+    /// given a `chained` key renews.
     pub(crate) fn open(
         &mut self,
         remote: &Address,
         context: Context,
         psk: Option<Psk>,
-        renewal: bool,
+        chained: Option<Psk>,
         now: Instant,
     ) {
         self.remote = *remote;
         self.mac1_key = Mac1Key::for_address(remote.as_bytes());
         self.context = context;
         self.psk = psk.unwrap_or(NO_PSK);
+        self.chained = chained.unwrap_or(NO_PSK);
+        let renewal = chained.is_some();
         self.started = now;
         self.attempts = [const { Maybe::None }; ATTEMPTS_KEPT];
         self.sent = 0;
         self.live = true;
         self.cookie = None;
         self.hurry = None;
+        self.busy = None;
+        self.told_busy = false;
         self.renewal = renewal;
         self.unsupported = Maybe::None;
+        self.pq = Maybe::None;
     }
 
-    /// Writes the first contact of a dial made by [`Self::unsent`] in
-    /// `out[..len]`, carrying `payload` unless it is a renewal, and returns
-    /// `len`. The payload and `out` are those [`Self::fits`] accepted.
+    /// Names how the upgrade after this dial authenticates the peer.
+    pub(crate) fn set_pq(&mut self, pq: BoundPq) {
+        self.pq = Maybe::Some(pq);
+    }
+
+    /// How the upgrade after this dial authenticates the peer, once named.
+    pub(crate) fn pq(&self) -> Option<BoundPq> {
+        match self.pq {
+            Maybe::Some(pq) => Some(pq),
+            Maybe::None => None,
+        }
+    }
+
+    /// Writes the first contact of a dial made by [`Self::open`] in
+    /// `out[..len]`, and returns `len`, or 0 when `out`, which
+    /// [`Self::fits`] should have accepted, cannot hold it.
     pub(crate) fn first_attempt(
         &mut self,
         identity: &Identity,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> usize {
-        self.send_attempt(identity, payload, now, entropy, out)
+        self.send_attempt(identity, now, entropy, out)
     }
 
     /// What to do at `now`: send a retry, wait, or give up.
@@ -377,31 +418,28 @@ impl Dial {
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> DialPoll {
-        self.poll_with_payload(identity, &[], now, entropy, out)
-    }
-
-    /// [`Self::poll`], with a retry carrying `payload` when it is not empty and
-    /// fits [`MAX_PAYLOAD`] and `out`; otherwise the retry carries none.
-    pub fn poll_with_payload(
-        &mut self,
-        identity: &Identity,
-        payload: &[u8],
-        now: Instant,
-        entropy: &mut impl Entropy,
-        out: &mut [u8],
-    ) -> DialPoll {
         let give_up = self.started.saturating_add(GIVE_UP_AFTER);
         if !self.live || now >= give_up {
             self.finish();
             return DialPoll::Failed(match self.unsupported.get() {
                 Some(error) => DialError::UnsupportedVersion(error),
+                None if self.told_busy => DialError::Refused(RefusalCode::BUSY),
                 None => DialError::NoResponse,
             });
+        }
+        if let Some(busy) = self.busy {
+            if now < busy {
+                return DialPoll::Wait(busy.min(give_up));
+            }
+            return match self.send_attempt(identity, now, entropy, out) {
+                0 => DialPoll::Wait(give_up),
+                len => DialPoll::Send(len),
+            };
         }
         if let Some(offset) = ATTEMPT_OFFSETS.get(self.sent) {
             let due = self.attempt_due(*offset);
             if now >= due {
-                return match self.send_attempt(identity, payload, now, entropy, out) {
+                return match self.send_attempt(identity, now, entropy, out) {
                     0 => DialPoll::Wait(give_up),
                     len => DialPoll::Send(len),
                 };
@@ -422,15 +460,15 @@ impl Dial {
         }
         match wire::classify(packet) {
             Classified::VersionNotSupported => self.version_not_supported(packet),
-            Classified::Version(Version::V1) if packet.get(1) == Some(&dos::TYPE_COOKIE_REPLY) => {
+            Classified::Version(Version::V2) if packet.get(1) == Some(&dos::TYPE_COOKIE_REPLY) => {
                 self.cookie_reply(packet, now)
             }
-            Classified::Version(Version::V1) => self.response(identity, packet),
+            Classified::Version(Version::V2) => self.response(identity, packet, now),
             Classified::Version(_) | Classified::Drop => DialEvent::Ignored,
         }
     }
 
-    fn response(&mut self, identity: &Identity, packet: &[u8]) -> DialEvent {
+    fn response(&mut self, identity: &Identity, packet: &[u8], now: Instant) -> DialEvent {
         let Ok(response) = messages::parse_response(packet) else {
             return DialEvent::Ignored;
         };
@@ -442,29 +480,52 @@ impl Dial {
         else {
             return DialEvent::Ignored;
         };
-        let mut buffer: [u8; RESPONSE_NOISE_LEN] = *response.noise;
-        let Ok((completed, len)) =
-            noise::read_response(&attempt.awaiting, identity.secret(), &self.psk, &mut buffer)
-        else {
-            return DialEvent::Ignored;
+        // The response under `psk`, if it opens under it: the handshake and
+        // the decision.
+        let read = |psk: &Psk| {
+            let mut buffer: [u8; RESPONSE_NOISE_LEN] = *response.noise;
+            let (completed, len) =
+                noise::read_response(&attempt.awaiting, identity.secret(), psk, &mut buffer)
+                    .ok()?;
+            let decision = messages::decode_decision(buffer.get(32..32 + len)?);
+            Some((completed, decision))
         };
-        let Some(plaintext) = buffer.get(32..32 + len) else {
-            return DialEvent::Ignored;
+        // An opening takes `00 00 00`. A renewal takes `00 00 00` under the
+        // chained key alone, and `02 00 00` under the application's alone:
+        // that key may be known to anyone, and a renewal never completes on
+        // X25519 alone. Any other pairing is malformed.
+        let accepted = if self.renewal {
+            match read(&self.chained) {
+                Some((completed, Ok(WireDecision::Accept))) => Ok((completed, false)),
+                None => match read(&self.psk) {
+                    Some((completed, Ok(WireDecision::AcceptAsNew))) => Ok((completed, true)),
+                    Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                    Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                    _ => Err(Answer::None),
+                },
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                Some(_) => Err(Answer::None),
+            }
+        } else {
+            match read(&self.psk) {
+                Some((completed, Ok(WireDecision::Accept))) => Ok((completed, true)),
+                Some((_, Ok(WireDecision::Refuse(code)))) => Err(Answer::Refused(code)),
+                Some((_, Ok(WireDecision::Busy(wait)))) => Err(Answer::Busy(wait)),
+                _ => Err(Answer::None),
+            }
         };
-        // `02 00 00` answers only a renewal; to an opening it is malformed.
-        // `02 00 00` answers only a renewal, `00 01 00` only an attempt that
-        // carried a payload; to anything else either is malformed.
-        let (opens, taken) = match messages::decode_decision(plaintext) {
-            Ok(WireDecision::Accept) => (!self.renewal, true),
-            Ok(WireDecision::AcceptNotTaken) if attempt.carried => (!self.renewal, false),
-            Ok(WireDecision::AcceptAsNew) if self.renewal => (true, true),
-            Ok(WireDecision::Refuse(code)) => {
+        let (completed, opens) = match accepted {
+            Ok(accepted) => accepted,
+            Err(Answer::Refused(code)) => {
                 self.finish();
                 return DialEvent::Failed(DialError::Refused(code));
             }
-            Ok(WireDecision::AcceptAsNew | WireDecision::AcceptNotTaken) | Err(_) => {
+            Err(Answer::Busy(wait)) => {
+                self.busy_for(wait, attempt.index, now);
                 return DialEvent::Ignored;
             }
+            Err(Answer::None) => return DialEvent::Ignored,
         };
         let established = Established {
             peer: self.remote.peer_id(),
@@ -473,10 +534,38 @@ impl Dial {
             context: self.context,
             completed,
             opens,
-            taken,
+            round_trip: Duration::from_millis(
+                now.as_millis().saturating_sub(attempt.sent_at.as_millis()),
+            ),
         };
         self.finish();
         DialEvent::Established(established)
+    }
+
+    /// The peer answered BUSY, asking for `wait` milliseconds, to the
+    /// attempt `index`: the next attempt goes after that wait, held between
+    /// [`BUSY_FLOOR`] and [`BUSY_CEILING`], plus up to [`BUSY_JITTER_MS`]
+    /// drawn from the attempt's random index and scaled by the share of the
+    /// dial's time left: dials told the same wait come back apart, and the
+    /// one that has waited longer is likelier to come first, so that no dial
+    /// is outrun at every turn until it gives up. The dial goes on, within
+    /// [`GIVE_UP_AFTER`] from its start; a later BUSY replaces the wait.
+    fn busy_for(&mut self, wait: u16, index: Index, now: Instant) {
+        let wait = Duration::from_millis(u64::from(wait)).clamp(BUSY_FLOOR, BUSY_CEILING);
+        let life = u64::try_from(GIVE_UP_AFTER.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let left = self
+            .started
+            .saturating_add(GIVE_UP_AFTER)
+            .as_millis()
+            .saturating_sub(now.as_millis())
+            .min(life);
+        let drawn = index % (BUSY_JITTER_MS + 1);
+        let jitter = Duration::from_millis(drawn.saturating_mul(left) / life);
+        self.busy = Some(now.saturating_add(wait).saturating_add(jitter));
+        self.told_busy = true;
+        self.hurry = None;
     }
 
     /// Keeps the cookie a genuine cookie reply carries. Sends nothing: the next
@@ -515,7 +604,7 @@ impl Dial {
             return DialEvent::Ignored;
         };
         let mut pending = [PendingFirstContact {
-            version: Version::V1,
+            version: Version::V2,
             mac1: [0; 16],
         }; ATTEMPTS_KEPT];
         let mut count = 0;
@@ -533,25 +622,24 @@ impl Dial {
         DialEvent::Ignored
     }
 
-    /// Writes a new first contact with a fresh ephemeral key and index, carrying
-    /// `payload` if it is not empty and fits, returning its length, or 0 when
-    /// none could be written.
+    /// Writes a new first contact with a fresh ephemeral key and index,
+    /// returning its length, or 0 when none could be written.
     fn send_attempt(
         &mut self,
         identity: &Identity,
-        payload: &[u8],
         now: Instant,
         entropy: &mut impl Entropy,
         out: &mut [u8],
     ) -> usize {
-        // A renewal carries no payload, whatever the retry is handed.
-        let payload = if self.renewal { &[][..] } else { payload };
         self.hurry = None;
-        let fits =
-            payload.len() <= MAX_PAYLOAD && out.len() >= super::FIRST_CONTACT_LEN + payload.len();
-        let payload = if fits { payload } else { &[] };
+        let busy = self.busy.take().is_some();
+        if !Self::fits(out.len()) {
+            return 0;
+        }
+        // An attempt after a BUSY goes even once the offsets are spent: the
+        // floor bounds them within the dial's life.
         let attempt = self.sent;
-        if attempt >= ATTEMPT_OFFSETS.len() {
+        if attempt >= ATTEMPT_OFFSETS.len() && !busy {
             return 0;
         }
         self.sent += 1;
@@ -572,39 +660,36 @@ impl Dial {
 
         // The type the first contact will carry, as `write_first_contact_into`
         // chooses it: the prologue binds it.
-        let kind = match (self.renewal, payload.is_empty()) {
-            (true, _) => messages::TYPE_RENEWAL,
-            (false, true) => messages::TYPE_INITIATION,
-            (false, false) => messages::TYPE_INITIATION_PAYLOAD,
+        let kind = if self.renewal {
+            messages::TYPE_RENEWAL
+        } else {
+            messages::TYPE_INITIATION
         };
         let mut prologue = [0u8; PROLOGUE_MAX];
         let prologue = self.context.prologue(kind, &mut prologue);
-        // The Noise payload: the freshness, then the application's payload,
-        // written straight into the message.
+        // The Noise payload: the freshness alone.
         let fresh = identity.freshness(now, entropy);
-        let mut noise_out = [0u8; INITIATION_NOISE_LEN + MAX_PAYLOAD];
-        let Ok((awaiting, noise_len)) = noise::write_initiation_with_head(
+        let mut noise_out = [0u8; INITIATION_NOISE_LEN];
+        let Ok((awaiting, INITIATION_NOISE_LEN)) = noise::write_initiation_with_head(
             identity.secret(),
             self.remote.peer_id().as_bytes(),
             e,
             prologue,
             &fresh,
-            payload,
+            &[],
             &mut noise_out,
         ) else {
             return 0;
         };
         let cookie = self.cookie_at(now).copied();
-        let Some(len) = noise_out.get(..noise_len).and_then(|noise| {
-            messages::write_first_contact_into(
-                out,
-                index,
-                noise,
-                self.renewal,
-                &self.mac1_key,
-                cookie.as_ref(),
-            )
-        }) else {
+        let Some(len) = messages::write_first_contact_into(
+            out,
+            index,
+            &noise_out,
+            self.renewal,
+            &self.mac1_key,
+            cookie.as_ref(),
+        ) else {
             return 0;
         };
         let Some(mac1) = out.get(..len).and_then(wire::carried_mac1) else {
@@ -617,7 +702,7 @@ impl Dial {
                 index,
                 mac1,
                 awaiting,
-                carried: !payload.is_empty(),
+                sent_at: now,
             });
         }
         len
@@ -628,6 +713,8 @@ impl Dial {
     /// that is over handles nothing.
     fn finish(&mut self) {
         self.live = false;
+        self.psk.zeroize();
+        self.chained.zeroize();
     }
 
     /// When the dial started.
@@ -639,7 +726,7 @@ impl Dial {
     /// The index of the attempt the next one will take the place of, if any:
     /// whoever registered it releases it once the next attempt is sent.
     pub(crate) fn index_replaced_next(&self) -> Option<Index> {
-        if self.sent >= ATTEMPT_OFFSETS.len() {
+        if self.sent >= ATTEMPT_OFFSETS.len() && self.busy.is_none() {
             return None;
         }
         match self.attempts.get(self.sent % ATTEMPTS_KEPT) {
@@ -666,6 +753,9 @@ impl Dial {
             return None;
         }
         let give_up = self.started.saturating_add(GIVE_UP_AFTER);
+        if let Some(busy) = self.busy {
+            return Some(busy.min(give_up));
+        }
         Some(
             ATTEMPT_OFFSETS
                 .get(self.sent)
@@ -678,7 +768,8 @@ impl Dial {
     /// the peer arrived. The attempts after it keep their offsets; a dial with
     /// all its attempts sent sends nothing more.
     pub(crate) fn hurry(&mut self, now: Instant) {
-        if self.live && self.sent > 0 && self.sent < ATTEMPT_OFFSETS.len() {
+        // A BUSY's wait is a floor: no hint hurries past it.
+        if self.live && self.sent > 0 && self.sent < ATTEMPT_OFFSETS.len() && self.busy.is_none() {
             self.hurry = Some(now);
         }
     }

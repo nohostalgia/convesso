@@ -30,10 +30,12 @@ use convesso_core::handshake::Context as Name;
 use convesso_core::handshake::{self, Admission, ChannelBinding, Decision, Psk, ResponderError};
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::paths::{Candidate, PathInfo};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::Link;
 use convesso_core::relay::framing::{self, Deframed, Deframer, KEEPALIVE, MAX_FRAME, PREAMBLE};
 use convesso_core::storage::{Config as Tables, Maybe, Table};
 use convesso_core::time::Instant;
+use convesso_core::upgrade::KemRequest;
 use embassy_futures::select::{Either4, select, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::RawMutex;
@@ -45,6 +47,7 @@ use crate::events::{
     ContextEvent, ENTRIES, Event, EventQueue, HELD, NODE_ENTRIES, NODE_HELD, NodeError, NodeEvent,
     from_core,
 };
+use crate::kem::{EK_LEN, KeyStore, KnownKeys, PeerKeys, PqKey, RelayKey};
 use crate::rng::{Checked, RngFailed, SecureRng};
 use crate::socket::{Datagrams, Interfaces, Streams, canonical};
 
@@ -52,8 +55,8 @@ use crate::socket::{Datagrams, Interfaces, Streams, canonical};
 /// 1,500-byte IPv6 path.
 pub const DIRECT_PATH_MAX: usize = 1452;
 
-/// The output buffer: a first contact with a payload, or a relay forward
-/// around the largest packet. Also the largest event.
+/// The output buffer: a relay forward around the largest packet. Also the
+/// largest event.
 pub(crate) const OUT_LEN: usize = 2048;
 
 /// A size for a context's event buffer: one event of the largest size and a
@@ -67,13 +70,18 @@ pub const DROPPED: u16 = 1;
 /// The most interface addresses reported to the core.
 const LOCAL_MAX: usize = 8;
 
-/// Where the relay is: its key, which is what is trusted, and its addresses.
-/// No name is resolved: an integrator whose network has a name server resolves
-/// the relay's name itself.
+/// Where the relay is: its keys, which are what is trusted, and its
+/// addresses. No name is resolved: an integrator whose network has a name
+/// server resolves the relay's name itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayLocation {
     /// The relay's address (its key).
     pub address: Address,
+    /// How the upgrade authenticates the relay: [`BoundPq::ExpectedHash`]
+    /// of its static KEM key's `pq_key_hash`, which the relay prints at
+    /// start, for a relay pinned by its keys. Only under `ExpectedHash` is
+    /// the relay's key kept across resets ([`KeyStore`]).
+    pub pq: BoundPq,
     /// The address its UDP and its TCP link are reached at.
     pub primary: SocketAddr,
     /// Its address in the other family, if any: where the question over the
@@ -106,18 +114,78 @@ pub struct Config {
     pub boot_epoch: Option<u64>,
 }
 
-/// Who may reach this node in a context.
-#[derive(Default)]
+/// Who may reach this node in a context, and how the upgrade authenticates
+/// each peer (`PROTOCOL.md §3`): there is no default, and an unauthenticated
+/// binding is named, [`BoundPq::EphemeralUnauthenticated`].
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_embassy::Access::default();
+/// ```
 pub enum Access<'d> {
-    /// Every peer.
-    #[default]
-    Everyone,
-    /// The peers this policy admits, asked for each first contact.
+    /// Every peer, each authenticated as `pq` says, and so are the peers
+    /// this context dials.
+    Everyone {
+        /// How the upgrade authenticates every peer.
+        pq: BoundPq,
+    },
+    /// The peers this policy admits, asked for each first contact; its
+    /// acceptance names how each is authenticated, and [`Admission::pq`]
+    /// how each peer this context dials is.
     Admit(&'d mut (dyn Admission + Send)),
-    /// This peer alone: a first contact from any other meets silence.
-    Bound(PeerId),
-    /// No one: the context is not served, and only dialled in.
-    DialOnly,
+    /// This peer alone, authenticated as `pq` says: a first contact from any
+    /// other meets silence.
+    Bound {
+        /// The peer.
+        peer: PeerId,
+        /// How the upgrade authenticates it.
+        pq: BoundPq,
+    },
+    /// No one: the context is not served, and only dialled in; the peers it
+    /// dials are authenticated as `pq` says.
+    DialOnly {
+        /// How the upgrade authenticates the peers this context dials.
+        pq: BoundPq,
+    },
+}
+
+/// A context's access as the core serves it, and as the driver answers for
+/// it: its policy, or the binding every peer, or its one peer, gets.
+struct Served<'d> {
+    core: Option<handshake::Access>,
+    policy: Option<&'d mut (dyn Admission + Send)>,
+    pq: Maybe<BoundPq>,
+    bound: Maybe<PeerId>,
+}
+
+impl<'d> From<Access<'d>> for Served<'d> {
+    fn from(access: Access<'d>) -> Self {
+        match access {
+            Access::Everyone { pq } => Self {
+                core: Some(handshake::Access::Policy),
+                policy: None,
+                pq: Maybe::Some(pq),
+                bound: Maybe::None,
+            },
+            Access::Admit(policy) => Self {
+                core: Some(handshake::Access::Policy),
+                policy: Some(policy),
+                pq: Maybe::None,
+                bound: Maybe::None,
+            },
+            Access::Bound { peer, pq } => Self {
+                core: Some(handshake::Access::Bound { peer, pq }),
+                policy: None,
+                pq: Maybe::Some(pq),
+                bound: Maybe::Some(peer),
+            },
+            Access::DialOnly { pq } => Self {
+                core: None,
+                policy: None,
+                pq: Maybe::Some(pq),
+                bound: Maybe::None,
+            },
+        }
+    }
 }
 
 /// How to open a context. Every buffer is the integrator's.
@@ -144,11 +212,6 @@ pub struct ContextOptions<'d, M: RawMutex> {
     /// after data arrives if they sent nothing since; a session can override
     /// it ([`Context::set_passive_keepalive`]).
     pub passive_keepalive: bool,
-    /// Whether it carries early data: the first datagram to a peer with no
-    /// session travels in the first contact, and arrives as
-    /// [`ContextEvent::EarlyDatagram`](crate::ContextEvent::EarlyDatagram),
-    /// unconfirmed. Both sides of the context set it.
-    pub early_data: bool,
 }
 
 /// A context's state, which its handle, its events and the runner share:
@@ -232,6 +295,9 @@ pub enum StartError {
     SlotInUse,
     /// The boot epoch given is 2^63 or more.
     BootEpoch(convesso_core::identity::EpochTooLarge),
+    /// The static ML-KEM key's seed was never provisioned: all zero bytes,
+    /// or all `0xff`, as erased flash reads (`record`).
+    NoPqKey,
 }
 
 impl core::fmt::Display for StartError {
@@ -241,6 +307,7 @@ impl core::fmt::Display for StartError {
             Self::Core(error) => write!(f, "the core: {error:?}"),
             Self::SlotInUse => f.write_str("the slot holds a node started already"),
             Self::BootEpoch(error) => error.fmt(f),
+            Self::NoPqKey => f.write_str("no static ML-KEM key was provisioned"),
         }
     }
 }
@@ -264,6 +331,8 @@ pub struct Stats {
     /// Frames for the relay link dropped because it had no room for them:
     /// what a congested network would have lost (`DESIGN.md §5`).
     pub link_frames_dropped: u32,
+    /// KEM operations the runner ran for the upgrades (`PROTOCOL.md §3`).
+    pub kem_operations: u32,
 }
 
 impl Stats {
@@ -275,6 +344,7 @@ impl Stats {
         keepalives_sent: 0,
         datagrams_dropped: 0,
         link_frames_dropped: 0,
+        kem_operations: 0,
     };
 
     fn count(&mut self, sent: Result<(), crate::socket::SocketError>) {
@@ -303,6 +373,10 @@ struct Open<'d, M: RawMutex> {
     /// empty state is all zero bytes (`DESIGN.md §2`).
     slot: Option<&'d ContextSlot<'d, M>>,
     policy: Option<&'d mut (dyn Admission + Send)>,
+    /// Without a policy: how every peer, or the one peer `bound` names, is
+    /// authenticated.
+    pq: Maybe<BoundPq>,
+    bound: Maybe<PeerId>,
     #[cfg(feature = "stream")]
     max_message: usize,
 }
@@ -311,6 +385,8 @@ impl<M: RawMutex> convesso_core::storage::Empty for Open<'_, M> {
     const EMPTY: Self = Self {
         slot: None,
         policy: None,
+        pq: Maybe::None,
+        bound: Maybe::None,
         #[cfg(feature = "stream")]
         max_message: 0,
     };
@@ -319,31 +395,62 @@ impl<M: RawMutex> convesso_core::storage::Empty for Open<'_, M> {
 /// The open contexts, in a table of the storage profile's.
 type Contexts<'d, M, T> = <T as Tables>::Contexts<Name, Open<'d, M>>;
 
-/// The core's one admission: each context's question goes to its own
-/// policy; a context without one admits everyone (its access may still bind
-/// it to one peer, which the core checks first).
+/// The binding of a peer no access names: a key no one holds, so that the
+/// upgrade fails rather than run unauthenticated.
+const NO_KEY: BoundPq = BoundPq::ExpectedHash([0; 32]);
+
+/// The core's one admission: each context's question goes to that context's
+/// policy, or its access's binding. A context bound to a peer is asked only
+/// about that peer (the core checks the binding first), and a dial-only one
+/// never, since the core does not serve it.
 struct Policies<'a, 'd, M: RawMutex, T: Tables>(&'a mut Contexts<'d, M, T>);
 
 impl<'d, M: RawMutex, T: Tables> Policies<'_, 'd, M, T> {
-    fn of(&mut self, context: &[u8]) -> Option<&mut (dyn Admission + Send + 'd)> {
+    fn of(&mut self, context: &[u8]) -> Option<&mut Open<'d, M>> {
         let context = Name::new(context).ok()?;
-        self.0
-            .get_mut(&context)
-            .and_then(|open| open.policy.as_deref_mut())
+        self.0.get_mut(&context)
     }
 }
 
 impl<M: RawMutex, T: Tables> Admission for Policies<'_, '_, M, T> {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
-        match self.of(context) {
-            Some(policy) => policy.admit(peer, context),
-            None => Decision::Accept { psk: None },
+        let refuse = Decision::Refuse {
+            code: handshake::RefusalCode::CAPACITY_EXHAUSTED,
+            psk: None,
+        };
+        let Some(open) = self.of(context) else {
+            return refuse;
+        };
+        if let Some(policy) = open.policy.as_deref_mut() {
+            return policy.admit(peer, context);
+        }
+        match (open.pq, open.bound) {
+            (Maybe::Some(pq), Maybe::None) => Decision::Accept { psk: None, pq },
+            (Maybe::Some(pq), Maybe::Some(bound)) if bound == *peer => {
+                Decision::Accept { psk: None, pq }
+            }
+            _ => refuse,
         }
     }
 
     fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<Psk> {
         self.of(context)
+            .and_then(|open| open.policy.as_deref_mut())
             .and_then(|policy| policy.psk(peer, context))
+    }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
+        let Some(open) = self.of(context) else {
+            return NO_KEY;
+        };
+        if let Some(policy) = open.policy.as_deref_mut() {
+            return policy.pq(peer, context);
+        }
+        match (open.pq, open.bound) {
+            (Maybe::Some(pq), Maybe::None) => pq,
+            (Maybe::Some(pq), Maybe::Some(bound)) if bound == *peer => pq,
+            _ => NO_KEY,
+        }
     }
 }
 
@@ -362,6 +469,9 @@ struct Inner<'d, M: RawMutex, T: Tables> {
     /// Whether the runner owes the core its interfaces again: the network
     /// changed, or excluded prefixes were replaced.
     report_interfaces: bool,
+    /// Whether the runner loads the relay's key from its store again: the
+    /// node started, or the relay changed.
+    load_relay_key: bool,
     stats: Stats,
     /// The message channels, and the frame they write (feature `stream`).
     #[cfg(feature = "stream")]
@@ -441,9 +551,11 @@ impl<'d, M: RawMutex, T: Tables> Inner<'d, M, T> {
                 context,
                 connected: true,
                 ..
-            } => self
-                .channels
-                .session_opened(peer, context, &mut self.entropy),
+            } => {
+                let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
+                self.channels
+                    .session_opened(peer, context, awaits, &mut self.entropy);
+            }
             Core::Idle { peer, context } => {
                 self.channels.session_idle(peer, context, &mut self.entropy);
             }
@@ -501,6 +613,8 @@ struct RunnerBuffers {
     deframer: Deframer,
     /// What waits for the link: one frame, and control frames beyond it.
     link_tx: LinkTx,
+    /// The pinned relay's static KEM key.
+    relay_key: RelayKey,
 }
 
 /// The room kept beyond one frame for control frames (a keep-alive, a
@@ -567,6 +681,12 @@ impl LinkTx {
     /// Whether bytes wait for the link.
     const fn pending(&self) -> bool {
         self.at < self.len
+    }
+
+    /// Whether the link takes the next object of an upgrade now: nothing
+    /// waits for it, so that one frame's room is free.
+    const fn ready(&self) -> bool {
+        !self.pending()
     }
 
     /// The bytes the link is to take next.
@@ -655,6 +775,7 @@ impl<'d, M: RawMutex, T: Tables> Slot<'d, M, T> {
             relay: Maybe::None,
             last_from: Maybe::None,
             report_interfaces: false,
+            load_relay_key: false,
             stats: Stats::ZERO,
             #[cfg(feature = "stream")]
             channels: convesso_stream::Channels::new(),
@@ -671,6 +792,7 @@ impl<'d, M: RawMutex, T: Tables> Slot<'d, M, T> {
             link_rx: [0; 512],
             deframer: Deframer::EMPTY,
             link_tx: LinkTx::EMPTY,
+            relay_key: RelayKey::EMPTY,
         }),
         link_room: Signal::new(),
         wake: Signal::new(),
@@ -747,18 +869,21 @@ fn now() -> Instant {
     Instant::from_millis(embassy_time::Instant::now().as_millis())
 }
 
-/// Starts the driver for `identity`: the handle, the runner to spawn, and the
-/// node's events. It serves no context until the application opens one with
-/// [`Node::context`]. Every buffer is the integrator's: `events` holds the
+/// Starts the driver for `identity` and its static ML-KEM key `pq_key`, both
+/// as the device was given them (`record`): the handle, the runner to spawn,
+/// and the node's events. It serves no context until the application opens
+/// one with [`Node::context`]. Every buffer is the integrator's: `keys` holds
+/// slots for peers' static keys and the store of the relay's, `events` the
 /// node's events (they carry no data, so it may be empty), `slot` the node's
 /// state, which the start fills in place.
 ///
 /// # Errors
 ///
 /// [`StartError::Rng`] before anything else, when the generator cannot be
-/// read; [`StartError::SlotInUse`] for a slot that holds a node started
-/// already, which is left as it was; [`StartError::Core`] when the core
-/// refuses the relay.
+/// read; [`StartError::NoPqKey`] for a seed never provisioned;
+/// [`StartError::SlotInUse`] for a slot that holds a node started already,
+/// which is left as it was; [`StartError::Core`] when the core refuses the
+/// relay.
 #[allow(
     clippy::too_many_arguments,
     reason = "the integrator's parts: identity, sockets, generator, buffers"
@@ -767,19 +892,21 @@ fn now() -> Instant {
     clippy::type_complexity,
     reason = "the three halves of one driver, each generic as the integrator's parts are"
 )]
-pub fn start<'d, M, T, D, L, I>(
+pub fn start<'d, M, T, D, L, I, S>(
     identity: Identity,
+    pq_key: PqKey<'d>,
     config: Config,
     datagrams: &'d D,
     link: L,
     interfaces: I,
+    keys: KnownKeys<'d, S>,
     rng: &'d mut (dyn SecureRng + Send),
     events: &'d mut [u8],
     slot: &'d Slot<'d, M, T>,
 ) -> Result<
     (
         Node<'d, M, T, D>,
-        Runner<'d, M, T, D, L, I>,
+        Runner<'d, M, T, D, L, I, S>,
         Events<'d, M, T, D>,
     ),
     StartError,
@@ -790,8 +917,13 @@ where
     D: Datagrams,
     L: Streams,
     I: Interfaces,
+    S: KeyStore,
 {
     let entropy = Checked::new(Some(rng)).map_err(StartError::Rng)?;
+    if !pq_key.provisioned() {
+        return Err(StartError::NoPqKey);
+    }
+    let pq_key_hash = pq_key.pq_key_hash();
     if let Some(epoch) = config.boot_epoch {
         identity
             .set_boot_epoch(epoch)
@@ -820,7 +952,7 @@ where
     if let Some(relay) = config.relay {
         inner
             .endpoint
-            .pin_relay(relay.address, now())
+            .pin_relay(relay.address, relay.pq, now())
             .map_err(StartError::Core)?;
         inner
             .endpoint
@@ -829,6 +961,7 @@ where
     inner
         .endpoint
         .set_local_addresses(&local_addresses(&interfaces, datagrams.local_port()).0[..]);
+    inner.endpoint.set_pq_key(Some(pq_key_hash));
     inner
         .endpoint
         .start(identity, &[])
@@ -836,10 +969,15 @@ where
     inner.entropy = entropy;
     inner.events.reset(events);
     inner.relay = config.relay.into();
+    inner.load_relay_key = true;
     drop(inner);
     let shared = Shared { slot, datagrams };
     Ok((
-        Node { shared, address },
+        Node {
+            shared,
+            address,
+            pq_key_hash,
+        },
         Runner {
             shared,
             link,
@@ -847,6 +985,10 @@ where
             link_state: LinkState::Closed,
             buffers,
             link_pending: (0, 0),
+            pq_key,
+            peer_keys: PeerKeys::new(keys.peers),
+            relay_store: keys.relay,
+            kem: None,
         },
         Events { shared },
     ))
@@ -876,6 +1018,7 @@ fn local_addresses<I: Interfaces>(interfaces: &I, port: u16) -> Locals {
 pub struct Node<'d, M: RawMutex, T: Tables, D: Datagrams> {
     shared: Shared<'d, M, T, D>,
     address: Address,
+    pq_key_hash: [u8; 32],
 }
 
 impl<M: RawMutex, T: Tables, D: Datagrams> Clone for Node<'_, M, T, D> {
@@ -890,6 +1033,14 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
     /// This node's address, which peers send to.
     pub fn address(&self) -> Address {
         self.address
+    }
+
+    /// The `pq_key_hash` of this node's static ML-KEM key (`PROTOCOL.md
+    /// §3`): what peers that authenticate it name in
+    /// [`BoundPq::ExpectedHash`], published as the application chooses.
+    #[must_use]
+    pub const fn pq_key_hash(&self) -> [u8; 32] {
+        self.pq_key_hash
     }
 
     /// Opens the context `name` while the node runs: serves it under the
@@ -921,7 +1072,6 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
             #[cfg(feature = "stream")]
             max_message,
             passive_keepalive,
-            early_data,
         } = options;
         let mut guard = self.shared.inner.lock().await;
         let inner = &mut *guard;
@@ -939,15 +1089,17 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
             }
             largest
         };
-        let (core, policy) = match access {
-            Access::Everyone => (Some(handshake::Access::Policy), None),
-            Access::Admit(policy) => (Some(handshake::Access::Policy), Some(policy)),
-            Access::Bound(peer) => (Some(handshake::Access::Bound(peer)), None),
-            Access::DialOnly => (None, None),
-        };
+        let Served {
+            core,
+            policy,
+            pq,
+            bound,
+        } = access.into();
         let open = Open {
             slot: Some(slot),
             policy,
+            pq,
+            bound,
             #[cfg(feature = "stream")]
             max_message: largest,
         };
@@ -958,10 +1110,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
         }
         // The settings first, so that serving takes them; undone with the
         // context when it does not open.
-        let settings = Settings {
-            passive_keepalive,
-            early_data,
-        };
+        let settings = Settings { passive_keepalive };
         if let Err(error) = inner.endpoint.set_context_settings(name, settings) {
             let _ = inner.contexts.remove(&context);
             return Err(NodeError::Context(error));
@@ -1054,15 +1203,22 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Node<'d, M, T, D> {
     /// [`NodeError::Relay`] with the core's error; the old relay then stays.
     pub async fn set_relay(&self, relay: Option<RelayLocation>) -> Result<(), NodeError> {
         let mut inner = self.shared.inner.lock().await;
-        let address = relay.map(|location| location.address);
+        let pinned = relay.map(|location| (location.address, location.pq));
         inner
             .endpoint
-            .set_relay(address, now())
+            .set_relay(pinned, now())
             .map_err(NodeError::Relay)?;
         if let Some(location) = relay {
             inner
                 .endpoint
                 .set_relay_families(location.primary.is_ipv6(), location.other.is_some());
+        }
+        let before = inner
+            .relay
+            .get()
+            .map(|location| (location.address, location.pq));
+        if before != pinned {
+            inner.load_relay_key = true;
         }
         inner.relay = relay.into();
         drop(inner);
@@ -1269,16 +1425,19 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
     pub async fn set_access(&self, access: Access<'d>, code: u16) -> Result<(), NodeError> {
         let mut guard = self.open().await?;
         let inner = &mut *guard;
-        let (core, policy) = match access {
-            Access::Everyone => (Some(handshake::Access::Policy), None),
-            Access::Admit(policy) => (Some(handshake::Access::Policy), Some(policy)),
-            Access::Bound(peer) => (Some(handshake::Access::Bound(peer)), None),
-            Access::DialOnly => (None, None),
-        };
-        let previous = inner
-            .contexts
-            .get_mut(&self.name)
-            .and_then(|open| core::mem::replace(&mut open.policy, policy));
+        let Served {
+            core,
+            policy,
+            pq,
+            bound,
+        } = access.into();
+        let previous = inner.contexts.get_mut(&self.name).map(|open| {
+            (
+                core::mem::replace(&mut open.policy, policy),
+                core::mem::replace(&mut open.pq, pq),
+                core::mem::replace(&mut open.bound, bound),
+            )
+        });
         let result = inner
             .endpoint
             .set_access(
@@ -1289,10 +1448,13 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
             )
             .map_err(NodeError::Context);
         if result.is_err()
-            && let Some(open) = inner.contexts.get_mut(&self.name)
+            && let (Some(open), Some((policy, pq, bound))) =
+                (inner.contexts.get_mut(&self.name), previous)
         {
             // Refused: the context keeps the access it had.
-            open.policy = previous;
+            open.policy = policy;
+            open.pq = pq;
+            open.bound = bound;
         }
         drop(guard);
         self.shared.wake.signal(());
@@ -1492,6 +1654,39 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams> Context<'d, M, T, D> {
         inner.endpoint.channel_binding(&peer, self.name.as_bytes())
     }
 
+    /// The `pq_key_hash` of the static KEM key `peer` proved it holds in its
+    /// session, when the context authenticates it
+    /// ([`BoundPq::ExpectedHash`] or [`BoundPq::VerifyUpperLayer`]). Under
+    /// `VerifyUpperLayer` the application checks it before it acts on any
+    /// data from the session, then [vouches](Self::vouch) for the session.
+    /// `None` otherwise, or without such a session.
+    pub async fn peer_pq_hash(&self, peer: PeerId) -> Option<[u8; 32]> {
+        let inner = self.shared.inner.lock().await;
+        inner.endpoint.peer_pq_hash(&peer, self.name.as_bytes())
+    }
+
+    /// Vouches for the session with `peer`: the application verified the peer
+    /// behind `binding`, the session's [`Self::channel_binding`], with its
+    /// [`Self::peer_pq_hash`] among what it checked. A session this context
+    /// opened under [`BoundPq::VerifyUpperLayer`] is closed if it is not
+    /// vouched for within 5 seconds of its opening, with
+    /// [`CLOSE_NOT_VOUCHED`](convesso_core::endpoint::CLOSE_NOT_VOUCHED); a
+    /// vouched session keeps its place against newcomers for a minimum stay
+    /// (`PROTOCOL.md §5`). Returns whether the session is vouched for: a
+    /// vouch for another binding than the live session's changes nothing.
+    pub async fn vouch(&self, peer: PeerId, binding: ChannelBinding) -> bool {
+        let mut inner = self.shared.inner.lock().await;
+        let vouched = inner
+            .endpoint
+            .vouch(&peer, self.name.as_bytes(), &binding, now());
+        // What the channel held back for the vouch may leave.
+        #[cfg(feature = "stream")]
+        if vouched {
+            inner.channels.vouched(peer, self.name);
+        }
+        vouched
+    }
+
     /// Sends a reliable message to the peer at `to` (feature `stream`): it
     /// arrives whole, once and in order, or the channel is reset. Waits while
     /// the channel's send buffer is full.
@@ -1620,15 +1815,62 @@ enum LinkState {
 }
 
 /// The driver's task: spawn [`Runner::run`] from a task of the integrator's.
-pub struct Runner<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces> {
+pub struct Runner<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces, S: KeyStore>
+{
     shared: Shared<'d, M, T, D>,
     link: L,
     interfaces: I,
     link_state: LinkState,
     /// What it reads into, in the slot, held for the runner's life.
     buffers: MutexGuard<'d, M, RunnerBuffers>,
-    /// The link's bytes read and not yet given to the deframer.
+    /// The link's bytes read and not yet given to the deframer: left, after
+    /// a packet that changed an upgrade, until the core is polled.
     link_pending: (usize, usize),
+    /// This node's static KEM key.
+    pq_key: PqKey<'d>,
+    /// Peers' static keys, in the integrator's slots.
+    peer_keys: PeerKeys<'d>,
+    /// Where the relay's static key is kept across resets.
+    relay_store: S,
+    /// The KEM operation the core asked for, answered at the top of the
+    /// loop.
+    kem: Option<KemRequest>,
+}
+
+/// Whether the relay link takes an upgrade's next object now
+/// (`Endpoint::set_link_ready`): nothing waits for it. A link not open takes
+/// none of the core's packets, which then go by UDP alone.
+fn link_ready(link_state: LinkState, link_tx: &LinkTx) -> bool {
+    link_state != LinkState::Open || link_tx.ready()
+}
+
+/// A session opened: the static key its peer proved to hold is that peer's
+/// from now on, for the next opening's encapsulation.
+fn learn_key<T: Tables>(
+    endpoint: &Endpoint<T>,
+    peer_keys: &mut PeerKeys<'_>,
+    event: &convesso_core::endpoint::Event<'_>,
+) {
+    use convesso_core::endpoint::Event as Core;
+    let (Core::Connected { peer, context }
+    | Core::Datagram {
+        peer,
+        context,
+        connected: true,
+        ..
+    }
+    | Core::Frame {
+        peer,
+        context,
+        connected: true,
+        ..
+    }) = *event
+    else {
+        return;
+    };
+    if let Some(hash) = endpoint.peer_pq_hash(&peer, context.as_bytes()) {
+        peer_keys.bind(peer, hash);
+    }
 }
 
 /// What woke the runner.
@@ -1643,12 +1885,14 @@ enum Woken {
     Signal,
 }
 
-impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
-    Runner<'d, M, T, D, L, I>
+impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces, S: KeyStore>
+    Runner<'d, M, T, D, L, I, S>
 {
     /// Runs the driver. Never returns.
     pub async fn run(mut self) -> ! {
         loop {
+            self.load_relay_key().await;
+            self.answer_kem().await;
             self.close_asked().await;
             self.flush_link_out().await;
             self.deframe().await;
@@ -1657,6 +1901,11 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
             let deadline = self.drain().await;
             #[cfg(not(feature = "stream"))]
             let deadline = self.drain_core().await;
+            // An operation asked for, or the rest of a link's read left for
+            // after it, comes before anything is waited for.
+            if self.kem.is_some() || self.link_pending.0 < self.link_pending.1 {
+                continue;
+            }
             let woken = self.wait(deadline).await;
             match woken {
                 Woken::Datagram(Ok((len, from))) => self.datagram(len, from).await,
@@ -1666,6 +1915,90 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 Woken::LinkWrote(written) => self.buffers.link_tx.advance(written),
                 Woken::LinkFailed => self.link_gone().await,
             }
+        }
+    }
+
+    /// Loads the relay's static key from its store, when the node started
+    /// or the relay changed: held only when it is the key the relay's
+    /// location names.
+    async fn load_relay_key(&mut self) {
+        let expected = {
+            let mut inner = self.shared.inner.lock().await;
+            if !inner.load_relay_key {
+                return;
+            }
+            inner.load_relay_key = false;
+            match inner.relay.get().map(|location| location.pq) {
+                Some(BoundPq::ExpectedHash(hash)) => Some(hash),
+                _ => None,
+            }
+        };
+        self.buffers
+            .relay_key
+            .load(&mut self.relay_store, expected)
+            .await;
+    }
+
+    /// Answers the KEM operation the core asked for (`PROTOCOL.md §3`), at
+    /// the top of the loop, outside every call of the core: its stack is a
+    /// sibling of theirs. The object goes into the frame the core seals it
+    /// in, once the link has taken the one before; the request's seeds and
+    /// coins are zeroed once answered, and the answer's secrets when it is
+    /// dropped. A static key the relay gave is stored when it is new.
+    async fn answer_kem(&mut self) {
+        let Some(request) = self.kem.as_mut() else {
+            return;
+        };
+        let mut guard = self.shared.inner.lock().await;
+        let inner = &mut *guard;
+        inner.stats.kem_operations += 1;
+        let RunnerBuffers {
+            link_tx, relay_key, ..
+        } = &mut *self.buffers;
+        let expected = match inner.relay.get().map(|location| location.pq) {
+            Some(BoundPq::ExpectedHash(hash)) => Some(hash),
+            _ => None,
+        };
+        let input = inner.endpoint.kem_input(request.handle);
+        let new_relay_key = input
+            .and_then(|input| <&[u8; EK_LEN]>::try_from(input).ok())
+            .is_some_and(|ek| relay_key.receive(ek, expected));
+        let result = crate::kem::answer(
+            &request.op,
+            input,
+            &self.pq_key,
+            relay_key,
+            &mut self.peer_keys,
+            &mut inner.out,
+        );
+        crate::kem::erase(&mut request.op);
+        let handle = request.handle;
+        self.kem = None;
+        inner
+            .endpoint
+            .set_link_ready(link_ready(self.link_state, link_tx));
+        let output = inner.endpoint.kem_done(
+            handle,
+            &result,
+            now(),
+            &mut Policies::<M, T>(&mut inner.contexts),
+            &mut inner.entropy,
+            &mut inner.out,
+        );
+        drop(result);
+        Self::execute(
+            self.shared,
+            &mut self.link,
+            &mut self.link_state,
+            link_tx,
+            &mut self.peer_keys,
+            inner,
+            output,
+        )
+        .await;
+        drop(guard);
+        if new_relay_key {
+            relay_key.store(&mut self.relay_store).await;
         }
     }
 
@@ -1744,6 +2077,9 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
             .is_some_and(|relay| relay.primary == from || relay.other == Some(from));
         let RunnerBuffers { rx, link_tx, .. } = &mut *self.buffers;
         let packet = rx.get_mut(..len).unwrap_or_default();
+        inner
+            .endpoint
+            .set_link_ready(link_ready(self.link_state, link_tx));
         let output = if is_relay {
             with_policies!(inner, handle_relay_packet(packet, Link::Udp, now()))
         } else {
@@ -1762,6 +2098,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
             &mut self.link,
             &mut self.link_state,
             link_tx,
+            &mut self.peer_keys,
             inner,
             output,
         )
@@ -1774,9 +2111,13 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         link: &mut L,
         link_state: &mut LinkState,
         link_tx: &mut LinkTx,
+        peer_keys: &mut PeerKeys<'_>,
         inner: &mut Inner<'d, M, T>,
         output: Output<'_>,
     ) {
+        if let Output::Event(event) = &output {
+            learn_key(&inner.endpoint, peer_keys, event);
+        }
         match output {
             Output::Transmit { to, len } => {
                 let plan = plan(inner.relay.as_ref(), inner.last_from.get(), to);
@@ -1792,9 +2133,10 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 ..
             }) => {
                 if connected {
+                    let awaits = inner.endpoint.awaits_vouch(&peer, context.as_bytes());
                     inner
                         .channels
-                        .session_opened(peer, context, &mut inner.entropy);
+                        .session_opened(peer, context, awaits, &mut inner.entropy);
                 }
                 inner
                     .channels
@@ -1880,6 +2222,9 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
     async fn drain(&mut self) -> Option<Instant> {
         loop {
             let core = self.drain_core().await;
+            if self.kem.is_some() {
+                return core;
+            }
             let (stream, worked) = self.drain_stream().await;
             if !worked {
                 return [core, stream].into_iter().flatten().min();
@@ -1996,6 +2341,9 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         loop {
             let mut guard = self.shared.inner.lock().await;
             let inner = &mut *guard;
+            inner
+                .endpoint
+                .set_link_ready(link_ready(self.link_state, &self.buffers.link_tx));
             let poll = with_policies!(inner, poll(now()));
             match poll {
                 Poll::Transmit { to, len } => {
@@ -2012,6 +2360,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                     .await;
                 }
                 Poll::Event(event) => {
+                    learn_key(&inner.endpoint, &mut self.peer_keys, &event);
                     #[cfg(feature = "stream")]
                     inner.tell_channels_of_sessions(&event);
                     if let Some((context, event)) = from_core(event) {
@@ -2019,6 +2368,12 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                         inner.tell_channels(context, &event);
                         inner.deliver(&self.shared.events_ready, context, event);
                     }
+                }
+                // Answered at the top of the loop, before anything else
+                // reaches the core.
+                Poll::Kem(request) => {
+                    self.kem = Some(request);
+                    return Some(now());
                 }
                 Poll::OpenRelayLink => self.link_state = LinkState::Connecting,
                 Poll::CloseRelayLink => {
@@ -2077,6 +2432,7 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                 link_rx,
                 deframer,
                 link_tx,
+                ..
             } = &mut *self.buffers;
             let (used, result) = deframer.feed(link_rx.get(start..end).unwrap_or_default());
             self.link_pending.0 = start + used;
@@ -2102,6 +2458,9 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                     let mut guard = self.shared.slot.inner.lock().await;
                     let inner = &mut *guard;
                     let packet = rx.get_mut(..len).unwrap_or_default();
+                    inner
+                        .endpoint
+                        .set_link_ready(link_ready(self.link_state, link_tx));
                     let output =
                         with_policies!(inner, handle_relay_packet(packet, Link::Tcp, now()));
                     Self::execute(
@@ -2109,10 +2468,18 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
                         &mut self.link,
                         &mut self.link_state,
                         link_tx,
+                        &mut self.peer_keys,
                         inner,
                         output,
                     )
                     .await;
+                    // A packet that changed an upgrade may have an object
+                    // waiting in its one slot for an operation: the core is
+                    // polled, and its operation answered, before the next
+                    // packet of the read, which may be the next object.
+                    if inner.endpoint.upgrades_changed() {
+                        break;
+                    }
                 }
             }
         }
@@ -2157,3 +2524,6 @@ impl<'d, M: RawMutex, T: Tables, D: Datagrams, L: Streams, I: Interfaces>
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

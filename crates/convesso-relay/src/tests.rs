@@ -30,3 +30,5 @@ mod paths;
 mod recovery;
 mod relay;
 mod simulation;
+mod tofu;
+mod upgrade;

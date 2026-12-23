@@ -1,5 +1,5 @@
 //! The cookie, mac2, cookie-reply and state scenarios of protection under
-//! load (`PROTOCOL.md §4`), against `vectors/dos-v1.json`, which an
+//! load (`PROTOCOL.md §4`), against `vectors/dos-v2.json`, which an
 //! implementation independent of the RustCrypto crates computed.
 
 #![allow(
@@ -19,7 +19,7 @@ use super::*;
 use crate::storage::FixedTable;
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../../vectors/dos-v1.json")).unwrap()
+    serde_json::from_str(include_str!("../../vectors/dos-v2.json")).unwrap()
 }
 
 fn hex(value: &Value) -> Vec<u8> {
@@ -174,7 +174,7 @@ fn only_66_byte_cookie_replies_parse() {
         let mut bytes = packet.to_vec();
         bytes.resize(len, 0);
         if len >= 2 {
-            bytes[..2].copy_from_slice(&[0x01, 0x03]);
+            bytes[..2].copy_from_slice(&[0x02, 0x03]);
         }
         assert!(parse_cookie_reply(&bytes).is_err(), "length {len}");
     }
@@ -185,7 +185,7 @@ fn only_66_byte_cookie_replies_parse() {
         Err(MessageError::WrongType)
     );
     let mut wrong_version = packet;
-    wrong_version[0] = 0x02;
+    wrong_version[0] = 0x01;
     assert_eq!(
         parse_cookie_reply(&wrong_version),
         Err(MessageError::WrongVersion)
@@ -338,4 +338,101 @@ fn other_lengths_name_no_address() {
     }
     let seven = Source::Direct(&[1; 7]).key().unwrap();
     assert_eq!(seven.as_ip(), None);
+}
+
+// --- the rate of upgrades -------------------------------------------------------
+
+/// The peer id of the X25519 key of scalar `i`.
+fn peer(i: u32) -> PeerId {
+    // Away from the bits X25519 clamps.
+    let mut scalar = [9u8; 32];
+    scalar[4..8].copy_from_slice(&i.to_le_bytes());
+    let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(scalar));
+    PeerId::from_static(public.to_bytes()).unwrap()
+}
+
+type McuRates = KemRates<<crate::storage::Mcu as crate::storage::Config>::KemRates<PeerId, Bucket>>;
+
+/// A bucket below one token a second: one every 5 seconds, and when.
+#[test]
+fn a_bucket_refills_below_one_a_second() {
+    let mut bucket = Bucket::full(1, t(0));
+    assert!(bucket.take_milli(200, 1, t(0)));
+    assert!(!bucket.take_milli(200, 1, t(4_999)));
+    assert_eq!(bucket.ready_at(200, 1, t(4_999)), t(5_000));
+    assert!(bucket.take_milli(200, 1, t(5_000)));
+    assert_eq!(
+        bucket.ready_at(0, 1, t(5_000)),
+        Instant::from_millis(u64::MAX)
+    );
+}
+
+/// Scenario: a flood of upgrade messages costs a bounded KEM time. Operations
+/// asked as fast as they come, one a millisecond for a minute, from peers
+/// that rotate through more than the table holds: at most the burst and a
+/// second's rate in the first second, 32 + 10, and 32 + 600 in the minute,
+/// on `Mcu`.
+#[test]
+fn a_flood_of_operations_is_bounded_on_mcu() {
+    let peers: Vec<PeerId> = (0..40).map(peer).collect();
+    let mut rates = McuRates::EMPTY;
+    let mut granted = Vec::new();
+    for ms in 0..60_000u64 {
+        let who = peers[usize::try_from(ms % 40).unwrap()];
+        if rates.take::<crate::storage::Mcu>(who, t(ms)).is_ok() {
+            granted.push(ms);
+        }
+    }
+    let first_second = granted.iter().filter(|&&ms| ms < 1_000).count();
+    assert!(
+        first_second <= 32 + 10,
+        "{first_second} in the first second"
+    );
+    assert!(granted.len() <= 32 + 600, "{} in the minute", granted.len());
+}
+
+/// Scenario: one peer's operations: 8 at once, then one every 2 seconds,
+/// whatever the other peers do; the refusal says when a token comes.
+#[test]
+fn a_peer_draws_on_its_own_bucket() {
+    let mut rates = McuRates::EMPTY;
+    let (a, b) = (peer(1), peer(2));
+    for _ in 0..8 {
+        assert!(rates.take::<crate::storage::Mcu>(a, t(0)).is_ok());
+    }
+    assert_eq!(rates.take::<crate::storage::Mcu>(a, t(0)), Err(t(2_000)));
+    assert!(rates.take::<crate::storage::Mcu>(b, t(0)).is_ok());
+    assert!(rates.take::<crate::storage::Mcu>(a, t(2_000)).is_ok());
+    // An operation the driver did not run gives its token back.
+    rates.refund::<crate::storage::Mcu>(a);
+    assert!(rates.take::<crate::storage::Mcu>(a, t(2_000)).is_ok());
+}
+
+crate::profile! {
+    /// `Mcu`, its overall bucket out of the way.
+    Rotating: Mcu { kem_rate_per_second: 1000, kem_burst: 1000 }
+}
+
+/// Scenario: peers that rotate through a full table gain nothing: the one
+/// forgotten is the one with the most tokens, and the new one starts with
+/// as many. Once the buckets refilled, a new peer starts full.
+#[test]
+fn peers_rotating_through_the_table_gain_nothing() {
+    let mut rates: KemRates<<Rotating as crate::storage::Config>::KemRates<PeerId, Bucket>> =
+        KemRates::EMPTY;
+    for i in 0..8 {
+        let mut taken = 0;
+        while rates.take::<Rotating>(peer(i), t(0)).is_ok() {
+            taken += 1;
+        }
+        assert_eq!(taken, 8);
+    }
+    for i in 100..120 {
+        assert!(rates.take::<Rotating>(peer(i), t(0)).is_err(), "{i}");
+    }
+    let mut taken = 0;
+    while rates.take::<Rotating>(peer(200), t(40_000)).is_ok() {
+        taken += 1;
+    }
+    assert_eq!(taken, 8);
 }

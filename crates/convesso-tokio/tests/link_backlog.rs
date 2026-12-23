@@ -23,8 +23,8 @@ use convesso_core::identity::Identity;
 use convesso_relay::{Config as RelayConfig, Open, Relay};
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Access, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events,
-    LINK_CONTROL_RESERVE, LINK_QUEUE, Node, NodeEvent, RelayLocation,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Events,
+    LINK_CONTROL_RESERVE, LINK_QUEUE, Node, NodeEvent, PqKey, RelayLocation,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -33,6 +33,10 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 /// A relay on the loopback: its location, and its port.
@@ -46,17 +50,26 @@ async fn relay() -> (RelayLocation, u16) {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         Open,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     let location = RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     };
@@ -130,6 +143,7 @@ async fn proxy(relay_port: u16) -> Proxy {
 async fn node(seed: u8, relay: Option<RelayLocation>) -> (Node, Events, Context, ContextEvents) {
     let (node, events) = convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay,
@@ -142,9 +156,13 @@ async fn node(seed: u8, relay: Option<RelayLocation>) -> (Node, Events, Context,
         .context(
             b"app",
             ContextOptions {
-                access: Access::Everyone,
+                access: Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                },
                 events: 8192,
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await

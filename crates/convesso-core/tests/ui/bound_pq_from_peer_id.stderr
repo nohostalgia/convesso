@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `BoundPq: From<PeerId>` is not satisfied
+ --> tests/ui/bound_pq_from_peer_id.rs:6:10
+  |
+6 |     peer.into()
+  |          ^^^^ the trait `From<PeerId>` is not implemented for `BoundPq`
+  |
+  = note: required for `PeerId` to implement `Into<BoundPq>`

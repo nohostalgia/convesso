@@ -11,7 +11,8 @@ use convesso_core::identity::Identity;
 use convesso_stream::SendError;
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery, Node, NodeError,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery, Node,
+    NodeError,
 };
 use tokio::time::timeout;
 
@@ -28,6 +29,7 @@ convesso_stream::config! {
 async fn node(seed: u8) -> (Node, Context, ContextEvents) {
     let (node, _events) = convesso_tokio::start_with_stream::<Wide, _>(
         Identity::from_ed25519_seed(&[seed; 32]).unwrap(),
+        convesso_tokio::PqKey::from_seed(&[seed; 64]).unwrap(),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Config::default()
@@ -37,7 +39,12 @@ async fn node(seed: u8) -> (Node, Context, ContextEvents) {
     .await
     .unwrap();
     let (app, app_events) = node
-        .context(b"app", ContextOptions::default())
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
         .await
         .unwrap();
     (node, app, app_events)
@@ -89,7 +96,9 @@ async fn the_tokio_driver_uses_the_configuration_the_application_chooses() {
                     messages: 262_271,
                     datagrams: 64_000,
                 },
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await;

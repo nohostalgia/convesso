@@ -17,7 +17,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-convesso-core = { path = "../crates/convesso-core", features = ["testing"] }
+convesso-core = { path = "../crates/convesso-core", features = ["testing", "toy-kem"] }
 convesso-relay = { path = "../crates/convesso-relay" }
 convesso-stream = { path = "../crates/convesso-stream" }
 
@@ -85,6 +85,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pq_object"
+path = "fuzz_targets/pq_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pq_state"
+path = "fuzz_targets/pq_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "transport_signal"
 path = "fuzz_targets/transport_signal.rs"
 test = false
@@ -94,13 +108,6 @@ bench = false
 [[bin]]
 name = "endpoint"
 path = "fuzz_targets/endpoint.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "handshake_payload"
-path = "fuzz_targets/handshake_payload.rs"
 test = false
 doc = false
 bench = false

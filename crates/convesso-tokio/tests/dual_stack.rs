@@ -13,20 +13,31 @@ use std::time::Duration;
 
 use convesso_core::identity::Identity;
 use convesso_core::paths::PathKind;
-use convesso_tokio::{Config, Context, ContextEvent, ContextEvents, ContextOptions, Node};
+use convesso_tokio::{
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Node, PqKey,
+};
 use tokio::time::timeout;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
 }
 
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
+}
+
 /// A node on the default socket, `[::]`, both families; and its context.
 async fn node(seed: u8) -> (Node, Context, ContextEvents) {
-    let (node, _events) = convesso_tokio::start(identity(seed), Config::default())
+    let (node, _events) = convesso_tokio::start(identity(seed), pq_key(seed), Config::default())
         .await
         .unwrap();
     let (app, app_events) = node
-        .context(b"app", ContextOptions::default())
+        .context(
+            b"app",
+            ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            }),
+        )
         .await
         .unwrap();
     (node, app, app_events)
@@ -90,6 +101,7 @@ async fn one_socket_carries_both_families() {
 async fn an_ipv4_bind_is_not_dual_stack() {
     let (node, _events) = convesso_tokio::start(
         identity(4),
+        pq_key(4),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Config::default()

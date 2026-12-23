@@ -9,15 +9,86 @@
 //! A link is told apart by its first byte (`PROTOCOL.md §6`): a preamble's is
 //! served plain, a TLS handshake's inside TLS when the relay has a certificate
 //! (feature `tls`), and anything else is closed without a word.
+//!
+//! The upgrade's KEM operations are answered on the relay's task as it asks
+//! for them, about a tenth of a millisecond each, so that the next object of
+//! a client's burst finds the upgrade's slot free; with the relay's static
+//! key and a cache of its clients' keys with a fixed bound ([`RelayKeys`]). The clients' stable keys are
+//! written to a file, if one is given, and given back to the relay at start
+//! (`PROTOCOL.md §6`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant as Clock};
 
 use convesso_core::handshake::Entropy;
+use convesso_core::identity::PeerId;
 use convesso_core::relay::framing::PREAMBLE;
 use convesso_core::time::Instant;
 use convesso_relay::{Action, LinkId, Policy, Relay};
+
+use crate::kem::{PeerKeys, PqKey};
+use crate::relay_store::{self, Store};
+
+/// The relay's keys, and where what it keeps of its clients' keys goes.
+pub struct RelayKeys {
+    /// The relay's static ML-KEM key: the one whose `pq_key_hash` the relay
+    /// was built with ([`Relay::new`]), and which its clients' locations name.
+    pub pq: PqKey,
+    /// How many clients' static keys are kept for the encapsulations to
+    /// them, about 1.2 KB each, the least recently used dropped first: a
+    /// client whose key was dropped is asked for it again, a round trip
+    /// more.
+    pub client_keys: usize,
+    /// Where the clients' stable TOFU entries are written, and read back at
+    /// start: without it, a restart forgets them (`PROTOCOL.md §6`).
+    pub tofu_file: Option<PathBuf>,
+    /// Where notices for the operator's log go.
+    pub notices: Option<mpsc::UnboundedSender<Notice>>,
+}
+
+impl RelayKeys {
+    /// The relay's key `pq`, with [`CLIENT_KEYS`] clients' keys kept, no
+    /// TOFU file and no notices.
+    pub fn new(pq: PqKey) -> Self {
+        Self {
+            pq,
+            client_keys: CLIENT_KEYS,
+            tofu_file: None,
+            notices: None,
+        }
+    }
+}
+
+/// How many clients' static keys a relay keeps by default.
+pub const CLIENT_KEYS: usize = 4096;
+
+/// What the operator's log is told.
+#[derive(Debug)]
+pub enum Notice {
+    /// A relay session of `peer` presented another static key than the one
+    /// kept, `kept`, and was closed.
+    Conflict {
+        /// The client.
+        peer: PeerId,
+        /// The `pq_key_hash` kept for it.
+        kept: [u8; 32],
+    },
+    /// Writing a stable TOFU entry failed: it may be lost at the next
+    /// restart.
+    TofuWrite(std::io::Error),
+}
+
+/// The frame a KEM operation writes its object into.
+const KEM_FRAME: usize = 2048;
+
+/// Unix seconds now.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -71,14 +142,17 @@ type Acceptor = crate::tls::TlsAcceptor;
 #[derive(Clone)]
 enum Acceptor {}
 
-/// Serves `relay` on `udp` and `listener` until an I/O error ends it, plain
-/// links only: a connection that starts a TLS handshake is closed.
+/// Serves `relay`, whose keys are `keys`, on `udp` and `listener` until an
+/// I/O error ends it, plain links only: a connection that starts a TLS
+/// handshake is closed.
 ///
 /// # Errors
 ///
-/// The UDP socket or the listener failing.
+/// The UDP socket or the listener failing; the TOFU file not reading, or
+/// not writable, before anything is served.
 pub async fn serve<P, E>(
     relay: Relay<P, E>,
+    keys: RelayKeys,
     udp: UdpSocket,
     listener: TcpListener,
 ) -> std::io::Result<()>
@@ -86,7 +160,7 @@ where
     P: Policy + Send + 'static,
     E: Entropy + Send + 'static,
 {
-    run(relay, udp, listener, None).await
+    run(relay, keys, udp, listener, None).await
 }
 
 /// As [`serve`], and with `tls` serves TLS-wrapped links too, on the same
@@ -98,6 +172,7 @@ where
 #[cfg(feature = "tls")]
 pub async fn serve_with<P, E>(
     relay: Relay<P, E>,
+    keys: RelayKeys,
     udp: UdpSocket,
     listener: TcpListener,
     tls: Option<crate::tls::TlsAcceptor>,
@@ -106,7 +181,7 @@ where
     P: Policy + Send + 'static,
     E: Entropy + Send + 'static,
 {
-    run(relay, udp, listener, tls).await
+    run(relay, keys, udp, listener, tls).await
 }
 
 /// Where the relay's task takes its TCP connections from: the listener, or,
@@ -127,6 +202,7 @@ impl Listen for TcpListener {
 
 async fn run<P, E, L>(
     mut relay: Relay<P, E>,
+    keys: RelayKeys,
     udp: UdpSocket,
     listener: L,
     tls: Option<Acceptor>,
@@ -140,11 +216,44 @@ where
     let now = |clock: &Clock| {
         Instant::from_millis(u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX))
     };
+    let RelayKeys {
+        pq,
+        client_keys,
+        tofu_file,
+        notices,
+    } = keys;
+    let mut cache = PeerKeys::new(client_keys);
+    // The stable entries, given back before anything is served, and the
+    // file written again with them alone.
+    let store = match tofu_file {
+        Some(path) => {
+            let entries = relay_store::load(&path)?;
+            let unix = unix_seconds();
+            for (peer, hash, written) in &entries {
+                let age = Duration::from_secs(unix.saturating_sub(*written));
+                relay.restore_key(*peer, *hash, age, now(&clock));
+            }
+            let failed = notices.clone();
+            Some(Store::open(path, &entries, move |error| {
+                if let Some(notices) = &failed {
+                    let _ = notices.send(Notice::TofuWrite(error));
+                }
+            })?)
+        }
+        None => None,
+    };
     let (news_tx, mut news) = mpsc::channel(NEWS_CAPACITY);
     let mut links: HashMap<LinkId, LinkTasks> = HashMap::new();
     let mut next_link: LinkId = 1;
     let mut buffer = vec![0u8; 2048];
-    let mut deadline: Option<Instant> = None;
+    // Where a KEM operation writes its object.
+    let mut frame = vec![0u8; KEM_FRAME];
+    // A link's read the relay left the rest of, for a KEM operation to be
+    // answered first: given again once it is.
+    let mut rest: Option<(LinkId, Vec<u8>, usize)> = None;
+    // Polled at once: what restoring the stable entries asked for is done
+    // before the first packet.
+    let mut deadline: Option<Instant> = Some(Instant::from_millis(0));
     // Set after a failed accept: the listener rests until then.
     let mut resting: Option<Clock> = None;
     ignore_icmp_errors(&udp);
@@ -185,7 +294,12 @@ where
                 }
             }, if resting.is_some() => resting = None,
             Some(item) = news.recv() => match item {
-                LinkNews::Read(id, bytes) => relay.link_bytes(id, &bytes, now(&clock)),
+                LinkNews::Read(id, bytes) => {
+                    let taken = relay.link_bytes(id, &bytes, now(&clock));
+                    if taken < bytes.len() {
+                        rest = Some((id, bytes, taken));
+                    }
+                }
                 LinkNews::Closed(id) => {
                     relay.link_closed(id);
                     if let Some(tasks) = links.remove(&id) {
@@ -201,29 +315,65 @@ where
             },
             () = async { if let Some(sleep) = sleep { sleep.await } else { std::future::pending().await } } => {}
         }
-        deadline = relay.poll(now(&clock));
-        while let Some(action) = relay.next_action() {
-            match action {
-                Action::Udp { to, packet } => {
-                    let to = match to.ip() {
-                        std::net::IpAddr::V4(v4) if v6 => {
-                            SocketAddr::new(v4.to_ipv6_mapped().into(), to.port())
+        // Again after a KEM answer, whose upgrade may wake earlier, and
+        // after the rest of a link's read is given.
+        let mut answered = true;
+        while answered {
+            answered = false;
+            deadline = relay.poll(now(&clock));
+            while let Some(action) = relay.next_action() {
+                match action {
+                    Action::Udp { to, packet } => {
+                        let to = match to.ip() {
+                            std::net::IpAddr::V4(v4) if v6 => {
+                                SocketAddr::new(v4.to_ipv6_mapped().into(), to.port())
+                            }
+                            _ => to,
+                        };
+                        let _ = udp.send_to(&packet, to).await;
+                    }
+                    Action::Link { id, bytes } => {
+                        if let Some(tasks) = links.get_mut(&id) {
+                            tasks.backlog += bytes.len();
+                            let _ = tasks.writer.send(bytes);
                         }
-                        _ => to,
-                    };
-                    let _ = udp.send_to(&packet, to).await;
-                }
-                Action::Link { id, bytes } => {
-                    if let Some(tasks) = links.get_mut(&id) {
-                        tasks.backlog += bytes.len();
-                        let _ = tasks.writer.send(bytes);
+                    }
+                    Action::Close { id } => {
+                        if let Some(tasks) = links.remove(&id) {
+                            tasks.reader.abort();
+                        }
+                    }
+                    Action::Kem(request) => {
+                        let input = relay.kem_input(request.handle);
+                        let result =
+                            crate::kem::answer(&request, input, &pq, &mut cache, &mut frame);
+                        let object = crate::kem::object(&result, &frame);
+                        relay.kem_done(request.handle, &result, object, now(&clock));
+                        answered = true;
+                    }
+                    Action::Remember { peer, hash } => {
+                        if let Some(store) = &store {
+                            store.remember(peer, hash, unix_seconds());
+                        }
+                    }
+                    Action::Forget { peer } => {
+                        if let Some(store) = &store {
+                            store.forget(peer);
+                        }
+                    }
+                    Action::Conflict { peer, kept } => {
+                        if let Some(notices) = &notices {
+                            let _ = notices.send(Notice::Conflict { peer, kept });
+                        }
                     }
                 }
-                Action::Close { id } => {
-                    if let Some(tasks) = links.remove(&id) {
-                        tasks.reader.abort();
-                    }
+            }
+            if let Some((id, bytes, at)) = rest.take() {
+                let taken = relay.link_bytes(id, bytes.get(at..).unwrap_or_default(), now(&clock));
+                if taken > 0 && at + taken < bytes.len() {
+                    rest = Some((id, bytes, at + taken));
                 }
+                answered = true;
             }
         }
     }
@@ -412,15 +562,18 @@ mod tests {
                 break (udp, listener, port);
             }
         };
+        let relay_pq = PqKey::from_seed(&[0xee; 64]).expect("a key");
+        let relay_pq_hash = relay_pq.pq_key_hash();
         let relay = Relay::new(
             relay_identity,
+            relay_pq_hash,
             convesso_relay::Open,
             crate::entropy::OsEntropy,
             convesso_relay::Config::default(),
             Instant::from_millis(0),
         )
         .expect("a relay");
-        tokio::spawn(run(relay, udp, listener, None));
+        tokio::spawn(run(relay, RelayKeys::new(relay_pq), udp, listener, None));
         let at = SocketAddr::from(([127, 0, 0, 1], port));
         let key = Mac1Key::for_address(relay_address.as_bytes());
         for _ in 0..20 {
@@ -436,18 +589,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let location = RelayLocation {
             address: relay_address,
+            pq: crate::BoundPq::ExpectedHash(relay_pq_hash),
             host: format!("127.0.0.1:{port}"),
             tls: false,
         };
         let options = || ContextOptions {
-            access: Access::Everyone,
             events: 64,
-            ..ContextOptions::default()
+            ..ContextOptions::new(Access::Everyone {
+                pq: crate::BoundPq::EphemeralUnauthenticated,
+            })
         };
         let mut nodes = Vec::new();
         for seed in [11, 12] {
             let (node, events) = crate::start(
                 identity(seed),
+                PqKey::from_seed(&[seed; 64]).expect("a key"),
                 Config {
                     bind: SocketAddr::from(([127, 0, 0, 1], 0)),
                     relay: Some(location.clone()),
@@ -561,8 +717,11 @@ mod tests {
             until: Clock::now() + Duration::from_secs(1),
             failures: std::sync::atomic::AtomicUsize::new(0),
         };
+        let relay_pq = PqKey::from_seed(&[0xee; 64]).expect("a key");
+        let relay_pq_hash = relay_pq.pq_key_hash();
         let relay = Relay::new(
             relay_identity,
+            relay_pq_hash,
             convesso_relay::Open,
             crate::entropy::OsEntropy,
             convesso_relay::Config::default(),
@@ -581,9 +740,16 @@ mod tests {
                 async move { listener.accept().await }
             }
         }
-        tokio::spawn(run(relay, udp, Shared(shared), None));
+        tokio::spawn(run(
+            relay,
+            RelayKeys::new(relay_pq),
+            udp,
+            Shared(shared),
+            None,
+        ));
         let location = RelayLocation {
             address: relay_address,
+            pq: crate::BoundPq::ExpectedHash(relay_pq_hash),
             host: format!("127.0.0.1:{port}"),
             tls: false,
         };
@@ -592,6 +758,7 @@ mod tests {
             async move {
                 crate::start(
                     identity(seed),
+                    PqKey::from_seed(&[seed; 64]).expect("a key"),
                     Config {
                         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
                         relay: Some(location),
@@ -603,9 +770,10 @@ mod tests {
             }
         };
         let options = || ContextOptions {
-            access: Access::Everyone,
             events: 64,
-            ..ContextOptions::default()
+            ..ContextOptions::new(Access::Everyone {
+                pq: crate::BoundPq::EphemeralUnauthenticated,
+            })
         };
         let (a, _a_events) = start(1).await;
         let (b, _b_events) = start(2).await;

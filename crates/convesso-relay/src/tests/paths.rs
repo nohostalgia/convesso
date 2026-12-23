@@ -31,8 +31,8 @@ fn a_hinted_peer_is_dialled_directly() {
 }
 
 /// Scenario: a hint that does not answer falls back to the relay: the same
-/// first contact goes through it 250 ms after the hint, and the session opens
-/// there.
+/// first contact goes through it 250 ms after the hint, once A's relay
+/// session is open, and the session opens there.
 #[test]
 fn a_hint_that_does_not_answer_falls_back_to_the_relay() {
     let mut world = World::new(Open, Config::default(), 2);
@@ -57,8 +57,10 @@ fn a_hint_that_does_not_answer_falls_back_to_the_relay() {
         connected - start
     );
     // The relay joins the first attempt 250 ms after the hint, not at the
-    // second attempt, a second in.
-    assert!(connected - start >= 250 && connected - start <= 250 + 4 * world.delay);
+    // second attempt, a second in: the relay session's 3 round trips, cold
+    // on both sides (6 hops), then the peer's handshake and upgrade through
+    // the relay (8).
+    assert!(connected - start >= 250 && connected - start <= 250 + 14 * world.delay);
 }
 
 /// Scenario: a peer heard through the relay is answered through the relay,
@@ -201,8 +203,9 @@ fn a_hint_given_mid_dial_is_used() {
     let connected = world
         .when(0, &Ev::Connected(world.clients[1].peer_id()))
         .unwrap();
+    // The handshake's round trip, then the upgrade's.
     assert!(
-        connected - start < 2000 + 4 * world.delay.max(1),
+        connected - start <= 2000 + 4 * world.delay.max(1),
         "{}",
         connected - start
     );

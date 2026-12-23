@@ -61,12 +61,11 @@ impl<C: Config> Queues<C> {
     pub(super) fn replace(
         &mut self,
         key: Key,
-        skip: usize,
         old: impl FnMut(&[u8]) -> bool,
         datagram: &[u8],
     ) -> Result<(), QueueFull> {
         let queue = self.lent.insert_empty(key).map_err(|_| Self::FULL)?;
-        let replaced = queue.replace(skip, old, datagram);
+        let replaced = queue.replace(old, datagram);
         self.give_back_if_empty(&key);
         replaced
     }

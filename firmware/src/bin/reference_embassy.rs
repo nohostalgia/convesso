@@ -12,15 +12,19 @@ use core::cell::Cell;
 use core::hint::black_box;
 use core::task::Context;
 
-use convesso_core::identity::Address;
+use convesso_core::identity::{Address, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::storage::Mcu;
+use convesso_embassy::kem::EK_LEN;
 use convesso_embassy::net::{
     NetDatagrams, NetInterfaces, NetStream, TCP_LEN, UDP_RX_LEN, UDP_RX_PACKETS, UDP_TX_LEN,
     UDP_TX_PACKETS,
 };
+use convesso_embassy::record::RECORD_LEN;
 use convesso_embassy::rng::{RngFailed, SecureRng};
 use convesso_embassy::{
-    Access, ContextEvent, ContextOptions, ContextSlot, EVENTS_LEN, RelayLocation, Slot,
+    Access, ContextEvent, ContextOptions, ContextSlot, EVENTS_LEN, KeyStore, KnownKeys, PeerKey,
+    RelayLocation, Slot,
 };
 use critical_section::Mutex as CsMutex;
 use embassy_executor::{Executor, Spawner};
@@ -120,6 +124,28 @@ impl SecureRng for Generator {
     }
 }
 
+/// Where the relay's static key is kept, as far as the optimiser can tell:
+/// read from flash, and written nowhere.
+struct Flash;
+
+/// The relay's key, as flash would hold it.
+static KEPT: [u8; EK_LEN] = [0x5a; EK_LEN];
+
+impl KeyStore for Flash {
+    async fn load(&mut self, ek: &mut [u8; EK_LEN]) -> bool {
+        ek.copy_from_slice(black_box(&KEPT));
+        black_box(true)
+    }
+
+    async fn store(&mut self, ek: &[u8; EK_LEN]) {
+        black_box(ek);
+    }
+}
+
+/// The provisioning record, in flash: the identity, the ML-KEM seed and its
+/// encapsulation key, which the driver reads where it lies.
+static RECORD: [u8; RECORD_LEN] = [0x5a; RECORD_LEN];
+
 // --- the driver ---------------------------------------------------------------------------
 
 type Datagrams = NetDatagrams<'static>;
@@ -130,6 +156,7 @@ type Runner = convesso_embassy::Runner<
     Datagrams,
     NetStream<'static>,
     NetInterfaces<'static>,
+    Flash,
 >;
 
 // Built at compile time, in .bss: taken once, never copied through the stack.
@@ -148,6 +175,8 @@ static GENERATOR: StaticCell<Generator> = StaticCell::new();
 static EVENTS: ConstStaticCell<[u8; EVENTS_LEN]> = ConstStaticCell::new([0; EVENTS_LEN]);
 static APP: ConstStaticCell<ContextSlot<'static, NoopRawMutex>> =
     ConstStaticCell::new(ContextSlot::new());
+// Slots for two peers' static keys.
+static PEERS: ConstStaticCell<[PeerKey; 2]> = ConstStaticCell::new([PeerKey::EMPTY; 2]);
 // The node's slot: built at compile time, written once from its constant.
 static SHARED: StaticCell<Slot<'static, NoopRawMutex, Mcu>> = StaticCell::new();
 
@@ -163,8 +192,8 @@ async fn driver(runner: Runner) -> ! {
 
 #[embassy_executor::task]
 async fn application(spawner: Spawner) {
-    let record = black_box([0u8; 64]);
-    let Ok(identity) = convesso_embassy::record::identity(&record) else {
+    let record: &'static [u8; RECORD_LEN] = black_box(&RECORD);
+    let Ok(identity) = convesso_embassy::record::identity(record) else {
         return;
     };
     let (stack, net_runner) =
@@ -184,9 +213,11 @@ async fn application(spawner: Spawner) {
     };
     let started = convesso_embassy::start(
         identity,
+        convesso_embassy::record::pq_key(record),
         convesso_embassy::Config {
             relay: Some(RelayLocation {
                 address: relay,
+                pq: BoundPq::ExpectedHash(black_box([2u8; 32])),
                 primary: black_box(core::net::SocketAddr::from(([192, 0, 2, 1], 7400))),
                 other: None,
             }),
@@ -195,6 +226,10 @@ async fn application(spawner: Spawner) {
         datagrams,
         NetStream::new(tcp),
         NetInterfaces::new(stack),
+        KnownKeys {
+            peers: PEERS.take(),
+            relay: Flash,
+        },
         GENERATOR.init(Generator),
         // The node's own events carry no data.
         &mut [],
@@ -210,7 +245,11 @@ async fn application(spawner: Spawner) {
         .context(
             b"app",
             ContextOptions {
-                access: Access::Everyone,
+                // Each peer's key checked by the application against the
+                // hashes it knows, before it is vouched for.
+                access: Access::Everyone {
+                    pq: BoundPq::VerifyUpperLayer,
+                },
                 events: EVENTS.take(),
                 slot: APP.take(),
                 #[cfg(feature = "stream")]
@@ -218,7 +257,6 @@ async fn application(spawner: Spawner) {
                 #[cfg(feature = "stream")]
                 max_message: None,
                 passive_keepalive: false,
-                early_data: false,
             },
         )
         .await;
@@ -229,7 +267,21 @@ async fn application(spawner: Spawner) {
     let _ = app.send(&relay, &black_box([0u8; 16])).await;
     let mut buf = [0u8; 1452];
     if let Some(ContextEvent::Datagram { peer, data, .. }) = events.next(&mut buf).await {
+        vouch(&app, peer).await;
         let _ = app.send_to_peer(peer, data).await;
+    }
+}
+
+/// Vouches for `peer`'s session when the key it proved is the one the
+/// application knows for it.
+async fn vouch(
+    app: &convesso_embassy::Context<'static, NoopRawMutex, Mcu, Datagrams>,
+    peer: PeerId,
+) {
+    if app.peer_pq_hash(peer).await == Some(black_box([3u8; 32]))
+        && let Some(binding) = app.channel_binding(peer).await
+    {
+        app.vouch(peer, binding).await;
     }
 }
 

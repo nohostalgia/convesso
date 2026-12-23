@@ -24,7 +24,13 @@ few kilobytes needs both. For each reference firmware and each embedded target:
   runs, and the driver's `start` when it is not inlined;
 - an indirect call counts as the deepest of the targets its class declares in
   stack-budget.toml. An indirect call in convesso's own code that no class
-  covers fails, as does a class that matches nothing, and a cycle of calls.
+  covers fails, as does a class that matches nothing, and a cycle of calls;
+- the C library (mlkem-native) has no frames in that section: GCC writes its
+  call graph beside its object instead (`-fcallgraph-info=su`, a `.ci` file),
+  with each function's frame and calls. A C function counts its frame from
+  there, and its calls are the graph's with the disassembly's. A call the
+  binary cannot resolve fails, as does a call through a pointer, a frame of
+  unbounded size, and a function of the library missing from the graph.
 
 The budget lives in stack-budget.toml at the repository root, in bytes, per
 firmware, target and root; a change that deepens a chain raises it in the same
@@ -57,6 +63,16 @@ TARGET = re.compile(r"<([^<>]+?)(\+0x[0-9a-f]+)?>\s*$")
 # traits for other types, as `<Option<..> as convesso_embassy::..>::f`.
 CONVESSO = re.compile(r"^<?convesso_(core|stream|embassy)::| as convesso_(core|stream|embassy)::")
 TASK = re.compile(r"TaskStorage<.*?__(\w+?)_task::")
+# The C library's functions, by its prefixes (`csrc/convesso_mlkem_config.h`):
+# each must have its frame in the call graph GCC wrote.
+C_LIBRARY = re.compile(r"^(convesso_mlkem_|mlk_)[\w.]*$")
+# A `.ci` file's lines: a function, with its frame unless it is external, and
+# a call.
+CI_NODE = re.compile(r'^node: \{ title: "([^"]+)" label: "([^"]*)"')
+CI_EDGE = re.compile(r'^edge: \{ sourcename: "([^"]+)" targetname: "([^"]+)"')
+CI_FRAME = re.compile(r"\\n(\d+) bytes \(([a-z,]+)\)")
+# The node GCC writes for a call through a pointer.
+CI_INDIRECT = "__indirect_call"
 
 
 def run(command, **kwargs):
@@ -94,6 +110,55 @@ def build(target):
     base = ["cargo", "build", "--release", "--target", target]
     run(base, cwd=FIRMWARE, env=env)
     run([*base, "--features", "stream", "--bin", "reference-stream"], cwd=FIRMWARE, env=env)
+
+
+class CallGraph:
+    """The C functions of `.ci` files: their frames and calls, by symbol."""
+
+    def __init__(self, paths):
+        self.frames = {}
+        self.calls = {}
+        self.errors = []
+        for path in paths:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                node = CI_NODE.match(line)
+                if node:
+                    name = self.symbol(node.group(1))
+                    frame = CI_FRAME.search(node.group(2))
+                    if frame is None:
+                        continue  # external: the binary resolves it
+                    if frame.group(2) == "dynamic":
+                        self.errors.append(f"{name} has a frame of unbounded size ({path.name})")
+                    self.frames[name] = int(frame.group(1))
+                    self.calls.setdefault(name, set())
+                    continue
+                edge = CI_EDGE.match(line)
+                if edge:
+                    caller, callee = map(self.symbol, edge.groups())
+                    self.calls.setdefault(caller, set()).add(callee)
+
+    @staticmethod
+    def symbol(title):
+        """A node's title is `<source>:<symbol>`, or the symbol alone when the
+        function is external; a C symbol has no colon."""
+        return title.rpartition(":")[2]
+
+
+def call_graphs(target):
+    """The `.ci` files of the last build for `target`: for each crate that
+    wrote some, those of its newest build directory, a crate's older ones
+    being left by builds with other flags."""
+    root = BUILD / target / "release" / "build"
+    by_dir = {}
+    for path in root.glob("*/out/**/*.ci"):
+        by_dir.setdefault(path.relative_to(root).parts[0], []).append(path)
+    newest = {}
+    for build_dir, paths in by_dir.items():
+        crate = build_dir.rsplit("-", 1)[0]
+        stamp = max(path.stat().st_mtime for path in paths)
+        if crate not in newest or stamp > newest[crate][0]:
+            newest[crate] = (stamp, sorted(paths))
+    return [path for _, paths in newest.values() for path in paths]
 
 
 class Elf:
@@ -231,12 +296,38 @@ class Classes:
 
 
 class Measure:
-    def __init__(self, elf, graph, classes):
+    def __init__(self, elf, graph, classes, c=None):
         self.elf, self.graph, self.classes = elf, graph, classes
+        self.c = c or CallGraph([])
         self.memo = {}
         self.path = []
-        self.errors = []
+        self.errors = list(self.c.errors)
         self.uncovered = {}
+
+    def frame(self, function):
+        name = self.graph.name(function)
+        if name in self.c.frames:
+            return self.c.frames[name]
+        return self.elf.frames.get(function, 0)
+
+    def c_calls(self, function):
+        """The calls the C call graph gives `function`, by address; each one
+        the binary does not resolve is an error. Empty for a Rust function."""
+        name = self.graph.name(function)
+        if name not in self.c.frames:
+            if C_LIBRARY.search(name):
+                self.errors.append(f"{name}: a C function missing from the call graph (.ci)")
+            return set()
+        found = set()
+        for callee in sorted(self.c.calls.get(name, ())):
+            address = self.elf.address.get(callee)
+            if callee == CI_INDIRECT:
+                self.errors.append(f"{name}: a call through a pointer, unresolved in the C call graph")
+            elif address is None:
+                self.errors.append(f"{name}: an unresolved call to {callee}")
+            elif address != function:
+                found.add(address)
+        return found
 
     def deepest(self, function):
         """(depth, chain) below `function`, its frame included."""
@@ -247,7 +338,7 @@ class Measure:
             self.errors.append("a cycle of calls: " + " -> ".join(map(self.graph.name, cycle)))
             return (0, ())
         self.path.append(function)
-        below = set(self.graph.calls.get(function, ()))
+        below = set(self.graph.calls.get(function, ())) | self.c_calls(function)
         if self.graph.indirect.get(function):
             covered, targets = self.classes.targets(self.graph, function)
             below |= targets
@@ -257,7 +348,7 @@ class Measure:
         for callee in below:
             best = max(best, self.deepest(callee))
         self.path.pop()
-        own = self.elf.frames.get(function, 0)
+        own = self.frame(function)
         result = (own + best[0], (function, *best[1]))
         self.memo[function] = result
         return result
@@ -280,7 +371,7 @@ def measure(binary, target, objdump, nm, classes):
         raise SystemExit(f"{path} is missing: run without --no-build")
     elf = Elf(path)
     graph = Graph(elf, path, objdump, nm)
-    m = Measure(elf, graph, classes)
+    m = Measure(elf, graph, classes, CallGraph(call_graphs(target)))
     depths = {root: m.deepest(address) for root, address in sorted(m.roots().items())}
     for function, sites in sorted(m.uncovered.items()):
         name = graph.name(function)
@@ -324,7 +415,7 @@ def short(name, width=110):
 
 def show(m, chain, indent="      "):
     for function in chain:
-        print(f"{indent}{m.elf.frames.get(function, 0):>7}  {short(m.graph.name(function))}")
+        print(f"{indent}{m.frame(function):>7}  {short(m.graph.name(function))}")
 
 
 def record(budget, measured, classes):

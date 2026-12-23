@@ -21,6 +21,11 @@ ed25519-seed = ["dep:ed25519-dalek"]
 # tests and fuzzing, which put arbitrary packets through the relay. Never
 # needed by an application: the core chooses every path.
 testing = []
+# Exposes `upgrade::toy`, a KEM with no security at all, which answers the
+# upgrade's KEM requests: for the core's own tests and the fuzz targets only.
+# No driver ever enables it, nor names the module (tests/toy_kem_confined.rs):
+# a driver runs ML-KEM.
+toy-kem = []
 
 [dependencies]
 blake2.workspace = true
@@ -36,6 +41,8 @@ proptest.workspace = true
 serde_json.workspace = true
 # The audited Noise implementation the handshake is checked against. Tests only.
 snow.workspace = true
+# The compile-fail tests: a binding cannot be built from a `PeerId` alone.
+trybuild.workspace = true
 
 [lints]
 workspace = true

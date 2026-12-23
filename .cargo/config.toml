@@ -1,6 +1,8 @@
-# Static Linux binaries (`--target x86_64-unknown-linux-musl`), built on any
-# host without a C toolchain: the code is pure Rust, and Rust ships the musl
-# C runtime and its own linker.
+# Static Linux binaries (`--target x86_64-unknown-linux-musl`): Rust ships
+# the musl C runtime and its own linker. The ML-KEM backend
+# (`convesso-mlkem-native`) is C, so the host needs a C compiler for musl
+# too (`CC_x86_64_unknown_linux_musl`); on a musl host, its own `cc` links in
+# place of `rust-lld` (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc`).
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
 rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]

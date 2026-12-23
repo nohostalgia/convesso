@@ -10,10 +10,13 @@
 
 use convesso_core::dos::Source;
 use convesso_core::endpoint::{Endpoint, Event as CoreEvent, Output, Poll as CorePoll, SendError};
-use convesso_core::handshake::{Admission, Decision, DialError, Entropy, Psk};
+use convesso_core::handshake::{Admission, Context, Decision, DialError, Entropy, Psk};
 use convesso_core::identity::{Address, Identity, PeerId};
+use convesso_core::pq::BoundPq;
 use convesso_core::storage::Mcu as CoreMcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::SEED_LEN;
+use convesso_core::upgrade::toy::ToyKem;
 use convesso_stream::config::Mcu;
 use convesso_stream::frame::MAX_DATA_LEN;
 use convesso_stream::{Channels, Event, Poll, Reason};
@@ -38,13 +41,21 @@ fn identity(i: usize) -> Identity {
     .unwrap()
 }
 
-struct Open;
+/// Everyone admitted, the peer authenticated as the policy's `BoundPq`
+/// says.
+struct Open(BoundPq);
 impl Admission for Open {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: self.0,
+        }
     }
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
+    }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        self.0
     }
 }
 
@@ -65,24 +76,55 @@ impl Entropy for Counter {
 /// part, written out.
 struct Node {
     endpoint: Endpoint<CoreMcu>,
+    policy: Open,
+    /// Whether its application vouches for each session it is told of, as
+    /// one that checked the binding does.
+    vouches: bool,
+    /// Its driver's KEM, which answers each operation the core asks for.
+    kem: ToyKem,
     channels: Channels<Mcu>,
     entropy: Counter,
     source: [u8; 6],
     messages: Vec<Vec<u8>>,
     resets: Vec<Reason>,
+    /// Why each reopening failed, as the core said.
+    failures: Vec<DialError>,
     first_contacts: usize,
 }
 
 impl Node {
     fn new(i: usize, source: [u8; 6]) -> Self {
+        let kem = ToyKem::new([u8::try_from(i).unwrap() + 1; SEED_LEN]);
+        let mut endpoint = Endpoint::new(identity(i), &[b"ctx"]).unwrap();
+        endpoint.set_pq_key(Some(kem.key_hash()));
         Self {
-            endpoint: Endpoint::new(identity(i), &[b"ctx"]).unwrap(),
+            endpoint,
+            policy: Open(BoundPq::EphemeralUnauthenticated),
+            vouches: true,
+            kem,
             channels: Channels::new(),
             entropy: Counter(i as u64 + 7),
             source,
             messages: Vec::new(),
             resets: Vec::new(),
+            failures: Vec::new(),
             first_contacts: 0,
+        }
+    }
+
+    /// A session opened: its channel is told, with whether the session
+    /// waits for a vouch, and the application vouches when it does.
+    fn opened(&mut self, peer: PeerId, context: Context, now: Instant) {
+        let awaits = self.endpoint.awaits_vouch(&peer, context.as_bytes());
+        self.channels
+            .session_opened(peer, context, awaits, &mut self.entropy);
+        if self.vouches
+            && let Some(binding) = self.endpoint.channel_binding(&peer, context.as_bytes())
+            && self
+                .endpoint
+                .vouch(&peer, context.as_bytes(), &binding, now)
+        {
+            self.channels.vouched(peer, context);
         }
     }
 
@@ -97,8 +139,7 @@ impl Node {
                 ..
             } => {
                 if connected {
-                    self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                    self.opened(peer, context, now);
                 }
                 self.channels.handle_frame(peer, context, kind, data, now);
             }
@@ -108,9 +149,7 @@ impl Node {
                 context,
                 connected: true,
                 ..
-            } => self
-                .channels
-                .session_opened(peer, context, &mut self.entropy),
+            } => self.opened(peer, context, now),
             CoreEvent::Idle { peer, context } => {
                 self.channels.session_idle(peer, context, &mut self.entropy);
             }
@@ -124,7 +163,10 @@ impl Node {
                 peer,
                 context,
                 error,
-            } => self.channels.reopen_failed(peer, context, error),
+            } => {
+                self.failures.push(error);
+                self.channels.reopen_failed(peer, context, error);
+            }
             _ => {}
         }
     }
@@ -175,8 +217,7 @@ impl Net {
     }
 
     fn launch(&mut self, from_a: bool, packet: &[u8]) {
-        if packet.first() == Some(&0x01) && packet.get(1).is_some_and(|t| *t == 0x01 || *t == 0x05)
-        {
+        if packet.first() == Some(&0x02) && packet.get(1) == Some(&0x01) {
             self.node(from_a).first_contacts += 1;
         }
         if !self.cut {
@@ -193,9 +234,13 @@ impl Net {
             let mut moved = false;
             loop {
                 let node = self.node(a);
-                let poll = node
-                    .endpoint
-                    .poll(now, &mut Open, &mut node.entropy, &mut out);
+                let poll = node.kem.poll(
+                    &mut node.endpoint,
+                    now,
+                    &mut node.policy,
+                    &mut node.entropy,
+                    &mut out,
+                );
                 match poll {
                     CorePoll::Transmit { len, .. } => {
                         let packet = out[..len].to_vec();
@@ -214,7 +259,9 @@ impl Net {
                         deadline = None;
                         break;
                     }
-                    CorePoll::OpenRelayLink | CorePoll::CloseRelayLink => unreachable!(),
+                    CorePoll::OpenRelayLink | CorePoll::CloseRelayLink | CorePoll::Kem(_) => {
+                        unreachable!()
+                    }
                 }
             }
             let mut frame = [0u8; MAX_DATA_LEN];
@@ -233,7 +280,7 @@ impl Net {
                             kind,
                             &frame[..len],
                             now,
-                            &mut Open,
+                            &mut node.policy,
                             &mut node.entropy,
                             &mut out,
                         );
@@ -255,7 +302,7 @@ impl Net {
                                 &address,
                                 context.as_bytes(),
                                 now,
-                                &mut Open,
+                                &mut node.policy,
                                 &mut node.entropy,
                                 &mut out,
                             )
@@ -310,7 +357,7 @@ impl Net {
                 &mut buffer,
                 Source::Direct(&from),
                 t,
-                &mut Open,
+                &mut target.policy,
                 &mut target.entropy,
                 &mut out,
             );
@@ -419,4 +466,76 @@ fn a_reopening_that_fails_resets_the_channel() {
         vec![Reason::ReopenFailed(DialError::NoResponse)]
     );
     assert_eq!(net.b.messages, vec![b"before".to_vec()]);
+}
+
+/// Scenario: what a channel carries waits for the vouch of a new session.
+/// A verifies B in the upper layer, its KEM cache cold, and vouches. A
+/// message is in flight, unacknowledged, when B is replaced by a party
+/// holding B's X25519 key and another ML-KEM key. A's renewal is answered
+/// `02 00 00` with that key, which ends the session; the channel keeps the
+/// message, and reopens the session to the party, a session under
+/// `VerifyUpperLayer` that A's application no longer vouches for. The
+/// message does not leave into it before the vouch: the party, which holds
+/// nothing of the channel, would answer a fragment of it with RESET. Once A
+/// vouches it leaves, and the party resets the channel.
+#[test]
+fn carried_data_waits_for_the_vouch_of_a_new_session() {
+    let mut net = Net::new();
+    net.a.policy = Open(BoundPq::VerifyUpperLayer);
+    net.a.kem.cache = false;
+    let peer = net.b.endpoint.identity().unwrap().peer_id();
+    net.a_sends(b"one");
+    net.run_until(5_000);
+    assert_eq!(net.b.messages, vec![b"one".to_vec()]);
+
+    net.cut = true;
+    net.a_sends(b"two");
+    net.run_until(6_000);
+    let mut party = Node::new(1, net.b.source);
+    party.kem = ToyKem::new([9; SEED_LEN]);
+    let hash = party.kem.key_hash();
+    party.endpoint.set_pq_key(Some(hash));
+    let (a, a_source) = (net.a.endpoint.identity().unwrap().peer_id(), net.a.source);
+    party.endpoint.set_hints(a, &[&a_source], net.t()).unwrap();
+    net.b = party;
+    net.a.vouches = false;
+    net.cut = false;
+
+    let mut waits = false;
+    for _ in 0..1_000 {
+        let next = net.now + 50;
+        net.run_until(next);
+        if net.a.endpoint.awaits_vouch(&peer, b"ctx") {
+            waits = true;
+            break;
+        }
+    }
+    assert!(
+        net.a.failures.contains(&DialError::Upgrade(
+            convesso_core::upgrade::UpgradeError::KeyMismatch
+        )),
+        "{:?}",
+        net.a.failures
+    );
+    assert!(waits, "the channel reopened the session to the party");
+    let opened = net.now;
+    net.run_until(opened + 3_000);
+    assert!(net.b.messages.is_empty(), "nothing before the vouch");
+    assert!(
+        net.a.resets.is_empty(),
+        "no fragment reached the party: {:?}",
+        net.a.resets
+    );
+
+    let binding = net.a.endpoint.channel_binding(&peer, b"ctx").unwrap();
+    let now = net.t();
+    assert!(net.a.endpoint.vouch(&peer, b"ctx", &binding, now));
+    net.a.channels.vouched(peer, Context::new(b"ctx").unwrap());
+    net.run_until(opened + 4_000);
+    assert_eq!(
+        net.a.resets,
+        vec![Reason::ResetByPeer],
+        "it left after the vouch"
+    );
+    assert!(net.b.messages.is_empty());
 }

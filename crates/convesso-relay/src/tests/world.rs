@@ -10,10 +10,13 @@ use convesso_core::endpoint::{
 use convesso_core::handshake::{Admission, Context, Decision, DialError, Entropy};
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::paths::PathKind;
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::Link;
 use convesso_core::relay::framing::{Deframed, Deframer, KEEPALIVE, PREAMBLE, frame};
 use convesso_core::storage::Mcu;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::toy::ToyKem;
+use convesso_core::upgrade::{CT_LEN, EK_LEN, KemRequest, KemResult, OBJECT_AT, SEED_LEN};
 use convesso_stream::config::Server as StreamServer;
 use convesso_stream::frame::MAX_DATA_LEN;
 use convesso_stream::{Channels, Event as StreamEvent, Poll as StreamPoll, Reason};
@@ -52,6 +55,52 @@ pub(crate) fn identity(i: usize) -> Identity {
     .unwrap()
 }
 
+/// The toy KEM of the relay with `address`: its static key comes from the
+/// address, so that a relay restarted with the same identity proves the same
+/// key, and another relay another.
+pub(crate) fn relay_kem(address: &Address) -> ToyKem {
+    let mut seed = [0u8; SEED_LEN];
+    seed[..32].copy_from_slice(address.as_bytes());
+    seed[32..].copy_from_slice(address.as_bytes());
+    ToyKem::new(seed)
+}
+
+/// The `pq_key_hash` of the static KEM key of the relay with `identity`.
+pub(crate) fn relay_pq_key(identity: &Identity) -> [u8; 32] {
+    relay_kem(identity.address()).key_hash()
+}
+
+/// The toy KEM of client `i`, whose identity is `identity(i + 1)`.
+pub(crate) fn client_kem(i: usize) -> ToyKem {
+    let mut seed = [0xC1u8; SEED_LEN];
+    seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    ToyKem::new(seed)
+}
+
+/// Runs `request` with `kem`, as a driver does, and hands the answer to
+/// `relay`.
+pub(crate) fn answer_relay<P: Policy>(
+    relay: &mut Relay<P, TestEntropy>,
+    kem: &mut ToyKem,
+    request: &KemRequest,
+    now: Instant,
+) {
+    let input = relay.kem_input(request.handle).map(<[u8]>::to_vec);
+    let mut frame = vec![0u8; OBJECT_AT + EK_LEN];
+    let result = kem.answer(request, input.as_deref(), &mut frame);
+    let len = match result {
+        KemResult::Written => EK_LEN,
+        KemResult::Encapsulated { .. } => CT_LEN,
+        _ => 0,
+    };
+    relay.kem_done(
+        request.handle,
+        &result,
+        &frame[OBJECT_AT..OBJECT_AT + len],
+        now,
+    );
+}
+
 /// Deterministic entropy: BLAKE2s-like mixing of a counter, good enough for
 /// distinct keys and indices in a test.
 pub(crate) struct TestEntropy(pub(crate) u64);
@@ -70,9 +119,51 @@ impl Entropy for TestEntropy {
 
 pub(crate) struct AcceptAll;
 
+/// The world's applications choose the ephemeral exchange alone between
+/// clients: the relay session alone authenticates, as each node's driver
+/// would have it.
 impl Admission for AcceptAll {
     fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
-        Decision::Accept { psk: None }
+        Decision::Accept {
+            psk: None,
+            pq: BoundPq::EphemeralUnauthenticated,
+        }
+    }
+
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        BoundPq::EphemeralUnauthenticated
+    }
+}
+
+/// A client's application: it accepts every peer. Under `verify`, as a
+/// board in its real mode, it authenticates them for itself to verify
+/// (`VerifyUpperLayer`), and vouches for each session once connected, having
+/// checked its binding; otherwise the ephemeral exchange alone, as
+/// [`AcceptAll`].
+pub(crate) struct App {
+    pub(crate) verify: bool,
+}
+
+impl App {
+    const fn bound(&self) -> BoundPq {
+        if self.verify {
+            BoundPq::VerifyUpperLayer
+        } else {
+            BoundPq::EphemeralUnauthenticated
+        }
+    }
+}
+
+impl Admission for App {
+    fn admit(&mut self, _peer: &PeerId, _context: &[u8]) -> Decision {
+        Decision::Accept {
+            psk: None,
+            pq: self.bound(),
+        }
+    }
+
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        self.bound()
     }
 }
 
@@ -92,7 +183,6 @@ pub(crate) enum Ev {
     Observed(Link, SocketAddr),
     RelayUnavailable(RelayError),
     RelayAvailable,
-    Payload,
     PathChanged(PeerId, PathKind),
     Frame {
         peer: PeerId,
@@ -148,7 +238,6 @@ fn own(event: Event<'_>) -> (Ev, bool) {
         Event::ObservedAddress { link, address } => Ev::Observed(link, address),
         Event::RelayUnavailable { error } => Ev::RelayUnavailable(error),
         Event::RelayAvailable => Ev::RelayAvailable,
-        Event::Payload { .. } => Ev::Payload,
         Event::PathChanged { peer, path, .. } => Ev::PathChanged(peer, path),
     };
     (event, opens)
@@ -300,8 +389,11 @@ fn in_through(nats: &mut [Nat], from: SocketAddr, port: u16, now: u64) -> bool {
 
 pub(crate) struct Client {
     pub(crate) endpoint: Endpoint<Mcu>,
-    pub(crate) policy: AcceptAll,
+    pub(crate) policy: App,
     pub(crate) entropy: TestEntropy,
+    /// Its driver's KEM, which answers each operation at once: a KEM takes
+    /// no virtual time here.
+    pub(crate) kem: ToyKem,
     /// The address the relay sees this client's UDP at.
     pub(crate) nat: SocketAddr,
     /// The address the relay sees this client's UDP at over IPv6, for a
@@ -434,6 +526,8 @@ enum Msg {
 
 pub(crate) struct World<P: Policy> {
     pub(crate) relay: Relay<P, TestEntropy>,
+    /// The relay's driver's KEM.
+    pub(crate) relay_kem: ToyKem,
     pub(crate) clients: Vec<Client>,
     pub(crate) now: u64,
     /// One-way delay of every hop, in milliseconds.
@@ -448,6 +542,13 @@ pub(crate) struct World<P: Policy> {
     pub(crate) relay_link_sent: BTreeMap<LinkId, usize>,
     /// Packets the relay wrote on each link, by their byte 1, in order.
     pub(crate) relay_link_types: BTreeMap<LinkId, Vec<u8>>,
+    /// The clients' keys the relay's driver holds written: each client's
+    /// last `Remember`, with when, until its `Forget`.
+    pub(crate) relay_keys: BTreeMap<PeerId, ([u8; 32], u64)>,
+    /// How many `Remember` and `Forget` the relay asked for.
+    pub(crate) relay_key_writes: usize,
+    /// The conflicts the relay reported: the client, the hash kept.
+    pub(crate) relay_conflicts: Vec<(PeerId, [u8; 32])>,
     /// Whether direct paths between clients carry packets. A direct address
     /// in this world is one byte: the client's index.
     pub(crate) direct: bool,
@@ -472,6 +573,9 @@ pub(crate) struct World<P: Policy> {
     /// Extra one-way delay of the TCP link from a client to the relay: a
     /// stream slower than UDP, as behind a busy socket or a real stack.
     pub(crate) link_lag: u64,
+    /// The frames a client's link carries to the relay at one instant reach
+    /// it in one read, as a TCP stream gives them.
+    pub(crate) coalesce_link: bool,
     /// For a world of thousands of clients: each settle polls only the
     /// clients with a deadline due or something just handed to them, instead
     /// of every client. Off by default, since a scenario may act on a
@@ -511,10 +615,21 @@ pub(crate) fn t(ms: u64) -> Instant {
 
 impl<P: Policy> World<P> {
     pub(crate) fn new(policy: P, config: Config, clients: usize) -> Self {
-        let relay = Relay::new(identity(0), policy, TestEntropy(1), config, t(0)).unwrap();
+        let relay = Relay::new(
+            identity(0),
+            relay_pq_key(&identity(0)),
+            policy,
+            TestEntropy(1),
+            config,
+            t(0),
+        )
+        .unwrap();
         let address = relay.address();
+        let relay_kem = relay_kem(&address);
+        let pq = BoundPq::ExpectedHash(relay_kem.key_hash());
         let mut world = Self {
             relay,
+            relay_kem,
             clients: Vec::new(),
             now: 0,
             delay: 20,
@@ -525,6 +640,9 @@ impl<P: Policy> World<P> {
             relay_udp_sent: Vec::new(),
             relay_link_sent: BTreeMap::new(),
             relay_link_types: BTreeMap::new(),
+            relay_keys: BTreeMap::new(),
+            relay_key_writes: 0,
+            relay_conflicts: Vec::new(),
             direct: true,
             chaos: None,
             direct_log: Vec::new(),
@@ -532,6 +650,7 @@ impl<P: Policy> World<P> {
             lossy_direct: false,
             direct_delay: None,
             link_lag: 0,
+            coalesce_link: false,
             sparse: false,
             touched: std::collections::BTreeSet::new(),
             by_address: std::collections::HashMap::new(),
@@ -540,12 +659,15 @@ impl<P: Policy> World<P> {
         };
         for i in 0..clients {
             let mut endpoint = Endpoint::new(identity(i + 1), &[SESSION]).unwrap();
-            endpoint.pin_relay(address, t(0)).unwrap();
+            let kem = client_kem(i);
+            endpoint.set_pq_key(Some(kem.key_hash()));
+            endpoint.pin_relay(address, pq, t(0)).unwrap();
             let (public, lan) = addresses_of(i);
             world.clients.push(Client {
                 endpoint,
-                policy: AcceptAll,
+                policy: App { verify: false },
                 entropy: TestEntropy(100 + i as u64),
+                kem,
                 nat: SocketAddr::new(IpAddr::V4(public), 40000),
                 nat6: None,
                 alternate: false,
@@ -588,6 +710,17 @@ impl<P: Policy> World<P> {
 
     pub(crate) fn instant(&self) -> Instant {
         t(self.now)
+    }
+
+    /// How a client authenticates the world's relay: by its key's hash.
+    pub(crate) fn relay_pq(&self) -> BoundPq {
+        BoundPq::ExpectedHash(self.relay_kem.key_hash())
+    }
+
+    /// Answers the relay's KEM operation `request` at once.
+    pub(crate) fn answer_relay_kem(&mut self, request: &KemRequest) {
+        let now = self.instant();
+        answer_relay(&mut self.relay, &mut self.relay_kem, request, now);
     }
 
     fn put(&mut self, delay: u64, msg: Msg) {
@@ -637,6 +770,23 @@ impl<P: Policy> World<P> {
             }
             return;
         }
+        if self.coalesce_link
+            && let Msg::RelayLink { link, bytes } = &msg
+            && let Some((
+                _,
+                Msg::RelayLink {
+                    link: last,
+                    bytes: read,
+                },
+            )) = self
+                .wire
+                .range_mut((self.now + delay, 0)..=(self.now + delay, u64::MAX))
+                .next_back()
+            && last == link
+        {
+            read.extend_from_slice(bytes);
+            return;
+        }
         self.seq += 1;
         self.wire.insert((self.now + delay, self.seq), msg);
     }
@@ -654,7 +804,8 @@ impl<P: Policy> World<P> {
                 Ev::Connected(peer) | Ev::Datagram { peer, .. } | Ev::Frame { peer, .. },
             ) = (opens, &event)
             {
-                stream.session_opened(*peer, context, &mut client.entropy);
+                let awaits = client.endpoint.awaits_vouch(peer, SESSION);
+                stream.session_opened(*peer, context, awaits, &mut client.entropy);
             }
             match &event {
                 Ev::Idle(peer) => stream.session_idle(*peer, context, &mut client.entropy),
@@ -667,6 +818,13 @@ impl<P: Policy> World<P> {
                 }
                 _ => {}
             }
+        }
+        // An application in its real mode vouches for each session it is
+        // told of, once it checked the binding.
+        if let (true, Ev::Connected(peer)) = (client.policy.verify, &event)
+            && let Some(binding) = client.endpoint.channel_binding(peer, SESSION)
+        {
+            client.endpoint.vouch(peer, SESSION, &binding, instant);
         }
         client.events.push(event);
         client.event_at.push(now);
@@ -688,9 +846,12 @@ impl<P: Policy> World<P> {
         let relay = self.relay.address();
         let now = self.instant();
         let mut endpoint = Endpoint::new(identity(i + 1), &[SESSION]).unwrap();
-        endpoint.pin_relay(relay, now).unwrap();
+        let kem = client_kem(i);
+        endpoint.set_pq_key(Some(kem.key_hash()));
+        endpoint.pin_relay(relay, self.relay_pq(), now).unwrap();
         let client = &mut self.clients[i];
         client.endpoint = endpoint;
+        client.kem = kem;
         if client.stream.is_some() {
             client.stream = Some(Box::default());
         }
@@ -704,6 +865,36 @@ impl<P: Policy> World<P> {
     /// world's relay, at the same address: what the old one knew is gone, and
     /// every link to it closes, as at a restart of its host.
     pub(crate) fn replace_relay(&mut self, relay: Relay<P, TestEntropy>) {
+        let kem = relay_kem(&relay.address());
+        self.replace_relay_keyed(relay, kem);
+    }
+
+    /// The relay restarts, with the same key, policy and configuration, and
+    /// its driver gives back the clients' keys it wrote, each with its age.
+    pub(crate) fn restart_relay(&mut self)
+    where
+        P: Clone,
+    {
+        let now = self.instant();
+        let mut relay = Relay::new(
+            identity(0),
+            relay_pq_key(&identity(0)),
+            self.relay.policy.clone(),
+            TestEntropy(7),
+            self.relay.config,
+            now,
+        )
+        .unwrap();
+        for (peer, (hash, at)) in self.relay_keys.clone() {
+            let age = std::time::Duration::from_millis(self.now - at);
+            relay.restore_key(peer, hash, age, now);
+        }
+        self.replace_relay(relay);
+    }
+
+    /// As [`Self::replace_relay`], the new relay's driver holding `kem`.
+    pub(crate) fn replace_relay_keyed(&mut self, relay: Relay<P, TestEntropy>, kem: ToyKem) {
+        self.relay_kem = kem;
         self.relay = relay;
         self.relay_deadline = None;
         let now = self.instant();
@@ -720,10 +911,11 @@ impl<P: Policy> World<P> {
     /// Client `i` moves to the world's relay as it is now.
     pub(crate) fn move_to_relay(&mut self, i: usize) {
         let relay = self.relay.address();
+        let pq = self.relay_pq();
         let now = self.instant();
         self.clients[i]
             .endpoint
-            .set_relay(Some(relay), now)
+            .set_relay(Some((relay, pq)), now)
             .unwrap();
         self.settle();
     }
@@ -1244,6 +1436,20 @@ impl<P: Policy> World<P> {
                     self.client_output(i, Step::Transmit { to, len }, &mut out);
                 }
                 Poll::Event(event) => self.record(i, own(event)),
+                Poll::Kem(request) => {
+                    let output: Step = client
+                        .kem
+                        .run(
+                            &mut client.endpoint,
+                            &request,
+                            now,
+                            &mut client.policy,
+                            &mut client.entropy,
+                            &mut out,
+                        )
+                        .into();
+                    self.client_output(i, output, &mut out);
+                }
                 Poll::OpenRelayLink => self.do_open(i),
                 Poll::CloseRelayLink => self.do_close(i),
                 Poll::Wait(at) => {
@@ -1432,6 +1638,16 @@ impl<P: Policy> World<P> {
                         self.touched.insert(i);
                     }
                 }
+                Action::Kem(request) => self.answer_relay_kem(&request),
+                Action::Remember { peer, hash } => {
+                    self.relay_key_writes += 1;
+                    self.relay_keys.insert(peer, (hash, self.now));
+                }
+                Action::Forget { peer } => {
+                    self.relay_key_writes += 1;
+                    self.relay_keys.remove(&peer);
+                }
+                Action::Conflict { peer, kept } => self.relay_conflicts.push((peer, kept)),
             }
         }
     }
@@ -1456,6 +1672,14 @@ impl<P: Policy> World<P> {
             self.relay_actions();
             return;
         }
+        // A driver polls its endpoint after each packet it hands over, so a
+        // KEM operation a packet asks for is answered before the next one
+        // comes: the upgrade's slot holds one object at a time.
+        let recipient = match &msg {
+            Msg::ClientUdp { client, .. } | Msg::ClientLink { client, .. } => Some(*client),
+            Msg::Direct { to, .. } | Msg::DirectIp { to, .. } => Some(*to),
+            Msg::RelayUdp { .. } | Msg::RelayLink { .. } => None,
+        };
         match msg {
             Msg::RelayUdp {
                 from,
@@ -1466,7 +1690,21 @@ impl<P: Policy> World<P> {
                     self.relay.udp(&packet, from, now);
                 }
             }
-            Msg::RelayLink { link, bytes } => self.relay.link_bytes(link, &bytes, now),
+            Msg::RelayLink { link, bytes } => {
+                // What the relay leaves, for a KEM operation to answer
+                // first, is given again once it is.
+                let mut at = 0;
+                while at < bytes.len() {
+                    let taken = self.relay.link_bytes(link, &bytes[at..], now);
+                    if taken == 0 {
+                        break;
+                    }
+                    at += taken;
+                    if at < bytes.len() {
+                        self.relay_actions();
+                    }
+                }
+            }
             Msg::ClientUdp { client, packet } => self.client_receives(client, Link::Udp, &packet),
             Msg::Direct { to, from, packet } => {
                 let now = self.instant();
@@ -1562,8 +1800,12 @@ impl<P: Policy> World<P> {
                 }
                 for packet in packets {
                     self.client_receives(client, Link::Tcp, &packet);
+                    self.poll_client(client);
                 }
             }
+        }
+        if let Some(i) = recipient {
+            self.poll_client(i);
         }
         self.relay_actions();
     }

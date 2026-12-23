@@ -737,6 +737,10 @@ pub trait Config {
     type Queues<K: Ord, V: Empty>: Table<K, V> + Default;
     /// Where an endpoint keeps the dials it is making.
     type Dials<K: Ord, V: Empty>: Table<K, V> + Default;
+    /// Where an endpoint keeps the post-quantum upgrades in flight, each with
+    /// the classical keys of its handshake (`PROTOCOL.md §3`). Bounded where
+    /// memory is: a handshake that finds no room is not upgraded.
+    type Upgrades<K: Ord, V: Empty>: Table<K, V> + Default;
     /// Where an endpoint maps the indices peers put in packets to their session
     /// or dial, when [`Self::INDEXED`]; otherwise a table of no entries, never
     /// used.
@@ -774,6 +778,20 @@ pub trait Config {
     const SIGNAL_RATE_PER_SECOND: u32;
     /// How many such signals may leave at once.
     const SIGNAL_BURST: u32;
+    /// Where an endpoint keeps the rate of each peer's upgrades. Bounded:
+    /// a full table forgets the peer with the most tokens, and the new one
+    /// starts with as many.
+    type KemRates<K: Ord, V: Empty>: Table<K, V> + Default;
+    /// KEM operations an endpoint runs a second for its upgrades, over all
+    /// peers (`PROTOCOL.md §4`).
+    const KEM_RATE_PER_SECOND: u32;
+    /// How many such operations at once over all peers.
+    const KEM_BURST: u32;
+    /// KEM operations a second for one peer's upgrades, over all its
+    /// sessions, in thousandths: 500 is one every 2 seconds.
+    const PEER_KEM_MILLIRATE: u32;
+    /// How many such operations at once for one peer.
+    const PEER_KEM_BURST: u32;
 }
 
 /// Every size of a configuration: how many entries each table holds, or for a
@@ -802,6 +820,8 @@ pub struct Sizes {
     pub queue_bytes: usize,
     /// Dials in progress.
     pub dials: usize,
+    /// Post-quantum upgrades in flight.
+    pub upgrades: usize,
     /// Sessions that may hold queued datagrams at once, each up to
     /// `queue_bytes`: a session holds one only while it reopens with
     /// datagrams waiting.
@@ -828,6 +848,16 @@ pub struct Sizes {
     pub signal_rate_per_second: u32,
     /// Unknown-index signals that may leave at once.
     pub signal_burst: u32,
+    /// Peers whose upgrade rate is kept.
+    pub kem_rates: usize,
+    /// KEM operations a second for upgrades, over all peers.
+    pub kem_rate_per_second: u32,
+    /// Such operations at once, over all peers.
+    pub kem_burst: u32,
+    /// KEM operations a second for one peer's upgrades, in thousandths.
+    pub peer_kem_millirate: u32,
+    /// Such operations at once, for one peer.
+    pub peer_kem_burst: u32,
 }
 
 /// Derives a configuration from [`Mcu`] or [`Server`], naming only the sizes
@@ -900,6 +930,8 @@ macro_rules! __fixed_config {
                 $crate::storage::FixedTable<K, V, { $name::SIZES.queues }>;
             type Dials<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::FixedTable<K, V, { $name::SIZES.dials }>;
+            type Upgrades<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::FixedTable<K, V, { $name::SIZES.upgrades }>;
             type Indices<K: Ord, V: $crate::storage::Empty> = $crate::storage::FixedTable<K, V, 0>;
             const INDEXED: bool = false;
             type Hints<K: Ord, V: $crate::storage::Empty> =
@@ -916,6 +948,12 @@ macro_rules! __fixed_config {
                 $crate::storage::FixedTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
             const SIGNAL_BURST: u32 = $name::SIZES.signal_burst;
+            type KemRates<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::FixedTable<K, V, { $name::SIZES.kem_rates }>;
+            const KEM_RATE_PER_SECOND: u32 = $name::SIZES.kem_rate_per_second;
+            const KEM_BURST: u32 = $name::SIZES.kem_burst;
+            const PEER_KEM_MILLIRATE: u32 = $name::SIZES.peer_kem_millirate;
+            const PEER_KEM_BURST: u32 = $name::SIZES.peer_kem_burst;
         }
     };
 }
@@ -944,6 +982,8 @@ macro_rules! __growable_config {
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.queues }>;
             type Dials<K: Ord, V: $crate::storage::Empty> =
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.dials }>;
+            type Upgrades<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::GrowableTable<K, V, { $name::SIZES.upgrades }>;
             type Indices<K: Ord, V: $crate::storage::Empty> = $crate::storage::GrowableTable<K, V>;
             const INDEXED: bool = true;
             type Hints<K: Ord, V: $crate::storage::Empty> =
@@ -960,6 +1000,12 @@ macro_rules! __growable_config {
                 $crate::storage::GrowableTable<K, V, { $name::SIZES.farewells }>;
             const SIGNAL_RATE_PER_SECOND: u32 = $name::SIZES.signal_rate_per_second;
             const SIGNAL_BURST: u32 = $name::SIZES.signal_burst;
+            type KemRates<K: Ord, V: $crate::storage::Empty> =
+                $crate::storage::GrowableTable<K, V, { $name::SIZES.kem_rates }>;
+            const KEM_RATE_PER_SECOND: u32 = $name::SIZES.kem_rate_per_second;
+            const KEM_BURST: u32 = $name::SIZES.kem_burst;
+            const PEER_KEM_MILLIRATE: u32 = $name::SIZES.peer_kem_millirate;
+            const PEER_KEM_BURST: u32 = $name::SIZES.peer_kem_burst;
         }
     };
 }
@@ -987,6 +1033,8 @@ impl Mcu {
         // 1 KB: a waking sensor's reading leaves with its first handshake.
         queue_bytes: 1024,
         dials: 2,
+        // 2: an opening and a renewal at once, each up to about 600 bytes.
+        upgrades: 2,
         // 2: the sessions reopening at once with datagrams waiting.
         queues: 2,
         // 4: a device that talks to a handful of peers.
@@ -1007,6 +1055,18 @@ impl Mcu {
         // within a round trip, and a board reflects little.
         signal_rate_per_second: 20,
         signal_burst: 5,
+        // 8: the peers of a board's sessions and dials, and a few more.
+        kem_rates: 8,
+        // 10 a second keeps a C3's KEM time under 10% of its CPU; 32 at
+        // once lets 8 peers open with static keys on both sides, four
+        // operations each. One peer: 8 at once, an opening with each of its
+        // operations done again for a loss, then one every 2 seconds: a
+        // member evicted to make room reopens about every 10, four operations
+        // each time (`PROTOCOL.md §4`).
+        kem_rate_per_second: 10,
+        kem_burst: 32,
+        peer_kem_millirate: 500,
+        peer_kem_burst: 8,
     };
 }
 
@@ -1016,8 +1076,8 @@ crate::__fixed_config!(Mcu);
 /// (`Endpoint::reserve`), not when it is built: every table a
 /// [`BootTable`], allocated once then and never grown or freed, so that a
 /// library shipped built lets its integrator choose them. The queue's bound,
-/// the replay window, the load rate and the rate of unknown-index signals are
-/// [`Mcu`]'s, fixed when it is built.
+/// the replay window, the load rate, the rate of unknown-index signals and
+/// the rates of KEM operations are [`Mcu`]'s, fixed when it is built.
 /// Only with `alloc`.
 #[cfg(feature = "alloc")]
 pub struct Boot;
@@ -1025,8 +1085,9 @@ pub struct Boot;
 #[cfg(feature = "alloc")]
 impl Boot {
     /// The sizes a `Boot` endpoint is usually given: [`Mcu`]'s. Of these,
-    /// `queue_bytes`, `replay_words`, the load rate and the signal rate are
-    /// fixed when it is built; every other one is read when it starts.
+    /// `queue_bytes`, `replay_words`, the load rate, the signal rate and the
+    /// KEM rates are fixed when it is built; every other one is read when it
+    /// starts.
     pub const SIZES: Sizes = Mcu::SIZES;
 }
 
@@ -1042,6 +1103,7 @@ impl Config for Boot {
     type Queue = crate::session::FixedQueue<{ Mcu::SIZES.queue_bytes }>;
     type Queues<K: Ord, V: Empty> = BootTable<K, V>;
     type Dials<K: Ord, V: Empty> = BootTable<K, V>;
+    type Upgrades<K: Ord, V: Empty> = BootTable<K, V>;
     type Indices<K: Ord, V: Empty> = FixedTable<K, V, 0>;
     const INDEXED: bool = false;
     type Hints<K: Ord, V: Empty> = BootTable<K, V>;
@@ -1055,6 +1117,11 @@ impl Config for Boot {
     type Farewells<K: Ord, V: Empty> = BootTable<K, V>;
     const SIGNAL_RATE_PER_SECOND: u32 = Mcu::SIZES.signal_rate_per_second;
     const SIGNAL_BURST: u32 = Mcu::SIZES.signal_burst;
+    type KemRates<K: Ord, V: Empty> = BootTable<K, V>;
+    const KEM_RATE_PER_SECOND: u32 = Mcu::SIZES.kem_rate_per_second;
+    const KEM_BURST: u32 = Mcu::SIZES.kem_burst;
+    const PEER_KEM_MILLIRATE: u32 = Mcu::SIZES.peer_kem_millirate;
+    const PEER_KEM_BURST: u32 = Mcu::SIZES.peer_kem_burst;
 }
 
 /// A server: tables that grow with what they hold, contexts and sessions as
@@ -1081,6 +1148,7 @@ impl Server {
         // 64 KB, allocated only while a session reopens.
         queue_bytes: 65536,
         dials: 4096,
+        upgrades: 4096,
         queues: usize::MAX,
         hints: 4096,
         excluded: 16,
@@ -1093,11 +1161,20 @@ impl Server {
         source_burst: 20,
         load_cap_per_second: 4000,
         load_cap_burst: 4000,
-        // A table without bound never evicts.
-        farewells: 0,
+        // Without bound: a server evicts no session to make room, but closes
+        // each session opened under `VerifyUpperLayer` and not vouched for in
+        // time, and that close waits here for the next poll.
+        farewells: usize::MAX,
         // A server restarted under thousands of sessions tells them fast.
         signal_rate_per_second: 1000,
         signal_burst: 1000,
+        kem_rates: 4096,
+        // A server's cores take thousands a second; one peer opens at once
+        // with room for its retransmissions, then one a second.
+        kem_rate_per_second: 2000,
+        kem_burst: 2000,
+        peer_kem_millirate: 1000,
+        peer_kem_burst: 8,
     };
 }
 

@@ -49,6 +49,7 @@ jobs:
       core: ${{ steps.filter.outputs.core == 'true' }}
       stream: ${{ steps.filter.outputs.stream == 'true' }}
       relay: ${{ steps.filter.outputs.relay == 'true' }}
+      mlkem: ${{ steps.filter.outputs.mlkem == 'true' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
@@ -71,6 +72,7 @@ jobs:
               - 'crates/convesso-core/**'
               - 'crates/convesso-stream/**'
               - 'crates/convesso-embassy/**'
+              - 'crates/convesso-mlkem-native/**'
               - 'crates/convesso-vectors/**'
               - 'firmware/**'
               - 'footprint-budget.toml'
@@ -81,6 +83,9 @@ jobs:
               - 'crates/convesso-stream/**'
             relay:
               - 'crates/convesso-relay/**'
+            mlkem:
+              - 'crates/convesso-mlkem-native/**'
+              - 'crates/convesso-core/vectors/**'
       - id: mode
         run: echo "full=${{ github.event_name != 'pull_request' || steps.filter.outputs.shared == 'true' }}" >> "$GITHUB_OUTPUT"
 
@@ -113,6 +118,19 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check advisories bans licenses sources
+
+  # ML-KEM built with MSVC: the vectors on Windows, where mlkem-native is
+  # compiled by another compiler than on Linux and on the boards.
+  mlkem-msvc:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.mlkem == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: The ML-KEM vectors (ACVP and pq-v2.json)
+        run: cargo test -p convesso-mlkem-native
 
   # No secret in the tree, nor in the commits a pull request adds: gitleaks, at
   # a pinned image. A run by hand or by schedule walks the whole history.
@@ -159,18 +177,20 @@ jobs:
           workspaces: |
             . -> target
             firmware -> target
-      - name: Install QEMU
+      - name: Install QEMU and the C cross compilers
         # RISC-V is in qemu-system-misc up to Ubuntu 24.04, and in a package of
-        # its own from 26.04.
+        # its own from 26.04. The GCCs build mlkem-native for the boards; the
+        # RV64 one builds RV32 code too.
         run: |
           sudo apt-get update
           riscv=qemu-system-misc
           if apt-cache show qemu-system-riscv >/dev/null 2>&1; then riscv=qemu-system-riscv; fi
-          sudo apt-get install -y qemu-system-arm "$riscv"
-      - name: Build the core, the embedded driver and the stream crate for the embedded targets
+          sudo apt-get install -y qemu-system-arm "$riscv" gcc-arm-none-eabi gcc-riscv64-unknown-elf
+      - name: Build the core, ML-KEM, the embedded driver and the stream crate for the embedded targets
         run: |
           for target in thumbv7em-none-eabihf riscv32imc-unknown-none-elf; do
             cargo build -p convesso-core --target "$target"
+            cargo build -p convesso-mlkem-native --target "$target"
             cargo build -p convesso-embassy --target "$target"
             cargo build -p convesso-embassy --features stream --target "$target"
             cargo build -p convesso-stream --target "$target"
@@ -202,9 +222,11 @@ jobs:
       - name: Stack within budget
         # llvm-objdump reads the calls; the script builds the firmware again
         # with each function's frame recorded, and compares its code with the
-        # build above.
+        # build above. The C library's frames come from the call graph GCC
+        # writes, whose reading its own tests check first.
         run: |
           rustup component add llvm-tools
+          python3 scripts/test_stack.py
           python3 scripts/stack.py
 
   # Every decoder of network input, fuzzed for a bounded time: the targets of

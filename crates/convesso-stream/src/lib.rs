@@ -30,7 +30,10 @@
 //!   back to [`Channels::frame_refused`]; each [`Poll::Dial`] to the core's
 //!   `Endpoint::connect`;
 //! - the core's `Closed` and `ReopenFailed` to [`Channels::session_closed`] and
-//!   [`Channels::reopen_failed`].
+//!   [`Channels::reopen_failed`];
+//! - each connection to [`Channels::session_opened`], with whether the
+//!   session awaits the application's vouch, and each vouch taken to
+//!   [`Channels::vouched`].
 //!
 //! A reader that takes different peers' messages at different speeds makes
 //! its `Channels` [`Channels::with_credit`] and grants each channel the bytes
@@ -71,7 +74,8 @@ use index::Indexed;
 /// Something the application should know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
-    /// A whole message, in order.
+    /// A whole message, in order. Delivered whether or not its session is
+    /// vouched for: see [`Channels`] on a session that awaits a vouch.
     Message {
         /// The peer.
         peer: PeerId,
@@ -144,6 +148,15 @@ impl convesso_core::storage::Empty for Limits {
 }
 
 /// Every channel of an endpoint.
+///
+/// On a session opened under `VerifyUpperLayer` and not yet vouched for
+/// (the core's `Endpoint::awaits_vouch`), the channels hold back what they
+/// send from an earlier session until [`Channels::vouched`], but deliver
+/// what they receive as it arrives: they do not hold received messages for
+/// the vouch. Who sent a message received before the vouch is authenticated
+/// only classically, and under threat B may be an impostor; the application
+/// uses it only for its own verification, and treats none of it as the
+/// peer's data until it has vouched (`PROTOCOL.md §5`, §8).
 pub struct Channels<C: StreamConfig> {
     /// The channels, with the index of what is due among them.
     table: Indexed<C>,
@@ -458,14 +471,40 @@ impl<C: StreamConfig> Channels<C> {
         }
     }
 
-    /// A new session with `peer` in `context` replaced one that still had
-    /// keys: its channel retires the incarnations with nothing outstanding,
-    /// as at [`Self::session_idle`], and is kept, since the old keys still
-    /// open packets in flight and their frames must change nothing.
-    pub fn session_opened(&mut self, peer: PeerId, context: Context, entropy: &mut impl Entropy) {
+    /// A session with `peer` in `context` opened, or a new one replaced one
+    /// that still had keys: its channel retires the incarnations with
+    /// nothing outstanding, as at [`Self::session_idle`], and is kept, since
+    /// old keys may still open packets in flight and their frames must
+    /// change nothing.
+    ///
+    /// `awaits_vouch` is the core's `Endpoint::awaits_vouch` for the
+    /// session: opened under `VerifyUpperLayer` and not vouched for yet.
+    /// Then what the channel carries from an earlier session is not sent
+    /// until [`Self::vouched`]: the peer of the new session may not be the
+    /// one that data was meant for (`PROTOCOL.md §8`).
+    pub fn session_opened(
+        &mut self,
+        peer: PeerId,
+        context: Context,
+        awaits_vouch: bool,
+        entropy: &mut impl Entropy,
+    ) {
         self.confirm();
         if let Some(channel) = self.table.get_mut(&(peer, context)) {
             channel.session_ended(entropy);
+            if awaits_vouch {
+                channel.await_vouch();
+            }
+        }
+    }
+
+    /// The application vouched for the session with `peer` in `context`
+    /// (the core's `Endpoint::vouch` returned `true`): what its channel held
+    /// back for the vouch is sent.
+    pub fn vouched(&mut self, peer: PeerId, context: Context) {
+        self.confirm();
+        if let Some(channel) = self.table.get_mut(&(peer, context)) {
+            channel.vouched();
         }
     }
 

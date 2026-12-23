@@ -1,4 +1,4 @@
-//! Version 1's handshake (`PROTOCOL.md §3`): two endpoints addressed
+//! Version 2's handshake (`PROTOCOL.md §3`): two endpoints addressed
 //! by Ed25519 keys authenticate each other and derive session keys, with the
 //! single Noise instance `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`.
 //!
@@ -25,10 +25,11 @@ use core::time::Duration;
 
 pub use initiator::{Dial, DialError, DialEvent, DialPoll, Established};
 pub use responder::{
-    Access, Pending, Responder, ResponderError, ResponderOutput, Served, Standing,
+    Access, Claims, Pending, Responder, ResponderError, ResponderOutput, Served, Standing,
 };
 
 use crate::identity::PeerId;
+use crate::pq::BoundPq;
 
 /// A session index: 8 bytes chosen by the side that receives under it, and
 /// echoed by its peer (`PROTOCOL.md §3`).
@@ -37,20 +38,14 @@ pub type Index = u64;
 /// Length of an [`Index`] on the wire, little-endian.
 pub const INDEX_LEN: usize = 8;
 
-/// Length of version 1's first contact.
+/// Length of a first contact: an opening or a renewal, never with a payload.
 pub const FIRST_CONTACT_LEN: usize = 154;
 
 /// Length of the freshness every first contact carries first in its Noise
 /// payload (`PROTOCOL.md §3`): the initiator's boot and its stamp.
 pub const FRESHNESS_LEN: usize = 16;
 
-/// The longest payload a first contact carries (type `0x05`).
-pub const MAX_PAYLOAD: usize = 1200;
-
-/// The longest first contact: one with a payload of [`MAX_PAYLOAD`] bytes.
-pub const MAX_FIRST_CONTACT_LEN: usize = FIRST_CONTACT_LEN + MAX_PAYLOAD;
-
-/// Length of version 1's response.
+/// Length of a response.
 pub const RESPONSE_LEN: usize = 69;
 
 /// The most a responder writes in answer to a packet: a response (69 bytes), a
@@ -99,6 +94,18 @@ pub const ATTEMPTS_KEPT: usize = 4;
 /// When an unanswered dial is given up, counted from its start.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 
+/// The shortest wait after a BUSY before the next attempt, whatever the
+/// responder asked: a BUSY is authenticated by the classical keys alone, so a
+/// forged one must not make a dial hammer its peer (`PROTOCOL.md §5`).
+pub const BUSY_FLOOR: Duration = Duration::from_millis(250);
+
+/// The longest wait after a BUSY before the next attempt.
+pub const BUSY_CEILING: Duration = Duration::from_secs(5);
+
+/// The most jitter added to the wait after a BUSY, in milliseconds, so that
+/// initiators told the same wait do not all come back at the same instant.
+pub const BUSY_JITTER_MS: u64 = 100;
+
 /// A pre-shared key, mixed in by `psk2`.
 pub type Psk = [u8; 32];
 
@@ -126,7 +133,8 @@ impl RefusalCode {
     /// The responder holds as many pending handshakes as it can.
     pub const CAPACITY_EXHAUSTED: Self = Self(NonZeroU16::MIN);
 
-    /// The responder is shedding load.
+    /// The responder is shedding load; also what a dial reports when it gives
+    /// up after the peer answered BUSY (`PROTOCOL.md §5`).
     pub const BUSY: Self = match NonZeroU16::new(0x0002) {
         Some(code) => Self(code),
         None => Self(NonZeroU16::MIN),
@@ -169,10 +177,13 @@ impl RefusalCode {
 /// What an application decides about an initiator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Admit it, optionally under the PSK held for it.
+    /// Admit it, optionally under the PSK held for it, authenticated in the
+    /// upgrade as `pq` says. An acceptance always names how.
     Accept {
         /// The PSK held for this peer, if any.
         psk: Option<Psk>,
+        /// How the upgrade authenticates this peer's static ML-KEM key.
+        pq: BoundPq,
     },
     /// Refuse it with a code, optionally under the PSK held for it, so that an
     /// initiator configured with that PSK can read the refusal.
@@ -195,6 +206,12 @@ pub trait Admission {
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
     }
+
+    /// How the upgrade authenticates `peer` when this side dials it in
+    /// `context` (`PROTOCOL.md §3`). There is no default: every dial names
+    /// one, as every acceptance does. A context bound to `peer` is not asked:
+    /// its binding names it.
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq;
 }
 
 /// A context longer than [`MAX_CONTEXT_LEN`].
@@ -223,7 +240,7 @@ pub struct Context {
     len: u8,
 }
 
-/// The prologue: `"convesso" || 0x01 || type || len || context`.
+/// The prologue: `"convesso" || 0x02 || type || len || context`.
 const PROLOGUE_MAX: usize = 8 + 1 + 1 + 1 + MAX_CONTEXT_LEN;
 
 impl Context {
@@ -264,7 +281,7 @@ impl Context {
     fn prologue<'a>(&self, kind: u8, out: &'a mut [u8; PROLOGUE_MAX]) -> &'a [u8] {
         let context = self.as_bytes();
         out[..8].copy_from_slice(b"convesso");
-        out[8] = crate::wire::Version::V1.get();
+        out[8] = crate::wire::Version::V2.get();
         out[9] = kind;
         out[10] = self.len;
         let end = 11 + context.len();
@@ -278,3 +295,41 @@ impl Context {
 /// The value both sides of a handshake share and neither chooses: the Noise
 /// handshake hash.
 pub type ChannelBinding = [u8; 32];
+
+/// A response to `first`, an opening or a renewal in `context`, with
+/// `decision` under `psk`, as anyone holding the responder's X25519 `scalar`
+/// can write it.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+pub(crate) fn forged_response(
+    first: &[u8],
+    scalar: &[u8; 32],
+    context: &Context,
+    psk: &Psk,
+    decision: [u8; 3],
+) -> alloc::vec::Vec<u8> {
+    let mut prologue = [0u8; PROLOGUE_MAX];
+    let prologue = context.prologue(first[1], &mut prologue);
+    let params: snow::params::NoiseParams =
+        "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+    let mut responder = snow::Builder::new(params)
+        .local_private_key(scalar)
+        .unwrap()
+        .prologue(prologue)
+        .unwrap()
+        .psk(2, psk)
+        .unwrap()
+        .build_responder()
+        .unwrap();
+    let mut read = [0u8; 256];
+    responder
+        .read_message(&first[10..first.len() - 32], &mut read)
+        .unwrap();
+    let mut noise = [0u8; 256];
+    let n = responder.write_message(&decision, &mut noise).unwrap();
+    let mut response = alloc::vec![0x02, 0x02];
+    response.extend_from_slice(&7u64.to_le_bytes());
+    response.extend_from_slice(&first[2..10]);
+    response.extend_from_slice(&noise[..n]);
+    response
+}

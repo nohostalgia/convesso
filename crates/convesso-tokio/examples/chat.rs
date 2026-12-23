@@ -2,22 +2,27 @@
 //! relay, or directly when one is given the other's address.
 //!
 //! ```text
-//! cargo run --example chat -- --key alice.key --relay <relay-hex>@<host:port> --peer <bob-hex>
-//! cargo run --example chat -- --key bob.key   --relay <relay-hex>@<host:port> --peer <alice-hex>
+//! cargo run --example chat -- --key alice.key --relay <relay>.<relay-pq>@<host:port> --peer <bob>.<bob-pq>
+//! cargo run --example chat -- --key bob.key   --relay <relay>.<relay-pq>@<host:port> --peer <alice>.<alice-pq>
 //!     [--direct <ip:port>]   the peer's address on the LAN, as a hint
 //!     [--bind <ip:port>]     the local UDP address (default 0.0.0.0:0)
 //! ```
 //!
 //! Each line typed goes to the peer; each line received is printed with how it
-//! came: `[relayed]` or `[direct]`. The first run creates the key file and
-//! prints this chat's address, which the other side passes as `--peer`.
+//! came: `[relayed]` or `[direct]`. The first run creates the key files and
+//! prints this chat's address and its static ML-KEM key's `pq_key_hash`,
+//! `<address>.<pq_key_hash>`, which the other side passes as `--peer`: the
+//! peer is admitted alone, and its key checked against the hash. The relay is
+//! given as its binary prints it, with its `host:port`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use convesso_core::identity::Address;
 use convesso_tokio::identity::load_or_create;
-use convesso_tokio::{Config, ContextEvent, ContextOptions, NodeEvent, RelayLocation};
+use convesso_tokio::{
+    Access, BoundPq, Config, ContextEvent, ContextOptions, NodeEvent, RelayLocation,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -26,26 +31,62 @@ use tokio::sync::mpsc;
 pub struct Args {
     /// The key file.
     pub key: PathBuf,
-    /// The relay: its address and `host:port`.
+    /// The relay: its address, its key's hash and `host:port`.
     pub relay: Option<RelayLocation>,
-    /// The peer's address.
-    pub peer: Option<Address>,
+    /// The peer.
+    pub peer: Option<Peer>,
     /// The peer's direct address, as a hint.
     pub direct: Option<SocketAddr>,
     /// The local UDP address.
     pub bind: Option<SocketAddr>,
 }
 
+/// The peer: its address, and its static ML-KEM key's `pq_key_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    /// The address.
+    pub address: Address,
+    /// The key's hash.
+    pub pq_key_hash: [u8; 32],
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.address.as_bytes() {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str(".")?;
+        for byte in &self.pq_key_hash {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+fn peer(text: &str) -> Result<Peer, String> {
+    let (address, hash) = text
+        .split_once('.')
+        .ok_or("--peer is <address>.<pq_key_hash>")?;
+    Ok(Peer {
+        address: self::address(address)?,
+        pq_key_hash: bytes(hash)?,
+    })
+}
+
 fn address(text: &str) -> Result<Address, String> {
+    Address::parse(bytes(text)?).map_err(|_| format!("{text:?} is not a valid address"))
+}
+
+fn bytes(text: &str) -> Result<[u8; 32], String> {
     if text.len() != 64 {
-        return Err(format!("{text:?} is not a 64-digit hex address"));
+        return Err(format!("{text:?} is not 64 hex digits"));
     }
     let mut bytes = [0u8; 32];
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2).unwrap_or("zz"), 16)
             .map_err(|_| format!("{text:?} is not hex"))?;
     }
-    Address::parse(bytes).map_err(|_| format!("{text:?} is not a valid address"))
+    Ok(bytes)
 }
 
 /// Parses the command line, without the program's name.
@@ -64,16 +105,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--key" => parsed.key = PathBuf::from(value),
             "--relay" => {
-                let (key, host) = value
-                    .split_once('@')
-                    .ok_or("--relay is <relay-hex>@<host:port>")?;
-                parsed.relay = Some(RelayLocation {
-                    address: address(key)?,
-                    host: host.to_owned(),
-                    tls: false,
-                });
+                parsed.relay = Some(value.parse().map_err(|e| format!("--relay: {e}"))?);
             }
-            "--peer" => parsed.peer = Some(address(value)?),
+            "--peer" => parsed.peer = Some(peer(value)?),
             "--direct" => {
                 parsed.direct = Some(value.parse().map_err(|_| "--direct is <ip:port>")?);
             }
@@ -95,20 +129,19 @@ pub async fn run(
     mut input: mpsc::Receiver<String>,
     mut output: impl FnMut(String) + Send,
 ) -> Result<(), String> {
-    let (identity, created) = load_or_create(&args.key).map_err(|e| e.to_string())?;
+    let (identity, pq, created) = load_or_create(&args.key).map_err(|e| e.to_string())?;
     if created {
         output(format!("created a key in {}", args.key.display()));
     }
-    let hex: String = identity
-        .address()
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    output(format!("address {hex}"));
+    let this = Peer {
+        address: *identity.address(),
+        pq_key_hash: pq.pq_key_hash(),
+    };
+    output(format!("address {this}"));
     let reachable = args.relay.is_some();
     let (node, mut node_events) = convesso_tokio::start(
         identity,
+        pq,
         Config {
             bind: args
                 .bind
@@ -120,14 +153,26 @@ pub async fn run(
     .await
     .map_err(|e| e.to_string())?;
     let (chat, mut events) = node
-        .context(b"example/chat/1", ContextOptions::default())
+        .context(
+            b"example/chat/1",
+            // The peer alone, its key pinned; without one, no one.
+            ContextOptions::new(match args.peer {
+                Some(peer) => Access::Bound {
+                    peer: peer.address.peer_id(),
+                    pq: BoundPq::ExpectedHash(peer.pq_key_hash),
+                },
+                None => Access::DialOnly {
+                    pq: BoundPq::VerifyUpperLayer,
+                },
+            }),
+        )
         .await
         .map_err(|e| e.to_string())?;
     if reachable {
         node.set_reachable(true).await.map_err(|e| e.to_string())?;
     }
     if let (Some(peer), Some(direct)) = (args.peer, args.direct) {
-        node.set_hint(peer.peer_id(), direct)
+        node.set_hint(peer.address.peer_id(), direct)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -139,7 +184,7 @@ pub async fn run(
                     output("no --peer to send to".into());
                     continue;
                 };
-                if let Err(error) = chat.send(peer, line.into_bytes()).await {
+                if let Err(error) = chat.send(peer.address, line.into_bytes()).await {
                     output(format!("not sent: {error}"));
                 }
             }
@@ -147,6 +192,9 @@ pub async fn run(
                 Some(ContextEvent::Datagram { data, relayed, .. }) => {
                     let how = if relayed { "relayed" } else { "direct" };
                     output(format!("[{how}] {}", String::from_utf8_lossy(&data)));
+                }
+                Some(ContextEvent::ReopenFailed { error, .. }) => {
+                    output(format!("the session with the peer failed: {error}"));
                 }
                 Some(_) => {}
                 None => return Err("the node stopped".into()),

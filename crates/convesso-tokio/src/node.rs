@@ -29,6 +29,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,13 +41,15 @@ use convesso_core::endpoint::{
     RelayError, RelayPath, SendError, Settings, Target, To,
 };
 use convesso_core::handshake::{self, ChannelBinding, Context as Name};
-use convesso_core::handshake::{Admission, Decision, DialError, ResponderError};
+use convesso_core::handshake::{Admission, Decision, DialError, RefusalCode, ResponderError};
 use convesso_core::identity::{Address, Identity, PeerId};
 use convesso_core::paths::{Candidate, PathInfo, PathKind};
+use convesso_core::pq::BoundPq;
 use convesso_core::relay::Link;
 use convesso_core::relay::framing::{self, Deframed, Deframer, KEEPALIVE, PREAMBLE};
 use convesso_core::storage::Server;
 use convesso_core::time::Instant;
+use convesso_core::upgrade::{EK_LEN, KemRequest};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::mpsc::error::TrySendError;
@@ -54,6 +57,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::address;
 use crate::entropy::{EntropyError, OsEntropy, SystemEntropy};
+use crate::kem::{PeerKeys, PqKey};
 use crate::receiver::{ELEMENT_COST, Receiver, SessionClosed, Shared};
 
 #[cfg(feature = "stream")]
@@ -98,6 +102,11 @@ const BATCH: usize = 64;
 pub struct RelayLocation {
     /// The relay's address (its key).
     pub address: Address,
+    /// How the relay's static ML-KEM key is authenticated in the relay
+    /// session's upgrade (`PROTOCOL.md §6`): [`BoundPq::ExpectedHash`] of the
+    /// `pq_key_hash` the relay's operator publishes with its location. A
+    /// location without it is [`BoundPq::EphemeralUnauthenticated`], said so.
+    pub pq: BoundPq,
     /// `host:port`, for UDP and TCP alike.
     pub host: String,
     /// Whether the TCP link is wrapped in TLS 1.3, which authenticates
@@ -112,6 +121,64 @@ impl RelayLocation {
     fn supported(&self) -> bool {
         !self.tls || cfg!(feature = "tls")
     }
+}
+
+/// A relay location as text: `<address>.<pq_key_hash>@<host:port>`, both in
+/// hex, the relay's key pinned by its hash ([`BoundPq::ExpectedHash`]),
+/// without TLS. The relay binary prints the first part at each start.
+impl std::str::FromStr for RelayLocation {
+    type Err = LocationError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (pins, host) = text.split_once('@').ok_or(LocationError::Form)?;
+        let (address, hash) = pins.split_once('.').ok_or(LocationError::Form)?;
+        if host.is_empty() {
+            return Err(LocationError::Form);
+        }
+        let address = hex32(address).ok_or(LocationError::Address)?;
+        Ok(Self {
+            address: Address::parse(address).map_err(|_| LocationError::Address)?,
+            pq: BoundPq::ExpectedHash(hex32(hash).ok_or(LocationError::Hash)?),
+            host: host.to_owned(),
+            tls: false,
+        })
+    }
+}
+
+/// Why a relay location's text was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationError {
+    /// It is not `<address>.<pq_key_hash>@<host:port>`.
+    Form,
+    /// The address is not 64 hex digits of a valid address.
+    Address,
+    /// The hash is not 64 hex digits.
+    Hash,
+}
+
+impl std::fmt::Display for LocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Form => "a relay location is <address>.<pq_key_hash>@<host:port>",
+            Self::Address => "a relay's address is 64 hex digits of a valid address",
+            Self::Hash => "a relay's pq_key_hash is 64 hex digits",
+        })
+    }
+}
+
+impl std::error::Error for LocationError {}
+
+/// 64 hex digits, as 32 bytes.
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(bytes)
 }
 
 /// The operating system's handle of a socket: a file descriptor on Unix and
@@ -170,8 +237,15 @@ pub struct Config {
     /// freshness (`PROTOCOL.md §3`): greater at each start of the same
     /// identity. Unset, the Unix time in milliseconds at start; a node
     /// whose clock may go back can give a counter it keeps. An epoch that
-    /// goes back costs its early data a round trip, never a connection.
+    /// goes back never costs a connection.
     pub boot_epoch: Option<u64>,
+    /// Where the relay's static ML-KEM key is kept once fetched, so that the
+    /// first relay session after a restart does not ask for it again (the
+    /// cold opening, a round trip more). Written only when the key changes,
+    /// and only for a relay pinned with [`BoundPq::ExpectedHash`]; loaded at
+    /// each pinning, and used only when its hash is the location's. The key
+    /// is public. Not kept when `None`.
+    pub relay_key_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -183,6 +257,7 @@ impl Default for Config {
             socket_hook: None,
             resolver: None,
             boot_epoch: None,
+            relay_key_file: None,
         }
     }
 }
@@ -195,32 +270,62 @@ pub(crate) fn unix_millis() -> u64 {
         .map_or(1, |since| u64::try_from(since.as_millis()).unwrap_or(1))
 }
 
-/// Who may reach this node in a context.
-#[derive(Default)]
+/// Who may reach this node in a context, and how the upgrade authenticates
+/// each peer's static ML-KEM key (`PROTOCOL.md §3`). There is no default:
+/// every context names how it authenticates its peers, the ones it accepts
+/// and the ones it dials.
+///
+/// ```compile_fail,E0599
+/// let _ = convesso_tokio::Access::default();
+/// ```
 pub enum Access {
-    /// Every peer.
-    #[default]
-    Everyone,
-    /// The peers this policy admits, asked for each first contact.
+    /// Every peer, each authenticated as `pq` says, and so are the peers
+    /// this context dials.
+    Everyone {
+        /// How the upgrade authenticates every peer.
+        pq: BoundPq,
+    },
+    /// The peers this policy admits, asked for each first contact; its
+    /// acceptance names how each is authenticated, and
+    /// [`Admission::pq`] how each peer this context dials is.
     Admit(Box<dyn Admission + Send>),
-    /// This peer alone: a first contact from any other meets silence.
-    Bound(PeerId),
-    /// No one: the context is not served, and only dialled in.
-    DialOnly,
+    /// This peer alone, authenticated as `pq` says: a first contact from any
+    /// other meets silence.
+    Bound {
+        /// The peer.
+        peer: PeerId,
+        /// How the upgrade authenticates it.
+        pq: BoundPq,
+    },
+    /// No one: the context is not served, and only dialled in; the peers it
+    /// dials are authenticated as `pq` says.
+    DialOnly {
+        /// How the upgrade authenticates the peers this context dials.
+        pq: BoundPq,
+    },
 }
 
 impl std::fmt::Debug for Access {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Everyone => f.write_str("Everyone"),
+            Self::Everyone { pq } => f.debug_struct("Everyone").field("pq", pq).finish(),
             Self::Admit(_) => f.write_str("Admit(..)"),
-            Self::Bound(peer) => f.debug_tuple("Bound").field(peer).finish(),
-            Self::DialOnly => f.write_str("DialOnly"),
+            Self::Bound { peer, pq } => f
+                .debug_struct("Bound")
+                .field("peer", peer)
+                .field("pq", pq)
+                .finish(),
+            Self::DialOnly { pq } => f.debug_struct("DialOnly").field("pq", pq).finish(),
         }
     }
 }
 
-/// How to open a context.
+/// How to open a context: made with [`ContextOptions::new`], which takes the
+/// access, so that no context is opened without naming how it authenticates.
+///
+/// ```compile_fail
+/// let options = convesso_tokio::ContextOptions::default();
+/// ```
 #[derive(Debug)]
 pub struct ContextOptions {
     /// Who may reach this node in it.
@@ -237,23 +342,20 @@ pub struct ContextOptions {
     /// after data arrives, if they sent nothing since. A session can override
     /// it ([`Context::set_passive_keepalive`]). Off by default.
     pub passive_keepalive: bool,
-    /// Whether it carries early data: the first datagram to a peer with no
-    /// session travels in the first contact, and arrives as
-    /// [`ContextEvent::EarlyDatagram`], unconfirmed. Both sides of the
-    /// context must set it. Off by default.
-    pub early_data: bool,
 }
 
-impl Default for ContextOptions {
-    fn default() -> Self {
+impl ContextOptions {
+    /// Options with `access`, and the rest as by default: delivery to the
+    /// event stream, 256 events, no passive keepalive.
+    #[must_use]
+    pub fn new(access: Access) -> Self {
         Self {
-            access: Access::Everyone,
+            access,
             delivery: Delivery::Events,
             events: 256,
             #[cfg(feature = "stream")]
             max_message: None,
             passive_keepalive: false,
-            early_data: false,
         }
     }
 }
@@ -431,18 +533,12 @@ pub enum ContextEvent {
         /// The peer.
         peer: PeerId,
     },
-    /// A datagram that came in a peer's first contact, in a context that
-    /// carries early data, before the session with it is confirmed. It is
-    /// authenticated as the peer's, but **unconfirmed**: a replay of that
-    /// first contact delivers it again, and each attempt of the peer's dial
-    /// may deliver it. To the event stream whatever the context's delivery.
-    EarlyDatagram {
-        /// The peer.
-        peer: PeerId,
-        /// The data.
-        data: Vec<u8>,
-    },
     /// A datagram.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`]), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     Datagram {
         /// The peer.
         peer: PeerId,
@@ -460,7 +556,10 @@ pub enum ContextEvent {
         /// Whether the peer closed it.
         by_peer: bool,
     },
-    /// A dial failed; what it had queued is discarded.
+    /// A dial failed; what it had queued is discarded. Also raised, with the
+    /// upgrade's key mismatch, when a renewal answered as an opening came
+    /// with another static key than the session's: the session is closed
+    /// (`PROTOCOL.md §3`).
     ReopenFailed {
         /// The peer.
         peer: PeerId,
@@ -476,6 +575,11 @@ pub enum ContextEvent {
         path: PathKind,
     },
     /// A reliable message, whole and in order (feature `stream`).
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`]), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     #[cfg(feature = "stream")]
     Message {
         /// The peer.
@@ -521,6 +625,9 @@ pub struct Stats {
     /// Bytes waiting for the link now, at most [`LINK_QUEUE`] plus
     /// [`LINK_CONTROL_RESERVE`].
     pub link_queued_bytes: u64,
+    /// KEM operations the core asked for (`PROTOCOL.md §3`), answered at
+    /// once or on a blocking thread.
+    pub kem_operations: u64,
     /// Keep-alives read from the link.
     pub keepalives_received: u64,
     /// Relay links opened.
@@ -585,6 +692,8 @@ enum Command {
         oneshot::Sender<Result<(), NodeError>>,
     ),
     Binding(Name, PeerId, oneshot::Sender<Option<ChannelBinding>>),
+    PeerPqHash(Name, PeerId, oneshot::Sender<Option<[u8; 32]>>),
+    Vouch(Name, PeerId, ChannelBinding, oneshot::Sender<bool>),
     RelayUdpProven(oneshot::Sender<bool>),
     Receiver(Name, PeerId, oneshot::Sender<Result<Receiver, NodeError>>),
     #[cfg(feature = "stream")]
@@ -626,6 +735,7 @@ pub struct Node {
     room: Arc<Room>,
     local: SocketAddr,
     address: Address,
+    pq_key_hash: [u8; 32],
     dual_stack: bool,
     resolver: Option<Resolver>,
 }
@@ -674,6 +784,13 @@ impl Node {
         self.local
     }
 
+    /// The `pq_key_hash` of this node's static ML-KEM key: what a peer that
+    /// knows this node names in [`BoundPq::ExpectedHash`].
+    #[must_use]
+    pub const fn pq_key_hash(&self) -> [u8; 32] {
+        self.pq_key_hash
+    }
+
     /// Whether its one socket carries both families. A node bound to an IPv4
     /// address, or on a system without IPv6, carries IPv4 only.
     #[must_use]
@@ -711,7 +828,6 @@ impl Node {
             max_message: options.max_message,
             settings: Settings {
                 passive_keepalive: options.passive_keepalive,
-                early_data: options.early_data,
             },
         };
         self.answer(|reply| Command::Open(opening, reply)).await?;
@@ -1121,6 +1237,43 @@ impl Context {
         answer.await.map_err(|_| NodeError::Stopped)
     }
 
+    /// The `pq_key_hash` of the static ML-KEM key `peer` proved it holds in
+    /// this context's live session, when this context authenticates it
+    /// ([`BoundPq::ExpectedHash`] or [`BoundPq::VerifyUpperLayer`]). Under
+    /// `VerifyUpperLayer` the application checks it before it acts on any
+    /// data from the peer: the check is the application's. `None` without
+    /// such a session.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stopped`].
+    pub async fn peer_pq_hash(&self, peer: PeerId) -> Result<Option<[u8; 32]>, NodeError> {
+        let (reply, answer) = oneshot::channel();
+        self.ask(Command::PeerPqHash(self.name_of(), peer, reply))
+            .await?;
+        answer.await.map_err(|_| NodeError::Stopped)
+    }
+
+    /// Vouches for the session with `peer`: the application verified the peer
+    /// behind `binding`, the session's [`Self::channel_binding`], with its
+    /// [`Self::peer_pq_hash`] among what it checked. A session this context
+    /// opened under [`BoundPq::VerifyUpperLayer`] is closed if it is not
+    /// vouched for within 5 seconds of its opening, with
+    /// [`CLOSE_NOT_VOUCHED`](convesso_core::endpoint::CLOSE_NOT_VOUCHED); a
+    /// vouched session keeps its place against newcomers for a minimum stay
+    /// (`PROTOCOL.md §5`). Returns whether the session is vouched for: a
+    /// vouch for another binding than the live session's changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stopped`].
+    pub async fn vouch(&self, peer: PeerId, binding: [u8; 32]) -> Result<bool, NodeError> {
+        let (reply, answer) = oneshot::channel();
+        self.ask(Command::Vouch(self.name_of(), peer, binding, reply))
+            .await?;
+        answer.await.map_err(|_| NodeError::Stopped)
+    }
+
     /// Sends a reliable message to the peer at `to` (feature `stream`): it
     /// arrives whole, once and in order, or the channel is reset. Waits while
     /// the channel's send buffer is full.
@@ -1184,14 +1337,19 @@ impl Context {
     }
 }
 
-/// Starts a node for `identity`, with entropy from the operating system. It
-/// serves no context until the application opens one with [`Node::context`].
+/// Starts a node for `identity`, whose static ML-KEM key is `pq`, with
+/// entropy from the operating system. It serves no context until the
+/// application opens one with [`Node::context`].
 ///
 /// # Errors
 ///
 /// A [`StartError`].
-pub async fn start(identity: Identity, config: Config) -> Result<(Node, Events), StartError> {
-    start_with(identity, config, OsEntropy).await
+pub async fn start(
+    identity: Identity,
+    pq: PqKey,
+    config: Config,
+) -> Result<(Node, Events), StartError> {
+    start_with(identity, pq, config, OsEntropy).await
 }
 
 /// Starts a node with the given entropy source, which is checked first.
@@ -1201,10 +1359,11 @@ pub async fn start(identity: Identity, config: Config) -> Result<(Node, Events),
 /// A [`StartError`]: [`StartError::Entropy`] before anything else is done.
 pub async fn start_with<E: SystemEntropy>(
     identity: Identity,
+    pq: PqKey,
     config: Config,
     entropy: E,
 ) -> Result<(Node, Events), StartError> {
-    let (task, node, events) = build::<E, DefaultStream>(identity, config, entropy).await?;
+    let (task, node, events) = build::<E, DefaultStream>(identity, pq, config, entropy).await?;
     tokio::spawn(task.run());
     Ok((node, events))
 }
@@ -1222,6 +1381,7 @@ pub async fn start_with<E: SystemEntropy>(
 #[cfg(feature = "stream")]
 pub async fn start_with_stream<C, E>(
     identity: Identity,
+    pq: PqKey,
     config: Config,
     entropy: E,
 ) -> Result<(Node, Events), StartError>
@@ -1230,7 +1390,7 @@ where
     Channels<C>: Send,
     E: SystemEntropy,
 {
-    let (task, node, events) = build::<E, C>(identity, config, entropy).await?;
+    let (task, node, events) = build::<E, C>(identity, pq, config, entropy).await?;
     tokio::spawn(task.run());
     Ok((node, events))
 }
@@ -1239,6 +1399,7 @@ where
 /// caller, which knows the task can be sent to another thread.
 async fn build<E: SystemEntropy, C: Profile>(
     identity: Identity,
+    pq: PqKey,
     mut config: Config,
     mut entropy: E,
 ) -> Result<(Task<E, C>, Node, Events), StartError> {
@@ -1248,6 +1409,9 @@ async fn build<E: SystemEntropy, C: Profile>(
         .set_boot_epoch(config.boot_epoch.unwrap_or_else(unix_millis))
         .map_err(StartError::BootEpoch)?;
     let mut endpoint = Endpoint::<Server>::new(identity, &[]).map_err(StartError::Core)?;
+    let pq_key_hash = pq.pq_key_hash();
+    endpoint.set_pq_key(Some(pq_key_hash));
+    let mut keys = PeerKeys::new(PEER_KEYS);
     let clock = Clock::now();
     let hook = config.socket_hook.take();
     let (udp, dual_stack) =
@@ -1260,7 +1424,7 @@ async fn build<E: SystemEntropy, C: Profile>(
         Some(relay) if !relay.supported() => return Err(StartError::NoTls),
         Some(relay) => {
             endpoint
-                .pin_relay(relay.address, Instant::from_millis(0))
+                .pin_relay(relay.address, relay.pq, Instant::from_millis(0))
                 .map_err(StartError::Core)?;
             // A host that does not resolve yet is resolved again when the
             // relay is needed: the node runs meanwhile, on its other paths.
@@ -1274,12 +1438,20 @@ async fn build<E: SystemEntropy, C: Profile>(
     if let Some((primary, other)) = relay_udp {
         endpoint.set_relay_families(primary.is_ipv6(), other.is_some());
     }
+    let relay_key_saved = match (&config.relay, &config.relay_key_file) {
+        (Some(relay), Some(file)) => load_relay_key(file, relay, &mut keys),
+        _ => None,
+    };
     let (commands_tx, commands) = mpsc::channel(64);
     let (closes_tx, closes) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::channel(config.events.max(1));
     let room = Arc::new(Room::default());
     let task = Task {
         endpoint,
+        pq,
+        keys,
+        relay_key_file: config.relay_key_file.take(),
+        relay_key_saved,
         policies: Policies(HashMap::new()),
         contexts: HashMap::new(),
         entropy,
@@ -1324,6 +1496,7 @@ async fn build<E: SystemEntropy, C: Profile>(
             room: room.clone(),
             local,
             address,
+            pq_key_hash,
             dual_stack,
             resolver: config.resolver.take(),
         },
@@ -1470,13 +1643,43 @@ pub(crate) fn interface_addresses(port: u16, dual_stack: bool) -> Vec<SocketAddr
         .collect()
 }
 
+/// How many peers' static ML-KEM keys a node keeps (about 1.2 KB each).
+const PEER_KEYS: usize = 256;
+
+/// What answers a dial whose context names no way to authenticate the peer:
+/// a hash no key has, so that the upgrade fails rather than run without
+/// authentication. No open context reaches it.
+const NO_KEY: BoundPq = BoundPq::ExpectedHash([0; 32]);
+
+/// A context's policy, as the core's one admission asks it.
+enum Policy {
+    /// The application's.
+    Admit(Box<dyn Admission + Send>),
+    /// Every peer, as `pq` says; for a dial-only context, the peers it
+    /// dials.
+    Every(BoundPq),
+    /// One peer, as `pq` says.
+    Bound(PeerId, BoundPq),
+}
+
+impl From<Access> for Policy {
+    fn from(access: Access) -> Self {
+        match access {
+            Access::Everyone { pq } | Access::DialOnly { pq } => Self::Every(pq),
+            Access::Bound { peer, pq } => Self::Bound(peer, pq),
+            Access::Admit(policy) => Self::Admit(policy),
+        }
+    }
+}
+
 /// The core's one admission: each context's question goes to that context's
-/// policy; a context without one admits everyone (its access may still bind
-/// it to one peer, which the core checks first).
-struct Policies(HashMap<Name, Box<dyn Admission + Send>>);
+/// policy. A context bound to a peer is asked only about that peer (the core
+/// checks the binding first), and a dial-only one never, since the core
+/// does not serve it.
+struct Policies(HashMap<Name, Policy>);
 
 impl Policies {
-    fn of(&mut self, context: &[u8]) -> Option<&mut Box<dyn Admission + Send>> {
+    fn of(&mut self, context: &[u8]) -> Option<&mut Policy> {
         let context = Name::new(context).ok()?;
         self.0.get_mut(&context)
     }
@@ -1485,15 +1688,105 @@ impl Policies {
 impl Admission for Policies {
     fn admit(&mut self, peer: &PeerId, context: &[u8]) -> Decision {
         match self.of(context) {
-            Some(policy) => policy.admit(peer, context),
-            None => Decision::Accept { psk: None },
+            Some(Policy::Admit(policy)) => policy.admit(peer, context),
+            Some(Policy::Every(pq)) => Decision::Accept { psk: None, pq: *pq },
+            Some(Policy::Bound(bound, pq)) if bound == peer => {
+                Decision::Accept { psk: None, pq: *pq }
+            }
+            Some(Policy::Bound(..)) | None => Decision::Refuse {
+                code: RefusalCode::CAPACITY_EXHAUSTED,
+                psk: None,
+            },
         }
     }
 
     fn psk(&mut self, peer: &PeerId, context: &[u8]) -> Option<convesso_core::handshake::Psk> {
-        self.of(context)
-            .and_then(|policy| policy.psk(peer, context))
+        match self.of(context) {
+            Some(Policy::Admit(policy)) => policy.psk(peer, context),
+            _ => None,
+        }
     }
+
+    fn pq(&mut self, peer: &PeerId, context: &[u8]) -> BoundPq {
+        match self.of(context) {
+            Some(Policy::Admit(policy)) => policy.pq(peer, context),
+            Some(Policy::Every(pq)) => *pq,
+            Some(Policy::Bound(bound, pq)) if bound == peer => *pq,
+            Some(Policy::Bound(..)) | None => NO_KEY,
+        }
+    }
+}
+
+/// A static key received in an upgrade: when it is the pinned `relay`'s, by
+/// the hash its location names, it is held for the relay's sessions, and
+/// written to `file` once per key, for them after a restart.
+fn keep_relay_key(
+    relay: Option<&RelayLocation>,
+    ek: &[u8; EK_LEN],
+    keys: &mut PeerKeys,
+    file: Option<&std::path::Path>,
+    saved: &mut Option<[u8; 32]>,
+) {
+    let Some(relay) = relay else {
+        return;
+    };
+    let BoundPq::ExpectedHash(expected) = relay.pq else {
+        return;
+    };
+    let hash = convesso_core::pq::pq_key_hash(convesso_core::pq::ALG_ML_KEM_768, ek);
+    if hash != expected {
+        return;
+    }
+    keys.hold(ek);
+    keys.bind(relay.address.peer_id(), hash);
+    let Some(file) = file else {
+        return;
+    };
+    if *saved == Some(hash) {
+        return;
+    }
+    *saved = Some(hash);
+    let (file, ek) = (file.to_owned(), *ek);
+    tokio::task::spawn_blocking(move || {
+        // A failure costs the next start a round trip, nothing more.
+        let _ = save_relay_key(&file, &ek);
+    });
+}
+
+/// The relay's static key kept in `file`, held when its hash is the one
+/// `relay` names; returns that hash. A file that is missing, of another
+/// length, or of another key is ignored: the key is asked for, and the file
+/// written again once it comes.
+fn load_relay_key(
+    file: &std::path::Path,
+    relay: &RelayLocation,
+    keys: &mut PeerKeys,
+) -> Option<[u8; 32]> {
+    let BoundPq::ExpectedHash(expected) = relay.pq else {
+        return None;
+    };
+    let read = std::fs::read(file).ok()?;
+    let ek = <&[u8; EK_LEN]>::try_from(read.as_slice()).ok()?;
+    if convesso_core::pq::pq_key_hash(convesso_core::pq::ALG_ML_KEM_768, ek) != expected {
+        return None;
+    }
+    let hash = keys.hold(ek);
+    keys.bind(relay.address.peer_id(), hash);
+    Some(hash)
+}
+
+/// Writes the relay's static key into `file`, whole or not at all: a
+/// temporary file, then a rename. The key is public.
+fn save_relay_key(file: &std::path::Path, ek: &[u8; EK_LEN]) -> std::io::Result<()> {
+    let mut temporary = file.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, ek)?;
+    if let Err(error) = std::fs::rename(&temporary, file) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// An open context, as the task keeps it.
@@ -1782,23 +2075,19 @@ fn owned_event(event: Event<'_>) -> Owned {
                 Owned::Nothing
             }
         }
-        // Early data: the relay context's payloads never reach here.
-        Event::Payload {
-            peer,
-            context,
-            data,
-        } => Owned::Context(
-            context,
-            ContextEvent::EarlyDatagram {
-                peer,
-                data: data.to_vec(),
-            },
-        ),
     }
 }
 
 struct Task<E, C: Profile> {
     endpoint: Endpoint<Server>,
+    /// This node's static ML-KEM key.
+    pq: PqKey,
+    /// The peers' static keys seen.
+    keys: PeerKeys,
+    /// Where the relay's static key is kept, and the hash of the key written
+    /// there last.
+    relay_key_file: Option<PathBuf>,
+    relay_key_saved: Option<[u8; 32]>,
     /// Each context's policy, the core's one admission.
     policies: Policies,
     /// The open contexts.
@@ -1918,7 +2207,7 @@ fn held_key(event: &ContextEvent) -> Option<Held> {
         ContextEvent::PathChanged { peer, .. } => Held(peer, Kind::PathChanged),
         #[cfg(feature = "stream")]
         ContextEvent::ChannelReset { peer, .. } => Held(peer, Kind::ChannelReset),
-        ContextEvent::Datagram { .. } | ContextEvent::EarlyDatagram { .. } => return None,
+        ContextEvent::Datagram { .. } => return None,
         #[cfg(feature = "stream")]
         ContextEvent::Message { .. } => return None,
     })
@@ -1980,7 +2269,10 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 }
             };
             match wake {
-                Wake::Udp(Ok((len, from))) => self.udp_packet(len, from).await,
+                Wake::Udp(Ok((len, from))) => {
+                    self.udp_packet(len, from).await;
+                    self.answer_upgrades().await;
+                }
                 Wake::Udp(Err(_)) | Wake::CloseContext(None) => {}
                 Wake::Link(Ok(0) | Err(_)) => {
                     self.link = None;
@@ -2049,6 +2341,7 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             }
             if let Ok((len, from)) = self.udp.try_recv_from(&mut self.rx) {
                 self.udp_packet(len, from).await;
+                self.answer_upgrades().await;
                 took = true;
             }
             if !took {
@@ -2128,10 +2421,20 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 &mut self.out,
             ));
             self.execute(output, None).await;
+            self.answer_upgrades().await;
         }
         if closed {
             self.link = None;
             self.endpoint.relay_link_closed(now);
+        }
+    }
+
+    /// Drains the core before the next packet when the last one changed an
+    /// upgrade: the KEM operation it may ask for is answered, and the
+    /// upgrade's slot freed, before the next object of the peer's burst.
+    async fn answer_upgrades(&mut self) {
+        if self.endpoint.upgrades_changed() {
+            self.drain_core().await;
         }
     }
 
@@ -2291,6 +2594,20 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             Command::Binding(context, peer, reply) => {
                 let _ = reply.send(self.endpoint.channel_binding(&peer, context.as_bytes()));
             }
+            Command::Vouch(context, peer, binding, reply) => {
+                let vouched = self
+                    .endpoint
+                    .vouch(&peer, context.as_bytes(), &binding, now);
+                // What the channel held back for the vouch may leave.
+                #[cfg(feature = "stream")]
+                if vouched {
+                    self.channels.vouched(peer, context);
+                }
+                let _ = reply.send(vouched);
+            }
+            Command::PeerPqHash(context, peer, reply) => {
+                let _ = reply.send(self.endpoint.peer_pq_hash(&peer, context.as_bytes()));
+            }
             Command::Stats(reply) => {
                 let _ = reply.send(self.stats);
             }
@@ -2432,9 +2749,7 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             let _ = self.endpoint.close_context(&name, DROPPED);
             return Err(NodeError::Message(error));
         }
-        if let Access::Admit(policy) = access {
-            self.policies.0.insert(context, policy);
-        }
+        self.policies.0.insert(context, Policy::from(access));
         self.contexts.insert(
             context,
             Open {
@@ -2455,9 +2770,7 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
         }
         let core = core_access(&access);
         let previous = self.policies.0.remove(&context);
-        if let Access::Admit(policy) = access {
-            self.policies.0.insert(context, policy);
-        }
+        self.policies.0.insert(context, Policy::from(access));
         let result = self
             .endpoint
             .set_access(context.as_bytes(), core, code, &mut self.policies)
@@ -2919,9 +3232,49 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                     self.connecting = None;
                     self.link = None;
                 }
+                Poll::Kem(request) => self.kem(&request).await,
                 Poll::Wait(at) => return Some(at),
                 Poll::Idle => return None,
             }
+        }
+    }
+
+    /// Answers the KEM operation the core asked for (`PROTOCOL.md §3`), on
+    /// the task, before anything else reaches the core: the next object of
+    /// the peer's burst finds the core's slot free. The object goes into the
+    /// frame the core seals it in, and the answer's secrets are erased when
+    /// it is dropped.
+    async fn kem(&mut self, request: &KemRequest) {
+        self.stats.kem_operations += 1;
+        let input = self.endpoint.kem_input(request.handle);
+        if let Some(ek) = input.and_then(|input| <&[u8; EK_LEN]>::try_from(input).ok()) {
+            keep_relay_key(
+                self.relay.as_ref(),
+                ek,
+                &mut self.keys,
+                self.relay_key_file.as_deref(),
+                &mut self.relay_key_saved,
+            );
+        }
+        let result = crate::kem::answer(request, input, &self.pq, &mut self.keys, &mut self.out);
+        let now = self.now();
+        let output = self.endpoint.kem_done(
+            request.handle,
+            &result,
+            now,
+            &mut self.policies,
+            &mut self.entropy,
+            &mut self.out,
+        );
+        let owned = own(output);
+        self.execute(owned, None).await;
+    }
+
+    /// A session with `peer` in `context` is live: the key it proved to
+    /// hold is that peer's from now on.
+    fn learn_key(&mut self, peer: PeerId, context: Name) {
+        if let Some(hash) = self.endpoint.peer_pq_hash(&peer, context.as_bytes()) {
+            self.keys.bind(peer, hash);
         }
     }
 
@@ -2932,9 +3285,19 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
     fn set_relay(&mut self, relay: Option<Resolved>, now: Instant) -> Result<(), NodeError> {
         let address = relay.as_ref().map(|(location, ..)| location.address);
         let moved = self.relay.as_ref().map(|location| location.address) != address;
+        let pinned = relay
+            .as_ref()
+            .map(|(location, ..)| (location.address, location.pq));
+        let rebound = self.relay.as_ref().map(|location| location.pq) != pinned.map(|(_, pq)| pq);
         self.endpoint
-            .set_relay(address, now)
+            .set_relay(pinned, now)
             .map_err(NodeError::Relay)?;
+        if (moved || rebound)
+            && let (Some((location, _)), Some(file)) =
+                (relay.as_ref(), self.relay_key_file.as_ref())
+        {
+            self.relay_key_saved = load_relay_key(file, location, &mut self.keys);
+        }
         if moved {
             self.connecting = None;
             self.link = None;
@@ -3057,8 +3420,13 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             } => {
                 let now = self.now();
                 if connected {
-                    self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                    self.learn_key(peer, context);
+                    self.channels.session_opened(
+                        peer,
+                        context,
+                        self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                        &mut self.entropy,
+                    );
                 }
                 self.channels.handle_frame(peer, context, kind, &data, now);
                 if connected {
@@ -3072,10 +3440,17 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                 relayed,
                 connected,
             } => {
+                if connected {
+                    self.learn_key(peer, context);
+                }
                 #[cfg(feature = "stream")]
                 if connected {
-                    self.channels
-                        .session_opened(peer, context, &mut self.entropy);
+                    self.channels.session_opened(
+                        peer,
+                        context,
+                        self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                        &mut self.entropy,
+                    );
                 }
                 if self.per_peer(&context) {
                     if connected {
@@ -3097,6 +3472,9 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
             }
             Owned::Node(event) => self.emit_node(event),
             Owned::Context(context, event) => {
+                if let ContextEvent::Connected { peer } = event {
+                    self.learn_key(peer, context);
+                }
                 #[cfg(feature = "stream")]
                 match event {
                     ContextEvent::Closed { peer, code, .. } => {
@@ -3108,8 +3486,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
                     // A session's end, or a new one: the channel's
                     // incarnations retire (`PROTOCOL.md §8`).
                     ContextEvent::Connected { peer } => {
-                        self.channels
-                            .session_opened(peer, context, &mut self.entropy);
+                        self.channels.session_opened(
+                            peer,
+                            context,
+                            self.endpoint.awaits_vouch(&peer, context.as_bytes()),
+                            &mut self.entropy,
+                        );
                     }
                     ContextEvent::Idle { peer } => {
                         self.channels.session_idle(peer, context, &mut self.entropy);
@@ -3240,9 +3622,12 @@ impl<E: SystemEntropy, C: Profile> Task<E, C> {
 /// the core does not serve.
 const fn core_access(access: &Access) -> Option<handshake::Access> {
     match access {
-        Access::Everyone | Access::Admit(_) => Some(handshake::Access::Policy),
-        Access::Bound(peer) => Some(handshake::Access::Bound(*peer)),
-        Access::DialOnly => None,
+        Access::Everyone { .. } | Access::Admit(_) => Some(handshake::Access::Policy),
+        Access::Bound { peer, pq } => Some(handshake::Access::Bound {
+            peer: *peer,
+            pq: *pq,
+        }),
+        Access::DialOnly { .. } => None,
     }
 }
 
@@ -3432,5 +3817,85 @@ mod tests {
                 .all(|address| !address.ip().is_loopback())
         );
         std::println!("interfaces: {:?}", interface_addresses(7500, true));
+    }
+
+    /// An application's policy that admits everyone, and counts each
+    /// question.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl super::Admission for Counting {
+        fn admit(&mut self, _: &super::PeerId, _: &[u8]) -> super::Decision {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::Decision::Accept {
+                psk: None,
+                pq: super::BoundPq::EphemeralUnauthenticated,
+            }
+        }
+
+        fn psk(&mut self, _: &super::PeerId, _: &[u8]) -> Option<convesso_core::handshake::Psk> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+
+        fn pq(&mut self, _: &super::PeerId, _: &[u8]) -> super::BoundPq {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::BoundPq::EphemeralUnauthenticated
+        }
+    }
+
+    /// Scenario: the driver holds a context with the application's policy and
+    /// one open to everyone; a first contact for a context it does not hold,
+    /// named or empty, is refused, given no pre-shared key and no binding but
+    /// a key no one holds, and the policy is never asked. The contexts it
+    /// holds are answered as their access says.
+    #[test]
+    fn a_context_the_driver_does_not_hold_is_refused() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{Admission, BoundPq, Decision, NO_KEY, Name, Policies, Policy, RefusalCode};
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut table = std::collections::HashMap::new();
+        table.insert(
+            Name::new(b"served").unwrap(),
+            Policy::Admit(Box::new(Counting(asked.clone()))),
+        );
+        table.insert(
+            Name::new(b"everyone").unwrap(),
+            Policy::Every(BoundPq::EphemeralUnauthenticated),
+        );
+        let mut policies = Policies(table);
+        let mut key = [0u8; 32];
+        key[0] = 9;
+        let peer = super::PeerId::from_static(key).unwrap();
+        for context in [&b"unserved"[..], &b""[..]] {
+            assert_eq!(
+                policies.admit(&peer, context),
+                Decision::Refuse {
+                    code: RefusalCode::CAPACITY_EXHAUSTED,
+                    psk: None
+                },
+                "{context:?}"
+            );
+            assert_eq!(policies.psk(&peer, context), None, "{context:?}");
+            assert_eq!(policies.pq(&peer, context), NO_KEY, "{context:?}");
+        }
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            0,
+            "the policy is never asked"
+        );
+        let accept = Decision::Accept {
+            psk: None,
+            pq: BoundPq::EphemeralUnauthenticated,
+        };
+        assert_eq!(policies.admit(&peer, b"served"), accept);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(policies.admit(&peer, b"everyone"), accept);
+        assert_eq!(
+            policies.pq(&peer, b"everyone"),
+            BoundPq::EphemeralUnauthenticated
+        );
     }
 }

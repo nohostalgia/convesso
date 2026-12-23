@@ -20,8 +20,10 @@ use serde_json::Value;
 
 use super::*;
 use crate::handshake::{Decision, Psk, RefusalCode};
+use crate::pq::BoundPq;
 use crate::storage::Mcu;
 use crate::transport::{self, inner};
+use crate::upgrade::toy::ToyKem;
 
 // --- the harness ------------------------------------------------------------------
 
@@ -59,6 +61,8 @@ struct Policy {
     asked: usize,
     /// Peers refused with `REFUSED` whatever `decision` says.
     refuse: Vec<PeerId>,
+    /// How it authenticates every peer's static key.
+    pq: BoundPq,
 }
 
 /// The code `Policy` refuses its `refuse` list with.
@@ -78,6 +82,21 @@ impl Admission for Policy {
     fn psk(&mut self, _peer: &PeerId, _context: &[u8]) -> Option<Psk> {
         None
     }
+    fn pq(&mut self, _peer: &PeerId, _context: &[u8]) -> BoundPq {
+        self.pq
+    }
+}
+
+/// Polls `endpoint` as a driver does, running at once each KEM operation it
+/// asks for with the toy KEM; every node here has the same static key.
+fn poll_kem<C: Config>(
+    endpoint: &mut Endpoint<C>,
+    now: Instant,
+    policy: &mut impl Admission,
+    entropy: &mut impl Entropy,
+    out: &mut [u8],
+) -> Poll {
+    ToyKem::new([0; SEED_LEN]).poll(endpoint, now, policy, entropy, out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +106,6 @@ enum Ev {
     Datagram(Vec<u8>, Vec<u8>, bool),
     Closed(Vec<u8>, u16, bool),
     ReopenFailed(Vec<u8>, DialError),
-    Payload(Vec<u8>, Vec<u8>),
     /// A datagram that arrived through the relay.
     Relayed(Vec<u8>, Vec<u8>, bool),
     NotAtRelay(PeerId),
@@ -126,9 +144,6 @@ fn own(event: Event<'_>) -> Ev {
         Event::ReopenFailed { context, error, .. } => {
             Ev::ReopenFailed(context.as_bytes().to_vec(), error)
         }
-        Event::Payload { context, data, .. } => {
-            Ev::Payload(context.as_bytes().to_vec(), data.to_vec())
-        }
         Event::PeerNotAtRelay { peer } => Ev::NotAtRelay(peer),
         Event::ObservedAddress { link, address } => Ev::Observed(link, address),
         Event::RelayUnavailable { error } => Ev::RelayUnavailable(error),
@@ -159,7 +174,11 @@ impl Node {
         Self {
             endpoint: Endpoint::new(identity(key), &[b"session", b"other"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -181,7 +200,7 @@ impl Node {
     fn first_contacts_sent(&self) -> usize {
         self.sent
             .iter()
-            .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+            .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
             .count()
     }
 }
@@ -261,10 +280,13 @@ impl Net {
         let mut progressed = false;
         loop {
             let mut out = [0u8; 2048];
-            match node
-                .endpoint
-                .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut node.endpoint,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            ) {
                 Poll::Transmit { len, .. } => {
                     node.sent.push(out[..len].to_vec());
                     queue.push_back((a, out[..len].to_vec()));
@@ -277,7 +299,7 @@ impl Net {
                 Poll::OpenRelayLink | Poll::CloseRelayLink => {
                     panic!("no relay is pinned here")
                 }
-                Poll::Wait(_) | Poll::Idle => return progressed,
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => return progressed,
             }
         }
     }
@@ -481,10 +503,18 @@ fn a_receive_only_initiator_connects_with_a_keepalive() {
     net.connected();
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(net.b.events, vec![Ev::Connected(b"session".to_vec())]);
-    // A sent its first contact and its address, which confirms: 154 + 67
-    // bytes.
+    // A sent its first contact, its ephemeral key and its state under the
+    // classical keys, then its address, which confirms.
     let lens: Vec<usize> = net.a.sent.iter().map(Vec::len).collect();
-    assert_eq!(lens, vec![crate::handshake::FIRST_CONTACT_LEN, 67]);
+    assert_eq!(
+        lens,
+        vec![
+            crate::handshake::FIRST_CONTACT_LEN,
+            crate::upgrade::KEY_PACKET_LEN,
+            transport::OVERHEAD + crate::upgrade::STATE_LEN,
+            67
+        ]
+    );
     assert!(
         net.b
             .endpoint
@@ -508,8 +538,8 @@ fn the_address_confirms_and_the_first_datagram_follows() {
     assert_eq!(net.a.events, vec![Ev::Connected(b"session".to_vec())]);
     assert_eq!(
         net.a.sent.len(),
-        3,
-        "first contact, the address, then the datagram"
+        5,
+        "first contact, the upgrade's key and state, the address, then the datagram"
     );
 }
 
@@ -752,7 +782,20 @@ fn receiving_never_starts_a_handshake() {
         net.a_sends(b"x").unwrap();
     }
     assert_eq!(net.b.first_contacts_sent(), 0);
-    assert_eq!(net.b.sent.iter().filter(|p| p[1] == 0x04).count(), 0);
+    // B's transport packets are its answers in each upgrade and its
+    // confirmation, a keepalive under the session keys: nothing else.
+    let upgrade = [
+        crate::upgrade::CIPHERTEXT_PACKET_LEN,
+        transport::OVERHEAD + crate::upgrade::STATE_LEN,
+        transport::OVERHEAD,
+    ];
+    assert!(
+        net.b
+            .sent
+            .iter()
+            .filter(|p| p[1] == transport::TYPE_TRANSPORT)
+            .all(|p| upgrade.contains(&p.len()))
+    );
 }
 
 /// Scenario: keys past 180 s are not used.
@@ -1191,15 +1234,25 @@ fn malformed_closes_and_keepalives_are_ignored() {
     assert!(!net.b.events.iter().any(|e| matches!(e, Ev::Closed(..))));
 }
 
-/// Scenario: a reserved inner type is ignored, and refused as a replay.
+/// Scenario: a reserved inner type is ignored, and refused as a replay; so
+/// are an upgrade's object and state under the session keys, where no
+/// upgrade travels.
 #[test]
 fn a_reserved_inner_type_is_ignored_and_not_replayable() {
+    use crate::transport::ReplayWindow as _;
     let mut net = Net::new();
     net.a_sends(b"hello").unwrap();
     let events = net.b.events.len();
-    let packet = crafted(&mut net, 0x09, b"later");
-    assert_eq!(net.deliver(true, &packet), None);
-    assert_eq!(net.deliver(true, &packet), None);
+    let key = (net.a.peer_id(), ctx());
+    for inner_type in [inner::UPGRADE_OBJECT, inner::UPGRADE_STATE, 0x0B] {
+        let packet = crafted(&mut net, inner_type, b"later");
+        assert_eq!(net.deliver(true, &packet), None);
+        assert_eq!(net.deliver(true, &packet), None);
+        let session = net.b.endpoint.sessions.get(&key).unwrap();
+        let window = &session.current.as_ref().unwrap().window;
+        let counter = u64::from_le_bytes(packet[10..18].try_into().unwrap());
+        assert!(!window.may_accept(counter), "{inner_type:#x} accepted");
+    }
     assert_eq!(net.b.events.len(), events);
     // Scenario: a duplicate is refused (a datagram, delivered once).
     let datagram = crafted(&mut net, inner::DATAGRAM, b"once");
@@ -1486,10 +1539,13 @@ fn an_idle_month_sends_nothing() {
             let now = net.t();
             let node = if a { &mut net.a } else { &mut net.b };
             let mut out = [0u8; 2048];
-            match node
-                .endpoint
-                .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut node.endpoint,
+                now,
+                &mut node.policy,
+                &mut node.entropy,
+                &mut out,
+            ) {
                 Poll::Wait(at) => next = Some(next.map_or(at, |n: Instant| n.min(at))),
                 Poll::Idle => {}
                 other => panic!("nothing is due at rest, got {other:?}"),
@@ -1514,7 +1570,8 @@ fn an_idle_month_sends_nothing() {
     for node in [&mut net.a, &mut net.b] {
         let mut out = [0u8; 2048];
         assert_eq!(
-            node.endpoint.poll(
+            poll_kem(
+                &mut node.endpoint,
                 Instant::from_millis(month),
                 &mut node.policy,
                 &mut node.entropy,
@@ -2105,6 +2162,146 @@ fn a_peer_that_moves_is_followed_at_once() {
     );
 }
 
+/// B's probes in its session with A, by probing window: when each window
+/// began and the probes B sent in it, `step` acting on the link every 100 ms
+/// up to `until`. A's probes and answers never arrive.
+fn probes_by_window(until: u64, mut step: impl FnMut(&mut Net, u64)) -> Vec<(u64, u32)> {
+    let mut net = Net::new();
+    net.a_sends(b"hello").unwrap();
+    net.drop_to_a = true;
+    let key = (net.a.peer_id(), ctx());
+    let probes = |net: &Net| net.b.endpoint.sessions.get(&key).unwrap().paths.probes_sent;
+    let mut windows: Vec<(u64, u32)> = Vec::new();
+    let mut ms = 0;
+    while ms <= until {
+        net.now = ms;
+        let before = probes(&net);
+        step(&mut net, ms);
+        net.settle();
+        let paths = &net.b.endpoint.sessions.get(&key).unwrap().paths;
+        if let Some(window) = paths.window.get() {
+            let started = window.started.as_millis();
+            if windows.last().map(|w| w.0) != Some(started) {
+                windows.push((started, 0));
+            }
+        }
+        if let Some(last) = windows.last_mut() {
+            last.1 += probes(&net) - before;
+        }
+        ms += 100;
+    }
+    windows
+}
+
+/// A sends B a list of `addresses` of `generation`.
+fn list_to_b(net: &mut Net, generation: u16, addresses: &[std::string::String]) {
+    let addresses: Vec<&str> = addresses.iter().map(std::string::String::as_str).collect();
+    let packet = crafted(net, inner::CANDIDATES, &candidates(generation, &addresses));
+    net.settle_with(VecDeque::from([(true, packet)]));
+}
+
+/// `count` addresses from `first` on.
+fn addresses(first: u32, count: u32) -> Vec<std::string::String> {
+    (first..first + count)
+        .map(|n| format!("198.51.{}.{}:9", n / 200, n % 200 + 1))
+        .collect()
+}
+
+/// Scenario: a list of seven, then the same with an eighth, costs 40 probes,
+/// not 47: the seven are counted once in the window, and only the eighth
+/// gets rounds of its own.
+#[test]
+fn seven_and_then_one_make_40_probes() {
+    let windows = probes_by_window(4_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 7)),
+        300 => list_to_b(net, 2, &addresses(0, 8)),
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40)]);
+}
+
+/// Scenario: lists beyond the bound make no more than 40 probes a window. A
+/// sends B a list of 8 new addresses every 100 ms for a minute: each window
+/// counts at most 8 addresses, and a window opens at most every 30 s.
+#[test]
+fn lists_beyond_the_bound_make_no_more_than_40_probes_a_window() {
+    let windows = probes_by_window(60_000, |net, ms| {
+        let n = u32::try_from(ms / 100).unwrap();
+        list_to_b(net, u16::try_from(n + 1).unwrap(), &addresses(n * 8, 8));
+    });
+    assert!(windows.len() >= 2, "{windows:?}");
+    assert!(windows.iter().all(|w| w.1 <= 40), "{windows:?}");
+    assert!(
+        windows
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].0 >= 30_000)
+    );
+}
+
+/// Scenario: an unreachable peer with a fixed list costs no more probes. The
+/// same list again after `ATTEMPT_EVERY`, then a part of it, and B's own use
+/// of the session, open no window.
+#[test]
+fn the_same_list_again_makes_no_probe() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => list_to_b(net, 2, &addresses(0, 8)),
+        32_000 => list_to_b(net, 3, &addresses(0, 4)),
+        33_000 => net.b_replies(b"in use").unwrap(),
+        _ => {}
+    });
+    // B's use sends one probe, and only one: the check of the stale path it
+    // last heard A on, not an attempt.
+    assert_eq!(windows, [(0, 40 + 1)]);
+}
+
+/// Scenario: a list with a new address after `ATTEMPT_EVERY` opens a window,
+/// where the current candidates start again with 5 rounds.
+#[test]
+fn a_new_address_after_attempt_every_opens_a_window() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => list_to_b(net, 2, &addresses(1, 8)),
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40), (31_000, 40)]);
+}
+
+/// Scenario: a change of this endpoint's network opens a window: B's next use
+/// of the session probes the same list again from where B is now.
+#[test]
+fn a_change_of_the_local_network_opens_a_window() {
+    let windows = probes_by_window(40_000, |net, ms| match ms {
+        0 => list_to_b(net, 1, &addresses(0, 8)),
+        31_000 => {
+            let now = net.t();
+            net.b.endpoint.network_changed(now);
+            net.b_replies(b"from elsewhere").unwrap();
+        }
+        _ => {}
+    });
+    assert_eq!(windows, [(0, 40), (31_000, 40)]);
+}
+
+/// Scenario: a hostile peer alternating two lists of 8 addresses every
+/// 100 ms for 90 s costs no more than 40 probes a window, and windows at
+/// least 30 s apart.
+#[test]
+fn a_peer_alternating_two_lists_stays_within_40_probes_a_window() {
+    let windows = probes_by_window(90_000, |net, ms| {
+        let n = ms / 100;
+        let first = if n % 2 == 0 { 0 } else { 8 };
+        list_to_b(net, u16::try_from(n + 1).unwrap(), &addresses(first, 8));
+    });
+    assert!(windows.len() >= 2, "{windows:?}");
+    assert!(windows.iter().all(|w| w.1 <= 40), "{windows:?}");
+    assert!(
+        windows
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].0 >= 30_000)
+    );
+}
+
 /// What the core costs per datagram, sealing at one end and opening at the
 /// other, with no socket: a measurement, run on demand in release with
 /// `cargo test -p convesso-core --release --lib -- --ignored per_datagram --nocapture`.
@@ -2215,7 +2412,11 @@ fn a_context_served_while_running_admits_from_then_on() {
 fn one_context_more_than_the_profile_allows_is_refused() {
     let mut endpoint: Endpoint<Mcu> = Endpoint::new(identity(0), &[b"a", b"b", b"c"]).unwrap();
     endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
 
     let refused = endpoint.serve(b"d", Access::Policy);
@@ -2238,7 +2439,11 @@ fn one_context_more_than_the_profile_allows_is_refused() {
     // Pinning a relay takes a slot too.
     let mut full: Endpoint<Mcu> = Endpoint::new(identity(0), &[b"a", b"b", b"c", b"d"]).unwrap();
     assert_eq!(
-        full.pin_relay(*identity(4).address(), Instant::from_millis(0)),
+        full.pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0)
+        ),
         Err(ResponderError::TooManyContexts { capacity: 4 })
     );
     assert!(full.relay().is_none());
@@ -2256,14 +2461,19 @@ fn the_relay_context_and_a_duplicate_are_refused() {
         endpoint.set_context_settings(
             crate::relay::CONTEXT,
             Settings {
-                early_data: true,
-                ..Settings::default()
+                passive_keepalive: true,
             }
         ),
         Err(ResponderError::RelayContext)
     );
     assert_eq!(
-        endpoint.serve(b"session", Access::Bound(identity(1).peer_id())),
+        endpoint.serve(
+            b"session",
+            Access::Bound {
+                peer: identity(1).peer_id(),
+                pq: crate::pq::BoundPq::EphemeralUnauthenticated
+            }
+        ),
         Err(ResponderError::AlreadyServed)
     );
     assert_eq!(endpoint.contexts_served(), 1);
@@ -2328,7 +2538,11 @@ fn fifty_contexts_on_the_server_profile() {
         .set_hints(identity(0).peer_id(), &[&server_source], now)
         .unwrap();
     let mut policy = Policy {
-        decision: Decision::Accept { psk: None },
+        pq: BoundPq::EphemeralUnauthenticated,
+        decision: Decision::Accept {
+            psk: None,
+            pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+        },
         asked: 0,
         refuse: Vec::new(),
     };
@@ -2359,7 +2573,7 @@ fn fifty_contexts_on_the_server_profile() {
             matches!(
                 output,
                 Output::Transmit {
-                    len: RESPONSE_LEN,
+                    len: crate::handshake::RESPONSE_LEN,
                     ..
                 }
             ),
@@ -2443,10 +2657,13 @@ impl Mesh {
                 loop {
                     let mut out = [0u8; 2048];
                     let node = &mut self.nodes[i];
-                    match node
-                        .endpoint
-                        .poll(now, &mut node.policy, &mut node.entropy, &mut out)
-                    {
+                    match poll_kem(
+                        &mut node.endpoint,
+                        now,
+                        &mut node.policy,
+                        &mut node.entropy,
+                        &mut out,
+                    ) {
                         Poll::Transmit {
                             to: To::Direct(to),
                             len,
@@ -2457,7 +2674,7 @@ impl Mesh {
                             queue.push_back((i, to, packet));
                         }
                         Poll::Event(event) => node.events.push(own(event)),
-                        Poll::Wait(_) | Poll::Idle => break,
+                        Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
                         other => panic!("unexpected {other:?}"),
                     }
                     moved = true;
@@ -2666,7 +2883,10 @@ fn only_a_session_the_peer_reopened_is_judged() {
             .endpoint
             .set_access(
                 b"session",
-                Some(Access::Bound(somebody)),
+                Some(Access::Bound {
+                    peer: somebody,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                }),
                 0x0202,
                 &mut net.b.policy,
             )
@@ -2813,7 +3033,11 @@ impl Dialler {
         Self {
             endpoint: Endpoint::new(identity(key), &[b"session"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -2846,7 +3070,8 @@ impl Dialler {
         let mut sent = Vec::new();
         loop {
             let mut out = [0u8; 2048];
-            match self.endpoint.poll(
+            match poll_kem(
+                &mut self.endpoint,
                 Instant::from_millis(now),
                 &mut self.policy,
                 &mut self.entropy,
@@ -2929,7 +3154,11 @@ fn every_hint_is_tried_at_once() {
 fn a_dial_falls_back_from_every_hint_to_the_relay() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     let b_peer = identity(0).peer_id();
     let (h1, h2) = ([10, 0, 0, 7, 0, 1], [10, 0, 0, 8, 0, 1]);
@@ -2960,7 +3189,11 @@ fn a_dial_falls_back_from_every_hint_to_the_relay() {
 fn a_dial_without_hints_goes_through_the_relay_alone() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     let (first_to, _) = a.connect(0, 0);
     assert!(matches!(first_to, To::Relay(_)), "{first_to:?}");
@@ -3021,7 +3254,7 @@ fn a_response_to_an_attempt_no_longer_kept_is_ignored() {
         .a
         .sent
         .iter()
-        .filter(|p| p[0] == 0x01 && crate::handshake::messages::is_first_contact_type(p[1]))
+        .filter(|p| p[0] == 0x02 && crate::handshake::messages::is_first_contact_type(p[1]))
         .cloned()
         .collect();
     assert_eq!(attempts.len(), 5);
@@ -3092,7 +3325,8 @@ fn polled(dialler: &mut Dialler, now: u64) -> Vec<&'static str> {
     let mut seen = Vec::new();
     for _ in 0..64 {
         let mut out = [0u8; 2048];
-        match dialler.endpoint.poll(
+        match poll_kem(
+            &mut dialler.endpoint,
             Instant::from_millis(now),
             &mut dialler.policy,
             &mut dialler.entropy,
@@ -3104,7 +3338,7 @@ fn polled(dialler: &mut Dialler, now: u64) -> Vec<&'static str> {
             Poll::Event(Event::RelayUnavailable { .. }) => seen.push("unavailable"),
             Poll::Event(Event::RelayAvailable) => seen.push("available"),
             Poll::Event(_) => seen.push("event"),
-            Poll::Wait(_) | Poll::Idle => return seen,
+            Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => return seen,
         }
     }
     seen
@@ -3160,12 +3394,22 @@ fn the_old_relay_is_not_trusted_after_the_swap() {
     let (r1, r2) = (4, 3);
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(r1).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(r1).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     assert!(answers(&mut a, &relay_first_contact(r1, 1), 0));
 
     a.endpoint
-        .set_relay(Some(*identity(r2).address()), Instant::from_millis(10))
+        .set_relay(
+            Some((
+                *identity(r2).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(10),
+        )
         .unwrap();
     assert_eq!(a.endpoint.relay(), Some(identity(r2).peer_id()));
     assert!(!answers(&mut a, &relay_first_contact(r1, 1), 20), "silence");
@@ -3184,7 +3428,11 @@ fn the_old_relay_is_not_trusted_after_the_swap() {
 fn a_swap_is_not_unavailability() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
@@ -3192,7 +3440,13 @@ fn a_swap_is_not_unavailability() {
     let _ = polled(&mut a, 10);
 
     a.endpoint
-        .set_relay(Some(*identity(3).address()), Instant::from_millis(100))
+        .set_relay(
+            Some((
+                *identity(3).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(100),
+        )
         .unwrap();
     let after = polled(&mut a, 100);
     assert_eq!(after, vec!["close", "open"], "{after:?}");
@@ -3205,7 +3459,11 @@ fn a_swap_is_not_unavailability() {
 fn removing_the_relay_leaves_direct_paths_and_hints_only() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
@@ -3240,14 +3498,24 @@ fn removing_the_relay_leaves_direct_paths_and_hints_only() {
 fn pinning_the_same_relay_again_changes_nothing() {
     let mut a = Dialler::new(1);
     a.endpoint
-        .pin_relay(*identity(4).address(), Instant::from_millis(0))
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            Instant::from_millis(0),
+        )
         .unwrap();
     a.endpoint.set_reachable(true, Instant::from_millis(0));
     assert_eq!(polled(&mut a, 0), vec!["open"]);
     a.endpoint.relay_link_opened(Instant::from_millis(10));
     let before = polled(&mut a, 10);
     a.endpoint
-        .set_relay(Some(*identity(4).address()), Instant::from_millis(20))
+        .set_relay(
+            Some((
+                *identity(4).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+            )),
+            Instant::from_millis(20),
+        )
         .unwrap();
     assert!(
         !polled(&mut a, 20)
@@ -3273,7 +3541,11 @@ fn direct_session_used(validated: bool, used: bool) -> (Net, Key) {
     let mut net = Net::new();
     net.b
         .endpoint
-        .pin_relay(*identity(4).address(), net.t())
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            net.t(),
+        )
         .unwrap();
     net.a_sends(b"hello").unwrap();
     // A's list holds the address its packets come from; B's probes of it are
@@ -3320,11 +3592,13 @@ fn to_b_through_relay(net: &mut Net, packet: &[u8]) {
     // kept, its packets, which go to a relay not reached here, dropped.
     loop {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Event(event) => net.b.events.push(own(event)),
             Poll::Transmit { .. } => {}
             _ => break,
@@ -3353,11 +3627,13 @@ fn b_sends(net: &mut Net) -> (To, Vec<(To, Vec<u8>)>) {
     let mut after = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { to, len } => after.push((to, out[..len].to_vec())),
             Poll::Event(_) => {}
             _ => break,
@@ -3502,7 +3778,11 @@ fn a_network_change_sends_a_session_heard_directly_through_the_relay() {
     let mut net = Net::new();
     net.b
         .endpoint
-        .pin_relay(*identity(4).address(), net.t())
+        .pin_relay(
+            *identity(4).address(),
+            crate::pq::BoundPq::EphemeralUnauthenticated,
+            net.t(),
+        )
         .unwrap();
     net.a_sends(b"hello").unwrap();
     let (to, _) = b_sends(&mut net);
@@ -3529,11 +3809,13 @@ fn b_polled(net: &mut Net) -> Vec<To> {
     let mut sent = Vec::new();
     for _ in 0..16 {
         let mut out = [0u8; 2048];
-        match net
-            .b
-            .endpoint
-            .poll(now, &mut net.b.policy, &mut net.b.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.b.endpoint,
+            now,
+            &mut net.b.policy,
+            &mut net.b.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { to, .. } => sent.push(to),
             Poll::Event(_) => {}
             _ => break,
@@ -3579,12 +3861,20 @@ impl<C: Config> Waiting<C> {
     fn new(contexts: &[&[u8]]) -> Self {
         let mut endpoint = Endpoint::new(identity(1), contexts).unwrap();
         endpoint
-            .pin_relay(*identity(4).address(), Instant::from_millis(0))
+            .pin_relay(
+                *identity(4).address(),
+                crate::pq::BoundPq::EphemeralUnauthenticated,
+                Instant::from_millis(0),
+            )
             .unwrap();
         Self {
             endpoint,
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -3615,7 +3905,8 @@ impl<C: Config> Waiting<C> {
         for _ in 0..64 {
             let mut out = [0u8; 2048];
             if matches!(
-                self.endpoint.poll(
+                poll_kem(
+                    &mut self.endpoint,
                     Instant::from_millis(now),
                     &mut self.policy,
                     &mut self.entropy,
@@ -3626,10 +3917,6 @@ impl<C: Config> Waiting<C> {
                 return;
             }
         }
-    }
-
-    fn relay_session(&mut self) -> &mut SessionOf<C> {
-        self.endpoint.sessions.get_mut(&Self::relay_key()).unwrap()
     }
 
     fn relay_key() -> Key {
@@ -3673,7 +3960,7 @@ fn queued(frame: &[u8]) -> Queued {
     assert_eq!(frame[0], crate::relay::frame_type::FORWARD);
     let peer: [u8; 32] = frame[2..34].try_into().unwrap();
     match frame[34..36] {
-        [0x01, 0x01 | 0x05] => Queued::Attempt(peer, frame[40..72].try_into().unwrap()),
+        [0x02, 0x01] => Queued::Attempt(peer, frame[40..72].try_into().unwrap()),
         _ => Queued::Other(peer),
     }
 }
@@ -3682,38 +3969,32 @@ fn kinds(frames: &[Vec<u8>]) -> Vec<Queued> {
     frames.iter().map(|frame| queued(frame)).collect()
 }
 
-/// Scenario: the queue keeps the carried attempt and the newest. A dial to B
+/// Scenario: a dial's newer attempt replaces its earlier ones. A dial to B
 /// makes its attempts at 0, 1 and 3 s while the relay session has no keys:
-/// the attempt the relay session carries stays at the head, every first
-/// contact of the relay session carrying it, and only the newest of the
-/// others is behind it.
+/// the queue holds only the newest, in the place of the one before.
 #[test]
-fn the_queue_keeps_the_carried_attempt_and_the_newest() {
+fn a_dials_newer_attempt_replaces_its_earlier_ones() {
     let mut a: Waiting<Mcu> = Waiting::new(&[b"session"]);
     let b = *identity(2).peer_id().as_bytes();
     a.send(2, b"session", 0);
-    let first = a.queued();
-    assert!(a.relay_session().carried, "the wake carries it");
-    assert!(matches!(kinds(&first)[..], [Queued::Attempt(peer, _)] if peer == b));
+    let first = kinds(&a.queued());
+    assert!(matches!(first[..], [Queued::Attempt(peer, _)] if peer == b));
 
-    let mut seen = vec![kinds(&first)[0]];
+    let mut seen = vec![first[0]];
     for now in [1000, 3000] {
         a.poll(now);
-        let frames = a.queued();
-        assert!(a.relay_session().carried);
-        assert_eq!(frames[0], first[0], "the carried head stays, at {now} ms");
-        let kinds = kinds(&frames);
-        assert_eq!(kinds.len(), 2, "{kinds:?} at {now} ms");
-        assert!(matches!(kinds[1], Queued::Attempt(peer, _) if peer == b));
-        assert!(!seen.contains(&kinds[1]), "a new attempt at {now} ms");
-        seen.push(kinds[1]);
+        let kinds = kinds(&a.queued());
+        assert_eq!(kinds.len(), 1, "{kinds:?} at {now} ms");
+        assert!(matches!(kinds[0], Queued::Attempt(peer, _) if peer == b));
+        assert!(!seen.contains(&kinds[0]), "a new attempt at {now} ms");
+        seen.push(kinds[0]);
     }
 }
 
-/// Scenario: datagrams and other dials' attempts stay in the queue. Behind
-/// the carried head: a dial to C, a dial to B in another context, and a
-/// datagram for C. Each dial's new attempt takes its earlier one's place;
-/// the datagram, and the order, stay.
+/// Scenario: datagrams and other dials' attempts stay in the queue. A dial to
+/// B, a dial to C, a dial to B in another context, and a datagram for C. Each
+/// dial's new attempt takes its earlier one's place; the datagram, and the
+/// order, stay.
 #[test]
 fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     use crate::storage::Server;
@@ -3729,12 +4010,12 @@ fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     // A datagram for C, as a session with keys through the relay queues it.
     let mut datagram = vec![crate::relay::frame_type::FORWARD, 0x01];
     datagram.extend_from_slice(&c);
-    datagram.extend_from_slice(&[0x01, 0x04, 0, 0, 0, 0]);
+    datagram.extend_from_slice(&[0x02, 0x04, 0, 0, 0, 0]);
     datagram.extend_from_slice(&[0; 40]);
     a.queue_relay_frame(&datagram);
     let before = kinds(&a.queued());
     let [
-        head @ Queued::Attempt(..),
+        to_b @ Queued::Attempt(..),
         to_c @ Queued::Attempt(..),
         other @ Queued::Attempt(..),
         Queued::Other(_),
@@ -3746,31 +4027,34 @@ fn datagrams_and_other_dials_attempts_stay_in_the_queue() {
     a.poll(1000);
     let frames = a.queued();
     let after = kinds(&frames);
-    assert_eq!(after.len(), 5, "{after:?}");
-    assert_eq!(after[0], head, "the carried head stays");
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert!(matches!(after[0], Queued::Attempt(peer, _) if peer == b) && after[0] != to_b);
     assert!(matches!(after[1], Queued::Attempt(peer, _) if peer == c) && after[1] != to_c);
     assert!(matches!(after[2], Queued::Attempt(peer, _) if peer == b) && after[2] != other);
     assert_eq!(frames[3], datagram, "the datagram stays, in its place");
-    assert!(matches!(after[4], Queued::Attempt(peer, _) if peer == b) && after[4] != head);
-}
-
-/// With no carried head, the newest attempt takes the earliest one's place,
-/// the head included.
-#[test]
-fn with_no_carried_head_the_newest_takes_the_heads_place() {
-    let mut a: Waiting<Mcu> = Waiting::new(&[b"session"]);
-    a.send(2, b"session", 0);
-    let first = kinds(&a.queued());
-    a.relay_session().carried = false;
-    a.poll(1000);
-    let after = kinds(&a.queued());
-    assert_eq!(after.len(), 1, "{after:?}");
-    assert!(matches!(after[0], Queued::Attempt(..)) && after[0] != first[0]);
 }
 
 // --- peers met and gone -------------------------------------------------------------
 
 /// An endpoint of any profile, with what a test drives it with.
+/// Vouches, at `now`, for each of `endpoint`'s sessions that waits for a
+/// vouch, with its binding: what an application under `VerifyUpperLayer`
+/// does once it verified the peer.
+fn vouch_waiting<C: Config>(endpoint: &mut Endpoint<C>, now: Instant) {
+    let mut waiting = Vec::new();
+    endpoint.sessions.for_each(|key, session| {
+        if session.vouched_at.is_none()
+            && session.vouch_by.is_some()
+            && let Some(binding) = session.binding
+        {
+            waiting.push((*key, binding));
+        }
+    });
+    for ((peer, context), binding) in waiting {
+        assert!(endpoint.vouch(&peer, context.as_bytes(), &binding, now));
+    }
+}
+
 struct Peer<C: Config> {
     endpoint: Endpoint<C>,
     policy: Policy,
@@ -3784,7 +4068,11 @@ impl<C: Config> Peer<C> {
         Self {
             endpoint: Endpoint::new(identity, &[b"session"]).unwrap(),
             policy: Policy {
-                decision: Decision::Accept { psk: None },
+                pq: BoundPq::EphemeralUnauthenticated,
+                decision: Decision::Accept {
+                    psk: None,
+                    pq: crate::pq::BoundPq::EphemeralUnauthenticated,
+                },
                 asked: 0,
                 refuse: Vec::new(),
             },
@@ -3800,17 +4088,21 @@ impl<C: Config> Peer<C> {
 
     /// Everything the endpoint has to send at `now`; its events kept.
     fn drain(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        vouch_waiting(&mut self.endpoint, now);
         let mut sent = Vec::new();
         for _ in 0..100_000 {
             let mut out = [0u8; 2048];
-            match self
-                .endpoint
-                .poll(now, &mut self.policy, &mut self.entropy, &mut out)
-            {
+            match poll_kem(
+                &mut self.endpoint,
+                now,
+                &mut self.policy,
+                &mut self.entropy,
+                &mut out,
+            ) {
                 Poll::Transmit { len, .. } => sent.push(out[..len].to_vec()),
                 Poll::Event(event) => self.events.push(own(event)),
                 Poll::OpenRelayLink | Poll::CloseRelayLink => panic!("no relay here"),
-                Poll::Wait(_) | Poll::Idle => break,
+                Poll::Wait(_) | Poll::Idle | Poll::Kem(_) => break,
             }
         }
         sent
@@ -4186,42 +4478,41 @@ fn a_send_at_a_known_source_dials_there() {
 
 // --- context settings ------------------------------------------------------------------
 
-/// Settings given before a context is served, or after, make it accept a
-/// payload alike; the default takes it back; and a table full of settings
-/// refuses one more context.
+/// Settings given before a context is served, or after, hold alike; the
+/// default takes them back; and a table full of settings refuses one more
+/// context.
 #[test]
 fn context_settings_apply_whenever_given() {
-    let early = Settings {
-        early_data: true,
-        ..Settings::default()
+    let on = Settings {
+        passive_keepalive: true,
     };
     let mut endpoint: Endpoint<Mcu> = Endpoint::new(identity(0), &[]).unwrap();
     let name = |c: &[u8]| Context::new(c).unwrap();
 
-    endpoint.set_context_settings(b"before", early).unwrap();
+    endpoint.set_context_settings(b"before", on).unwrap();
     endpoint.serve(b"before", Access::Policy).unwrap();
-    assert!(endpoint.responder.accepts_payload(&name(b"before")));
+    assert_eq!(endpoint.settings_of(&name(b"before")), on);
 
     endpoint.serve(b"after", Access::Policy).unwrap();
-    assert!(!endpoint.responder.accepts_payload(&name(b"after")));
-    endpoint.set_context_settings(b"after", early).unwrap();
-    assert!(endpoint.responder.accepts_payload(&name(b"after")));
+    assert_eq!(endpoint.settings_of(&name(b"after")), Settings::default());
+    endpoint.set_context_settings(b"after", on).unwrap();
+    assert_eq!(endpoint.settings_of(&name(b"after")), on);
     endpoint
         .set_context_settings(b"after", Settings::default())
         .unwrap();
-    assert!(!endpoint.responder.accepts_payload(&name(b"after")));
+    assert_eq!(endpoint.settings_of(&name(b"after")), Settings::default());
 
     // A dial-only context keeps its settings too; the profile holds four.
-    endpoint.set_context_settings(b"dial-a", early).unwrap();
-    endpoint.set_context_settings(b"dial-b", early).unwrap();
-    endpoint.set_context_settings(b"dial-c", early).unwrap();
+    endpoint.set_context_settings(b"dial-a", on).unwrap();
+    endpoint.set_context_settings(b"dial-b", on).unwrap();
+    endpoint.set_context_settings(b"dial-c", on).unwrap();
     assert_eq!(
-        endpoint.set_context_settings(b"dial-d", early),
+        endpoint.set_context_settings(b"dial-d", on),
         Err(ResponderError::TooManyContexts { capacity: 4 })
     );
     // Closing a context frees its settings.
     endpoint.close_context(b"before", 1).unwrap();
-    endpoint.set_context_settings(b"dial-d", early).unwrap();
+    endpoint.set_context_settings(b"dial-d", on).unwrap();
 }
 
 /// How many keepalives (35-byte transport packets) `node` sends at `now`.
@@ -4239,7 +4530,6 @@ fn a_contexts_default_applies_to_every_session() {
     let mut b: Peer<Mcu> = Peer::new(identity(0), b_source, 200);
     let on = Settings {
         passive_keepalive: true,
-        ..Settings::default()
     };
     b.endpoint.set_context_settings(b"session", on).unwrap();
     let start = Instant::from_millis(0);
@@ -4265,7 +4555,6 @@ fn an_override_lasts_for_its_session_only() {
     let mut net = Net::new();
     let on = Settings {
         passive_keepalive: true,
-        ..Settings::default()
     };
     net.b.endpoint.set_context_settings(b"session", on).unwrap();
     let a = net.a.peer_id();
@@ -4294,45 +4583,23 @@ fn an_override_lasts_for_its_session_only() {
     assert_eq!(net.b.sent.len(), sent + 1, "the default again");
 }
 
-// --- early data ------------------------------------------------------------------------
+// --- no early data -----------------------------------------------------------------------
 
-fn early_data(net: &mut Net) {
-    let early = Settings {
-        early_data: true,
-        ..Settings::default()
-    };
-    for node in [&mut net.a, &mut net.b] {
-        node.endpoint
-            .set_context_settings(b"session", early)
-            .unwrap();
-    }
-}
-
-fn payloads(node: &Node) -> Vec<Vec<u8>> {
-    node.events
-        .iter()
-        .filter_map(|e| match e {
-            Ev::Payload(_, data) => Some(data.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Scenario: early data reaches the peer in the first contact, before the
-/// connection, and is not sent again under the keys.
+/// Scenario: a first contact carries nothing but the handshake. The first
+/// datagram to a peer waits in the queue, and arrives once, under the keys,
+/// after the connection.
 #[test]
-fn early_data_reaches_the_peer_in_the_first_contact() {
+fn the_first_datagram_leaves_under_the_keys() {
     let mut net = Net::new();
-    early_data(&mut net);
     net.a_sends(b"hello").unwrap();
-    assert_eq!(net.a.sent[0][..2], [0x01, 0x05]);
-    assert_eq!(payloads(&net.b), vec![b"hello".to_vec()]);
-    assert!(net.b_datagrams().is_empty(), "not sent again");
-    let payload = net
+    assert_eq!(net.a.sent[0][..2], [0x02, 0x01]);
+    assert_eq!(net.a.sent[0].len(), crate::handshake::FIRST_CONTACT_LEN);
+    assert_eq!(net.b_datagrams(), vec![b"hello".to_vec()]);
+    let datagram = net
         .b
         .events
         .iter()
-        .position(|e| matches!(e, Ev::Payload(..)))
+        .position(|e| matches!(e, Ev::Datagram(_, d, _) if d.as_slice() == b"hello"))
         .unwrap();
     let connected = net
         .b
@@ -4340,66 +4607,7 @@ fn early_data_reaches_the_peer_in_the_first_contact() {
         .iter()
         .position(|e| matches!(e, Ev::Connected(_) | Ev::Datagram(_, _, true)))
         .unwrap();
-    assert!(payload < connected, "{:?}", net.b.events);
-    // The next datagram goes under the keys.
-    net.a_sends(b"next").unwrap();
-    assert_eq!(net.b_datagrams(), vec![b"next".to_vec()]);
-}
-
-/// Scenario: without the declaration, no payload is sent.
-#[test]
-fn without_early_data_no_payload_is_sent() {
-    let mut net = Net::new();
-    net.a_sends(b"hello").unwrap();
-    assert_eq!(net.a.sent[0][..2], [0x01, 0x01]);
-    assert!(payloads(&net.b).is_empty());
-    assert_eq!(net.b_datagrams(), vec![b"hello".to_vec()]);
-}
-
-/// Scenario: a datagram too large for a first contact waits for the keys.
-#[test]
-fn a_datagram_too_large_for_a_first_contact_waits() {
-    let mut net = Net::new();
-    early_data(&mut net);
-    // A 1,000-byte path: 900 bytes fit a transport packet, not a first contact.
-    let large = vec![7u8; 900];
-    let address = net.b.address();
-    let mut out = [0u8; 2048];
-    let Ok(Output::Transmit { len, .. }) = net.a.endpoint.send(
-        Target::Address(&address),
-        b"session",
-        &large,
-        1_000,
-        net.t(),
-        &mut net.a.policy,
-        &mut net.a.entropy,
-        &mut out,
-    ) else {
-        panic!("a first contact");
-    };
-    assert_eq!(out[..2], [0x01, 0x01]);
-    net.settle_with(VecDeque::from([(true, out[..len].to_vec())]));
-    assert!(payloads(&net.b).is_empty());
-    assert_eq!(net.b_datagrams(), vec![large]);
-}
-
-/// A dial whose first five attempts are all admitted hands the payload over at
-/// most once per attempt, and the datagram is never sent again.
-#[test]
-fn early_data_arrives_at_most_once_per_attempt() {
-    let mut net = Net::new();
-    early_data(&mut net);
-    net.drop_to_a = true;
-    net.a_sends(b"hello").unwrap();
-    net.at(1);
-    net.at(3);
-    net.at(5);
-    net.drop_to_a = false;
-    net.at(7);
-    let delivered = payloads(&net.b).len();
-    assert!((1..=5).contains(&delivered), "{delivered}");
-    assert!(net.b_datagrams().is_empty());
-    assert!(net.a.events.iter().any(|e| matches!(e, Ev::Connected(_))));
+    assert!(connected <= datagram, "{:?}", net.b.events);
 }
 
 #[cfg(feature = "ed25519-seed")]
@@ -4562,6 +4770,59 @@ fn an_endpoint_started_in_place_opens_a_session() {
     assert_eq!(datagrams(&a.events), vec![b"to a".to_vec()]);
 }
 
+/// Scenario: an endpoint built from its empty state and started with one
+/// context meets a first contact for a context it never registered, named or
+/// empty, with silence: no answer, no admission asked, nothing pending, no
+/// upgrade. A free slot of the contexts' table is all zero bytes, the empty
+/// name and [`Access::Policy`]; it serves nothing.
+#[test]
+fn a_first_contact_to_an_unregistered_context_meets_silence() {
+    let now = Instant::from_millis(0);
+    // The context served last: the same first contact is answered.
+    for context in [&b"unserved"[..], &b""[..], &b"session"[..]] {
+        let served = context == b"session";
+        let mut a: Peer<Mcu> = Peer::new(identity(0), [192, 0, 2, 1, 0x1f, 0x40], 1);
+        let mut b: Peer<Mcu> = Peer::new(identity(1), [192, 0, 2, 2, 0x1f, 0x40], 2);
+        b.endpoint = Endpoint::EMPTY;
+        b.endpoint.start(identity(1), &[b"session"]).unwrap();
+        assert_eq!(b.endpoint.serves(context), served);
+        let b_address = b.address();
+        a.endpoint
+            .set_hints(b_address.peer_id(), &[&b.source], now)
+            .unwrap();
+        let mut out = [0u8; 2048];
+        let first = match a
+            .endpoint
+            .send(
+                Target::Address(&b_address),
+                context,
+                b"hello",
+                PATH,
+                now,
+                &mut a.policy,
+                &mut a.entropy,
+                &mut out,
+            )
+            .unwrap()
+        {
+            Output::Transmit { len, .. } => out[..len].to_vec(),
+            _ => panic!("the first contact goes out at once"),
+        };
+        let answer = b.take(&first, a.source, now);
+        if served {
+            assert!(answer.is_some(), "the context served answers");
+            assert_eq!(b.policy.asked, 1);
+            continue;
+        }
+        assert_eq!(answer, None, "{context:?}");
+        assert!(b.events.is_empty(), "{context:?}");
+        assert_eq!(b.policy.asked, 0, "{context:?}: admission is not asked");
+        assert_eq!(b.endpoint.responder.pending_count(), 0, "{context:?}");
+        assert_eq!(b.endpoint.upgrades.len(), 0, "{context:?}");
+        assert!(b.drain(now).is_empty(), "{context:?}");
+    }
+}
+
 /// Scenario: an endpoint not started is silent: it answers no first contact,
 /// polls idle, and refuses every send.
 #[test]
@@ -4581,8 +4842,13 @@ fn an_endpoint_not_started_is_silent() {
     assert!(b.drain(now).is_empty());
     let mut out = [0u8; 2048];
     assert_eq!(
-        b.endpoint
-            .poll(now, &mut b.policy, &mut b.entropy, &mut out),
+        poll_kem(
+            &mut b.endpoint,
+            now,
+            &mut b.policy,
+            &mut b.entropy,
+            &mut out
+        ),
         Poll::Idle
     );
     let a_address = a.address();
@@ -4634,6 +4900,7 @@ fn a_start_refused_changes_nothing() {
 
 mod room;
 mod signal;
+mod upgrade;
 
 // --- the initiator's address -------------------------------------------------------------
 
@@ -4830,11 +5097,13 @@ fn first_contacts_of_a(net: &mut Net, queue: &mut VecDeque<(bool, Vec<u8>)>) -> 
     let mut caught = Vec::new();
     loop {
         let mut out = [0u8; 2048];
-        match net
-            .a
-            .endpoint
-            .poll(now, &mut net.a.policy, &mut net.a.entropy, &mut out)
-        {
+        match poll_kem(
+            &mut net.a.endpoint,
+            now,
+            &mut net.a.policy,
+            &mut net.a.entropy,
+            &mut out,
+        ) {
             Poll::Transmit { len, .. } => {
                 let packet = out[..len].to_vec();
                 net.a.sent.push(packet.clone());
@@ -4946,14 +5215,13 @@ fn an_opening_turned_into_a_renewal_in_transit_is_silent() {
 
 // --- freshness, end to end --------------------------------------------------------------
 
-/// Scenario: a stale initiator's datagram is not lost. A sends early data
-/// under an ordered epoch; A restarts with a lower epoch and sends again
-/// while B remembers the newer one. B answers `00 01 00` and hands nothing
-/// over unconfirmed; the datagram arrives once, under the session's keys.
+/// Scenario: a stale initiator's datagram is not lost. A sends under an
+/// ordered epoch; A restarts with a lower epoch and sends again while B
+/// remembers the newer one. B's pending handshake is stale until A confirms
+/// it; the datagram arrives once, under the session's keys.
 #[test]
 fn a_stale_initiators_datagram_is_not_lost() {
     let mut net = Net::new();
-    early_data(&mut net);
     net.a
         .endpoint
         .identity()
@@ -4961,11 +5229,7 @@ fn a_stale_initiators_datagram_is_not_lost() {
         .set_boot_epoch(2_000)
         .unwrap();
     net.a_sends(b"first").unwrap();
-    assert!(
-        net.b
-            .events
-            .contains(&Ev::Payload(b"session".to_vec(), b"first".to_vec()))
-    );
+    assert!(net.b_datagrams().contains(&b"first".to_vec()));
     // A restarts, its epoch set back, while B's session is gone.
     net.at(400);
     let source = net.a.source;
@@ -4980,17 +5244,7 @@ fn a_stale_initiators_datagram_is_not_lost() {
         .unwrap()
         .set_boot_epoch(1_000)
         .unwrap();
-    early_data(&mut net);
-    let payloads = |net: &Net| {
-        net.b
-            .events
-            .iter()
-            .filter(|e| matches!(e, Ev::Payload(..)))
-            .count()
-    };
-    let before = payloads(&net);
     net.a_sends(b"second").unwrap();
-    assert_eq!(payloads(&net), before, "no unconfirmed hand-over");
     let delivered = net
         .b
         .events

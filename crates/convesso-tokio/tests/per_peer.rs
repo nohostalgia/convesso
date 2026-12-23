@@ -22,8 +22,9 @@ use convesso_relay::{Admit, Config as RelayConfig, Open, Policy, Relay};
 use convesso_stream::Reason;
 use convesso_tokio::entropy::OsEntropy;
 use convesso_tokio::{
-    Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery, ELEMENT_COST, Events,
-    Node, NodeError, NodeEvent, Received, Receiver, RelayLocation, SessionClosed, Stats,
+    Access, BoundPq, Config, Context, ContextEvent, ContextEvents, ContextOptions, Delivery,
+    ELEMENT_COST, Events, Node, NodeError, NodeEvent, PqKey, Received, Receiver, RelayLocation,
+    SessionClosed, Stats,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
@@ -36,6 +37,10 @@ const PER_PEER: Delivery = Delivery::PerPeer {
 
 fn identity(seed: u8) -> Identity {
     Identity::from_ed25519_seed(&[seed; 32]).unwrap()
+}
+
+fn pq_key(seed: u8) -> convesso_tokio::PqKey {
+    PqKey::from_seed(&[seed; 64]).unwrap()
 }
 
 async fn relay() -> RelayLocation {
@@ -61,17 +66,26 @@ async fn relay_with<P: Policy + Send + 'static>(policy: P) -> RelayLocation {
             break (udp, listener, port);
         }
     };
+    let relay_pq = PqKey::from_seed(&[0xee; 64]).unwrap();
+    let relay_pq_hash = relay_pq.pq_key_hash();
     let relay = Relay::new(
         identity,
+        relay_pq_hash,
         policy,
         OsEntropy,
         RelayConfig::default(),
         convesso_core::time::Instant::from_millis(0),
     )
     .unwrap();
-    tokio::spawn(convesso_tokio::relay_server::serve(relay, udp, listener));
+    tokio::spawn(convesso_tokio::relay_server::serve(
+        relay,
+        convesso_tokio::relay_server::RelayKeys::new(relay_pq),
+        udp,
+        listener,
+    ));
     RelayLocation {
         address,
+        pq: BoundPq::ExpectedHash(relay_pq_hash),
         host: format!("127.0.0.1:{port}"),
         tls: false,
     }
@@ -133,6 +147,7 @@ async fn node(
 ) -> (N, ContextEvents) {
     let (node, node_events) = convesso_tokio::start(
         identity(seed),
+        pq_key(seed),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             relay: relay.cloned(),
@@ -148,7 +163,9 @@ async fn node(
             ContextOptions {
                 delivery,
                 events,
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await
@@ -206,6 +223,7 @@ async fn message(receiver: &Receiver) -> Vec<u8> {
 async fn a_message_budget_too_small_is_refused_when_the_context_opens() {
     let (node, _events) = convesso_tokio::start(
         identity(1),
+        pq_key(1),
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Config::default()
@@ -221,7 +239,9 @@ async fn a_message_budget_too_small_is_refused_when_the_context_opens() {
                     messages: 262_144,
                     datagrams: 64_000,
                 },
-                ..ContextOptions::default()
+                ..ContextOptions::new(Access::Everyone {
+                    pq: BoundPq::EphemeralUnauthenticated,
+                })
             },
         )
         .await;
@@ -241,7 +261,9 @@ async fn a_message_budget_too_small_is_refused_when_the_context_opens() {
         b"app",
         ContextOptions {
             delivery: PER_PEER,
-            ..ContextOptions::default()
+            ..ContextOptions::new(Access::Everyone {
+                pq: BoundPq::EphemeralUnauthenticated,
+            })
         },
     )
     .await

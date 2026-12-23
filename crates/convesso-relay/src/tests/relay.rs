@@ -83,12 +83,12 @@ fn a_client_cannot_claim_another_sender() {
     let mut world = connected(Config::default(), 3);
     let b = world.clients[1].peer_id();
     let events = world.clients[1].events.len();
-    let mut fake = vec![0x01, 0x04];
+    let mut fake = vec![0x02, 0x04];
     fake.extend_from_slice(&[0x5a; 60]);
     forward_raw(&mut world, 0, b, &fake);
     // A first contact claiming to be from C, which C never sent.
-    let mut first = vec![0x01, 0x01];
-    first.extend_from_slice(&[0x33; 132]);
+    let mut first = vec![0x02, 0x01];
+    first.extend_from_slice(&[0x33; 152]);
     forward_raw(&mut world, 0, b, &first);
     world.run_for(1000);
     assert_eq!(world.clients[1].events.len(), events);
@@ -102,7 +102,7 @@ fn a_relay_cannot_forge_a_peers_packet() {
     let b = *world.clients[1].peer_id().as_bytes();
     let events = world.clients[1].events.len();
     let now = world.instant();
-    let mut forged = vec![0x01, 0x04];
+    let mut forged = vec![0x02, 0x04];
     forged.extend_from_slice(&[0x77; 80]);
     world.relay.forward(a, b, &forged, now);
     world.relay_actions();
@@ -116,9 +116,9 @@ fn an_unauthenticated_sender_learns_nothing() {
     let mut world = connected(Config::default(), 2);
     world.run_for(1000);
     let before = world.relay_udp_sent.len();
-    let mut transport = vec![0x01, 0x04];
+    let mut transport = vec![0x02, 0x04];
     transport.extend_from_slice(&[0x10; 80]);
-    for packet in [vec![0xAA; 50], transport, vec![0x01, 0x01, 0x02], vec![]] {
+    for packet in [vec![0xAA; 50], transport, vec![0x02, 0x01, 0x02], vec![]] {
         world.inject_udp(attacker(), &packet);
     }
     world.run_for(500);
@@ -281,7 +281,7 @@ fn a_register_for_another_key_is_refused() {
     .unwrap();
     let now = world.instant();
     let from = crate::Dest::Udp(world.clients[0].nat);
-    world.relay.frame(a, &bytes[..len], false, from, now);
+    world.relay.frame(a, &bytes[..len], from, now);
     assert_eq!(world.relay.clients[a.as_bytes()].address, None);
 }
 
@@ -397,8 +397,8 @@ fn a_recipient_is_shielded_from_a_handshake_flood() {
             .iter()
             .filter(|(to, _)| *to == world.clients[1].nat)
             .count();
-    let mut first = vec![0x01, 0x01];
-    first.extend_from_slice(&[0x44; 132]);
+    let mut first = vec![0x02, 0x01];
+    first.extend_from_slice(&[0x44; 152]);
     for _ in 0..30 {
         forward_raw(&mut world, 0, b, &first);
     }
@@ -606,9 +606,7 @@ fn a_question_about_the_observed_address_is_answered() {
     };
     let len = relay::encode(&question, &mut bytes).unwrap();
     world.relay.reported = false;
-    world
-        .relay
-        .frame(a, &bytes[..len], false, from, world.instant());
+    world.relay.frame(a, &bytes[..len], from, world.instant());
     world.relay_actions();
     world.run_for(500);
     assert_eq!(observed(&world), before + 1);

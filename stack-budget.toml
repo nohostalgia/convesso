@@ -30,86 +30,88 @@ targets = '^<(?!core::|convesso_)\S+ as convesso_embassy::rng::SecureRng>::try_f
 
 [[indirect]]
 name = 'an application admission policy'
-callers = ' as convesso_core::handshake::Admission>::(admit|psk)$'
-targets = '^<(?!convesso_)[^ ]+ as convesso_core::handshake::Admission>::(admit|psk)$'
+callers = ' as convesso_core::handshake::Admission>::(admit|psk|pq)$'
+targets = '^<(?!convesso_)[^ ]+ as convesso_core::handshake::Admission>::(admit|psk|pq)$'
 optional = true
 
 ["reference-embassy/riscv32imc-unknown-none-elf"]
-"main" = 12416
-"task application" = 12368
-"task driver" = 10704
+"main" = 26576
+"start" = 2640
+"task application" = 11248
+"task driver" = 26528
 "task network" = 3200
 
 ["reference-embassy/riscv32imc-unknown-none-elf".indirect]
-"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 1
-"<convesso_core::endpoint::Roomy<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, <convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::first_contact<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::{closure#1}> as convesso_core::handshake::Admission>::admit" = 1
+"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 2
+"<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>> as convesso_core::handshake::Admission>::admit" = 1
 "<convesso_embassy::net::NetDatagrams as convesso_embassy::socket::Datagrams>::send_to::{closure#0}" = 9
 "<convesso_embassy::net::NetStream as embedded_io_async::Write>::write::{closure#0}" = 1
+"<convesso_embassy::net::NetStream>::new" = 2
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::send_target::{closure#0}" = 2
 "<convesso_embassy::node::Inner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>::deliver" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::link_gone::{closure#0}" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::run::{closure#0}" = 7
+"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces, reference_embassy::Flash>>::link_gone::{closure#0}" = 1
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference-embassy/thumbv7em-none-eabihf"]
-"main" = 12032
-"task application" = 12008
-"task driver" = 10432
+"main" = 26552
+"start" = 2712
+"task application" = 10792
+"task driver" = 26528
 "task network" = 3240
 
 ["reference-embassy/thumbv7em-none-eabihf".indirect]
-"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 1
-"<convesso_core::endpoint::Roomy<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, <convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::first_contact<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::{closure#1}> as convesso_core::handshake::Admission>::admit" = 1
+"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 2
+"<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>> as convesso_core::handshake::Admission>::admit" = 1
 "<convesso_embassy::net::NetDatagrams as convesso_embassy::socket::Datagrams>::send_to::{closure#0}" = 9
 "<convesso_embassy::net::NetStream as embedded_io_async::Write>::write::{closure#0}" = 1
+"<convesso_embassy::net::NetStream>::new" = 2
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::send_target::{closure#0}" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::run::{closure#0}" = 5
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference-stream/riscv32imc-unknown-none-elf"]
-"main" = 12432
-"start" = 2384
-"task application" = 12384
-"task driver" = 10688
+"main" = 26704
+"start" = 2640
+"task application" = 11536
+"task driver" = 26656
 "task network" = 3200
 
 ["reference-stream/riscv32imc-unknown-none-elf".indirect]
-"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 1
-"<convesso_core::endpoint::Roomy<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, <convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::first_contact<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::{closure#1}> as convesso_core::handshake::Admission>::admit" = 1
+"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 2
+"<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>> as convesso_core::handshake::Admission>::admit" = 1
 "<convesso_embassy::net::NetDatagrams as convesso_embassy::socket::Datagrams>::send_to::{closure#0}" = 9
 "<convesso_embassy::net::NetStream as embedded_io_async::Write>::write::{closure#0}" = 1
 "<convesso_embassy::net::NetStream>::new" = 2
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::offer::{closure#0}" = 1
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::send_target::{closure#0}" = 2
 "<convesso_embassy::node::ContextSlot<embassy_sync::blocking_mutex::raw::NoopRawMutex>>::push" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::drain::{closure#0}" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::link_gone::{closure#0}" = 1
+"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces, reference_stream::Flash>>::link_gone::{closure#0}" = 1
+"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces, reference_stream::Flash>>::run::{closure#0}" = 9
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference-stream/thumbv7em-none-eabihf"]
-"main" = 11968
-"start" = 2464
-"task application" = 11944
-"task driver" = 10448
+"main" = 26704
+"start" = 2712
+"task application" = 11072
+"task driver" = 26680
 "task network" = 3240
 
 ["reference-stream/thumbv7em-none-eabihf".indirect]
-"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 1
-"<convesso_core::endpoint::Roomy<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, <convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::first_contact<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::{closure#1}> as convesso_core::handshake::Admission>::admit" = 1
+"<convesso_core::endpoint::Endpoint<convesso_core::storage::Mcu>>::start_dial::<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>>, convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>" = 2
+"<convesso_core::endpoint::relayed::RelayAware<convesso_embassy::node::Policies<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu>> as convesso_core::handshake::Admission>::admit" = 1
 "<convesso_embassy::net::NetDatagrams as convesso_embassy::socket::Datagrams>::send_to::{closure#0}" = 9
 "<convesso_embassy::net::NetStream as embedded_io_async::Write>::write::{closure#0}" = 1
 "<convesso_embassy::net::NetStream>::new" = 2
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::offer::{closure#0}" = 1
 "<convesso_embassy::node::Context<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams>>::send_target::{closure#0}" = 1
-"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces>>::drain::{closure#0}" = 1
+"<convesso_embassy::node::Runner<embassy_sync::blocking_mutex::raw::NoopRawMutex, convesso_core::storage::Mcu, convesso_embassy::net::NetDatagrams, convesso_embassy::net::NetStream, convesso_embassy::net::NetInterfaces, reference_stream::Flash>>::run::{closure#0}" = 6
 "<convesso_embassy::rng::Checked<core::option::Option<&mut dyn convesso_embassy::rng::SecureRng + core::marker::Send>>>::block" = 1
 
 ["reference/riscv32imc-unknown-none-elf"]
-"main" = 28000
+"main" = 36752
 
 ["reference/riscv32imc-unknown-none-elf".indirect]
 
 ["reference/thumbv7em-none-eabihf"]
-"main" = 27552
+"main" = 36816
 
 ["reference/thumbv7em-none-eabihf".indirect]

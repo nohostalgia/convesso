@@ -277,6 +277,11 @@ pub(crate) struct Channel<C: StreamConfig> {
     keys_backoff: Duration,
     dialled: bool,
     dial_due: bool,
+    /// What the channel sent in an earlier session, still unacknowledged,
+    /// waits for the vouch of a session opened under `VerifyUpperLayer`
+    /// (`PROTOCOL.md §8`): until then it sends no data, only
+    /// acknowledgements, and its sending timers stand still.
+    awaiting_vouch: bool,
 
     // --- receiver ---
     receive_incarnation: Option<Incarnation>,
@@ -352,6 +357,7 @@ impl<C: StreamConfig> Empty for Channel<C> {
         keys_backoff: Duration::ZERO,
         dialled: false,
         dial_due: false,
+        awaiting_vouch: false,
         receive_incarnation: None,
         rcv_next: 0,
         arena: C::ReceiveArena::EMPTY,
@@ -1201,6 +1207,19 @@ impl<C: StreamConfig> Channel<C> {
         }
     }
 
+    /// A new session replaced the channel's, and waits for the
+    /// application's vouch: data the channel carries from the earlier
+    /// session, sent and not acknowledged or a message begun, waits for it
+    /// (`PROTOCOL.md §8`). A channel that carries nothing sends as before.
+    pub(crate) fn await_vouch(&mut self) {
+        self.awaiting_vouch = self.in_flight.len() > 0 || self.next_off != 0;
+    }
+
+    /// The session was vouched for: what waited for it is sent.
+    pub(crate) fn vouched(&mut self) {
+        self.awaiting_vouch = false;
+    }
+
     /// Whether the channel holds nothing at all: no incarnation, nothing
     /// queued, held, owed or to report, and no credit granted. Such a channel
     /// is forgotten when its session goes idle.
@@ -1273,6 +1292,7 @@ impl<C: StreamConfig> Channel<C> {
         self.keys_backoff = KEYS_RETRY;
         self.dialled = false;
         self.dial_due = false;
+        self.awaiting_vouch = false;
 
         self.receive_incarnation = None;
         self.rcv_next = 0;
@@ -1353,6 +1373,10 @@ impl<C: StreamConfig> Channel<C> {
         if self.ack_deadline.is_some_and(|at| now >= at) {
             self.ack_now = true;
         }
+        // Data waiting for a vouch is not lost: its timers stand still.
+        if self.awaiting_vouch {
+            return;
+        }
         if self.loss_deadline.is_some_and(|at| now >= at) {
             self.detect_losses(now);
         }
@@ -1390,9 +1414,11 @@ impl<C: StreamConfig> Channel<C> {
                 .map(|since| since.saturating_add(NO_PROGRESS)),
             self.keys_retry,
             self.ack_deadline,
-            self.rto_deadline.filter(|_| !self.in_flight.is_empty()),
-            self.loss_deadline.filter(|_| !self.in_flight.is_empty()),
-            self.probe_deadline,
+            self.rto_deadline
+                .filter(|_| !self.in_flight.is_empty() && !self.awaiting_vouch),
+            self.loss_deadline
+                .filter(|_| !self.in_flight.is_empty() && !self.awaiting_vouch),
+            self.probe_deadline.filter(|_| !self.awaiting_vouch),
         ]
         .into_iter()
         .flatten()
@@ -1448,6 +1474,9 @@ impl<C: StreamConfig> Channel<C> {
                 len,
                 emitted: Emitted::Ack,
             };
+        }
+        if self.awaiting_vouch {
+            return Output::Nothing;
         }
         if let Some(i) = self.lost_index()
             && self.flight() + self.in_flight.get(i).map_or(0, |s| usize::from(s.len)) <= self.cwnd
