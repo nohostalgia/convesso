@@ -108,7 +108,12 @@ fn actions(relay: &mut Relay<Open, Counter>, kem: &mut ToyKem, now: Instant) -> 
                     KemResult::Encapsulated { .. } => CT_LEN,
                     _ => 0,
                 };
-                relay.kem_done(request.handle, &result, &frame[OBJECT_AT..OBJECT_AT + len], now);
+                relay.kem_done(
+                    request.handle,
+                    &result,
+                    &frame[OBJECT_AT..OBJECT_AT + len],
+                    now,
+                );
             }
             _ => {}
         }
@@ -201,7 +206,12 @@ fuzz_target!(|data: &[u8]| {
                     relay.link_bytes(u64::from(*arg % 8), &PREAMBLE, now);
                 }
             }
-            2 => relay.link_bytes(u64::from(*arg % 8), bytes, now),
+            // What the relay leaves untaken, behind a packet that asked for
+            // a KEM operation, is dropped: the target answers no KEM, and
+            // a shorter input reaches the same states.
+            2 => {
+                let _ = relay.link_bytes(u64::from(*arg % 8), bytes, now);
+            }
             3 => relay.link_closed(u64::from(*arg % 8)),
             4 => {
                 now = now.saturating_add(core::time::Duration::from_millis(u64::from(*arg) * 1000));
