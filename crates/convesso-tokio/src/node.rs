@@ -534,6 +534,11 @@ pub enum ContextEvent {
         peer: PeerId,
     },
     /// A datagram.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`]), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     Datagram {
         /// The peer.
         peer: PeerId,
@@ -570,6 +575,11 @@ pub enum ContextEvent {
         path: PathKind,
     },
     /// A reliable message, whole and in order (feature `stream`).
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`]), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     #[cfg(feature = "stream")]
     Message {
         /// The peer.

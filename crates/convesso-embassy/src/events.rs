@@ -86,6 +86,11 @@ pub enum ContextEvent<'a> {
     },
     /// A datagram. Its data is cut to the buffer given to
     /// [`crate::ContextEvents::next`] when longer.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`](convesso_core::pq::BoundPq::VerifyUpperLayer)), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     Datagram {
         /// The peer.
         peer: PeerId,
@@ -123,6 +128,11 @@ pub enum ContextEvent<'a> {
     /// A reliable message, whole and in order (feature `stream`). Its data
     /// is cut to the buffer given to [`crate::ContextEvents::next`] when
     /// longer: give one of the largest message's size.
+    ///
+    /// Delivered before the session is vouched for as after: on a session
+    /// that awaits a vouch ([`BoundPq::VerifyUpperLayer`](convesso_core::pq::BoundPq::VerifyUpperLayer)), who sent it is
+    /// authenticated only classically, and the application uses it only for
+    /// its own verification until it has vouched.
     #[cfg(feature = "stream")]
     Message {
         /// The peer.
