@@ -319,11 +319,15 @@ async fn an_allowlist_refuses_everyone_else() {
         RelayError::Dial(DialError::Refused(RefusalCode::application(257).unwrap()))
     );
     member.set_reachable(true).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        member.stats().await.unwrap().keepalives_received >= 1,
-        "the member is served"
-    );
+    // Waited for, not slept on: the relay session upgrades first, which a
+    // loaded machine takes longer than a fixed sleep to finish.
+    let served = timeout(Duration::from_secs(5), async {
+        while member.stats().await.unwrap().keepalives_received < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(served.is_ok(), "the member is served");
     remove(&identity);
 }
 

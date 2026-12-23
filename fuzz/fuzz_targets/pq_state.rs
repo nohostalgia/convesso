@@ -1,11 +1,11 @@
 //! Decoding an upgrade state (inner type `0x0A`) on arbitrary input never
 //! panics, accepts exactly three bytes with no bit outside the kinds and the
-//! flag and the ephemeral object among the kinds sent, and encodes back to
-//! the bytes it was read from.
+//! two flags (`PROTOCOL.md §3`) and the ephemeral object among the kinds
+//! sent, and encodes back to the bytes it was read from.
 
 #![no_main]
 
-use convesso_core::upgrade::{NEED_STATIC, State};
+use convesso_core::upgrade::{HAVE_STATE, NEED_STATIC, State};
 use libfuzzer_sys::fuzz_target;
 
 /// The bits of the three kinds a side sends.
@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
             sent & !KINDS == 0
                 && sent & 0b001 != 0
                 && received & !KINDS == 0
-                && flags & !NEED_STATIC == 0
+                && flags & !(NEED_STATIC | HAVE_STATE) == 0
         }
         _ => false,
     };
